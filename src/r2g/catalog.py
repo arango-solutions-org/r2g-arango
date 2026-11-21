@@ -289,6 +289,15 @@ class Catalog(BaseModel):
     targets: dict[str, TargetConfig] = Field(default_factory=dict)
     catalog_providers: dict[str, CatalogProviderConfig] = Field(default_factory=dict)
     ontologies: dict[str, OntologyBundle] = Field(default_factory=dict)
+    #: ``SNAPSHOT_PINS`` once every project reads the snapshot it is pinned to;
+    #: absent (0) in a catalog written before projects were pinned (P6.12).
+    snapshot_pins: int = 0
+
+
+#: Projects read the snapshot they are pinned to, not their source's newest (P6.12).
+#: A catalog written before that is migrated once, on its first load: each project
+#: is pinned to its source's newest snapshot, which is what it read until then.
+SNAPSHOT_PINS = 1
 
 
 def _now() -> datetime:
@@ -351,8 +360,39 @@ class CatalogManager:
         return self._dir
 
     def _load(self) -> Catalog:
+        catalog = self._read()
+        if catalog.snapshot_pins < SNAPSHOT_PINS:
+            with self._lock:
+                catalog = self._read()  # another thread may have migrated it meanwhile
+                if catalog.snapshot_pins < SNAPSHOT_PINS:
+                    self._pin_to_newest(catalog)
+        return catalog
+
+    def _pin_to_newest(self, catalog: Catalog) -> None:
+        """Pin each project to its source's newest snapshot, once (see ``SNAPSHOT_PINS``).
+
+        Until projects were pinned the Studio read the newest snapshot, so this keeps
+        what every existing project reads; from here on a newer snapshot is taken up
+        only by an explicit rebase.
+        """
+        for project in catalog.projects.values():
+            matching = [s for s in catalog.snapshots.values()
+                        if s.source_name == project.source_name]
+            if matching:
+                newest = max(matching, key=lambda s: s.captured_at)
+                if newest.id != project.schema_snapshot_id:
+                    logger.info("project_pinned_to_newest_snapshot", project=project.name,
+                                was=project.schema_snapshot_id, now=newest.id)
+                    project.schema_snapshot_id = newest.id
+        catalog.snapshot_pins = SNAPSHOT_PINS
+        try:
+            self._save(catalog)
+        except OSError as exc:  # a read-only catalog: pinned for this read only
+            logger.warning("project_pins_not_saved", error=str(exc))
+
+    def _read(self) -> Catalog:
         if not self._path.exists():
-            return Catalog()
+            return Catalog(snapshot_pins=SNAPSHOT_PINS)
         catalog = Catalog.model_validate_json(self._path.read_text(encoding="utf-8"))
         for src in catalog.sources.values():
             if self._cipher.is_encrypted(src.connection_string):
@@ -642,6 +682,13 @@ class CatalogManager:
                 hint="this snapshot predates UNIQUE-key persistence; re-snapshot the source",
             )
         return latest
+
+    def get_project_snapshot(self, project: Project) -> SchemaSnapshot | None:
+        """The snapshot a project is pinned to (P6.12): what every path reads for it.
+        ``None`` when it is unpinned, or its snapshot is gone or another source's."""
+        snap = self.get_snapshot(project.schema_snapshot_id) if project.schema_snapshot_id \
+            else None
+        return snap if snap is not None and snap.source_name == project.source_name else None
 
     def get_snapshot(self, snapshot_id: str) -> SchemaSnapshot | None:
         """Return one exact snapshot by ID."""

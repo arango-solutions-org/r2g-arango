@@ -9,6 +9,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Curated ontology import and reconciliation against a pinned snapshot (#78, PRD P6.11–P6.13,
+  P6.15).** The Studio imports a local OWL or Turtle closure (no `owl:imports` URL is fetched) through
+  relational-schema-analyzer, checks every mapped table or view, column, key and relationship against
+  one snapshot, and creates a project from it, bound to that snapshot and a non-`_system` target.
+  `POST /api/projects/{name}/rebase-snapshot` moves a project to its source's newest snapshot,
+  with a preview, and reruns the check. A source can include Snowflake views through its
+  `include_views` parameter. Not yet: the approval package (P6.14).
 - **Snowflake change capture through standard streams (#65, PRD P6.16).** `r2g cdc-start --source
   <snowflake source>` keeps an ArangoDB copy current from one Snowflake stream per mapped table,
   view or dynamic table, with no full reload. Inserts, updates and deletes go through the same
@@ -28,6 +35,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run instead.
 - **`cdc-start --source` for PostgreSQL** reads the slot through a catalog source's connection
   string. An explicit `--source` wins over a `PG_CONN` set in the environment or `.env`.
+
+### Changed
+
+- **A project reads the snapshot it is pinned to, not its source's newest (#78, PRD P6.12).**
+  The Studio, the CLI's `entitlements` and `ontology suggest` commands and the MCP server's
+  `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
+  existing project is pinned once to its source's newest snapshot, which is what it read before,
+  so nothing changes until a new snapshot is taken.
 
 ## [0.11.1] — 2026-11-19
 
