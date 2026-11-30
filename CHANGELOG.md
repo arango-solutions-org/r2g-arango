@@ -103,8 +103,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rename of the same label on a linked entity applies as before. A curated rename that
   applied before is refused only where its target is the join entity's name or one of its labels
   (`Course.title` renamed to "quantity" when the join table has a `quantity` column), as P12.12
-  refuses any name another entity carries. A mapping with no such table exports
-  byte-identical CSI and R2RML.
+  refuses any name another entity carries. A join table with no primary key gets an R2RML
+  subject template over its foreign-key columns, not every column, so a NULL in a nullable
+  junction column such as `created_at` does not drop the row. A mapping with no such table
+  exports byte-identical CSI and R2RML.
 
 ### Security
 
