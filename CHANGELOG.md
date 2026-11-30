@@ -9,6 +9,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A migration that reloads a relationship writes back every relationship stored in its
+  collection.** It dropped the whole edge collection but reloaded only the first relationship
+  stored there, so when two tables wrote into one edge collection, the other table's edges were
+  deleted and never written back.
+- **Under a control plane, a renamed collection is checked on its class after the rename
+  (PRD P14.10).** A migration may rename a collection and change its class; it was checked only
+  on the class the collection had before. A reload's writes are also recorded under the
+  database collection they go to, not the mapping key, so a renamed table's reload is recorded
+  where it happens.
 - **Under a control plane, a migration is checked on everything its reloads rewrite (#124,
   PRD P14.10).** A reload runs the load for the tables it reloads, so reloading one
   relationship rewrote its starting table's documents and other relationships, and reloading

@@ -521,12 +521,40 @@ def test_a_migration_is_checked_on_what_each_collection_holds():
     actions = [ReloadAction(action_type="rename_collection", collection="books", reason="r"),
                ReloadAction(action_type="reload_edge", collection="wrote", reason="r"),
                ReloadAction(action_type="rebuild_graph", collection="", reason="r")]
+    actions[0].params.update(old_name="books", new_name="volumes")
     assert [(i.where, i.terms, i.what) for i in migration_items(actions, old, new)] == [
         ("graph", (PROJECT_WIDE,), ("rebuild_graph",)),
-        ("collections/books", (BOOK,), ("rename_collection", "load")),
+        ("collections/books", (BOOK,), ("rename_collection",)),
         ("collections/wrote", (BOOK,), ("reload_edge",)),
-        # Reloading an edge runs the load for its starting table (#124).
+        # The rename, checked under the new name too; and the reload of its table, which
+        # writes there (#124).
+        ("collections/volumes", (BOOK,), ("rename_collection", "load")),
         ("edges/wrote(books.author_id -> authors.id)", (BOOK,), ("load",))]
+
+
+def test_a_rename_is_checked_on_the_class_the_collection_has_afterwards():
+    """A migration may rename a collection and change its class; it used to be checked
+    on the old class alone."""
+    old = mapping()
+    new = mapping(edited(lambda d: d["collections"]["authors"].update(
+        target_collection="writers", term=BOOK)))
+    rename = ReloadAction(action_type="rename_collection", collection="authors", reason="r",
+                          params={"old_name": "authors", "new_name": "writers"})
+    items = {i.where: i.terms for i in migration_items([rename], old, new)}
+    assert items == {"collections/authors": (AUTHOR,), "collections/writers": (BOOK,)}
+
+
+def test_a_migration_may_not_rename_into_a_class_it_may_not_write(studio, cp, tmp_path):
+    """The analyst may write authors (Author), not books (Book): renaming authors and
+    calling them Book is refused, on the new name."""
+    CatalogManager(tmp_path).set_loaded_mapping("library-catalog", mapping().model_dump())
+    (tmp_path / "projects" / "library-catalog" / "mapping.yaml").write_text(yaml.safe_dump(
+        edited(lambda d: d["collections"]["authors"].update(target_collection="writers",
+                                                            term=BOOK))))
+    r = studio.post("/api/projects/library-catalog/migrate", headers=as_(ANALYST),
+                    json={"dry_run": True})
+    assert r.status_code == 403, r.text
+    assert "collections/writers" in [x["where"] for x in r.json()["detail"]["refused"]]
 
 
 def _sharing_wrote() -> MappingConfig:

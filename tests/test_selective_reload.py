@@ -263,6 +263,37 @@ class TestSelectiveReloader:
         assert len(report.actions_skipped) == 1
         assert report.actions_skipped[0]["reason"] == "no PostgreSQL connection configured"
 
+    def test_reload_edge_writes_back_every_relationship_in_the_collection(self, monkeypatch):
+        """The edge collection is dropped whole, so every relationship stored in it is
+        reloaded: two tables writing into ``wrote`` both have theirs written back. Only
+        the first was, and the other's edges were lost."""
+        from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig
+
+        config = MappingConfig(
+            collections={t: CollectionMapping(source_table=t, target_collection=t)
+                         for t in ("authors", "books", "members")},
+            edges=[EdgeDefinition(edge_collection="wrote", from_collection="books",
+                                  to_collection="authors", from_fields=["author_id"],
+                                  to_fields=["id"]),
+                   EdgeDefinition(edge_collection="wrote", from_collection="authors",
+                                  to_collection="members", from_fields=["id"],
+                                  to_fields=["id"])])
+        plan = ReloadPlan(actions=[ReloadAction(action_type="reload_edge", collection="wrote",
+                                                reason="r")])
+        reloader = SelectiveReloader(_mock_writer(), plan, schema=MagicMock(), config=config,
+                                     source_connector=MagicMock())
+        asked: list[set[str]] = []
+
+        def make_pipeline(*, include_tables, drop_collections):
+            asked.append(set(include_tables))
+            run = MagicMock(return_value={"documents": [], "edges": [("wrote", 2)]})
+            return MagicMock(run=run)
+
+        monkeypatch.setattr(reloader, "_make_pipeline", make_pipeline)
+        report = reloader.execute()
+        assert asked == [{"books", "authors"}], report
+        assert not report.errors
+
     def test_empty_plan_produces_empty_report(self):
         plan = ReloadPlan()
         reloader = SelectiveReloader(writer=_mock_writer(), plan=plan)
