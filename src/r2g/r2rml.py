@@ -293,12 +293,15 @@ def mapping_to_r2rml(
         fk_cols = list(dict.fromkeys(c for fk in table.foreign_keys for c in fk.columns))
         if not pk and cm.is_join_table and fk_cols:
             # A NULL in a template column yields no subject (R2RML 7.3), so a
-            # nullable junction column such as created_at would drop the row;
-            # the foreign keys identify a join row.
-            pk = fk_cols
+            # nullable junction column such as created_at would drop the row.
+            # NOT NULL columns (position, quantity) stay, so rows that repeat a
+            # foreign-key pair keep distinct subjects, as the load keeps them.
+            pk = fk_cols + [
+                c.name for c in table.columns if c.name not in fk_cols and not c.is_nullable
+            ]
             notes.append(
-                f"# NOTE: {cm.source_table!r} has no primary key; "
-                f"subject template uses its foreign-key columns"
+                f"# NOTE: {cm.source_table!r} has no primary key; subject template "
+                f"uses its foreign-key and NOT NULL columns"
             )
         elif not pk:
             # R2RML needs a subject; with no declared PK, template over every

@@ -463,27 +463,43 @@ def test_join_table_triplesmap_reads_the_join_table_by_its_whole_key():
     assert template == "http://r/StudentSection/{student_id}/{course_id}/{term_start}"
 
 
-def test_keyless_join_table_subject_uses_only_its_foreign_key_columns():
-    # Regression (#129 review): the all-columns fallback put a nullable created_at
-    # into the template, and a NULL template column yields no subject, so the row
-    # dropped. The foreign keys alone identify a join row; metadata stays a property.
+def _keyless_join_table_template(*extra: Column):
     from r2g.config import ConfigManager
 
     schema = _join_table_schema()
     jt = schema.tables["student_section"]
     jt.primary_key = []
-    jt.columns = [Column(name=c.name, data_type=c.data_type) for c in jt.columns]
-    jt.columns.append(Column(name="created_at", data_type="timestamp", is_nullable=True))
+    jt.columns = [Column(name=c.name, data_type=c.data_type) for c in jt.columns] + list(extra)
     config = ConfigManager.generate_default_config(schema)
     assert config.collections["student_section"].is_join_table
 
     ttl = mapping_to_r2rml(config, schema, resource_base="http://r/")
     g = _parse(ttl)
     tm = _triples_maps(g)["StudentSection"]
-    template = str(g.value(g.value(tm, RR.subjectMap), RR.template))
+    return str(g.value(g.value(tm, RR.subjectMap), RR.template)), _poms(g, tm), ttl
+
+
+def test_keyless_join_table_subject_leaves_out_nullable_columns():
+    # Regression (#129 review): the all-columns fallback put a nullable created_at
+    # into the template, and a NULL template column yields no subject, so the row
+    # dropped. The metadata stays a property.
+    template, poms, ttl = _keyless_join_table_template(
+        Column(name="created_at", data_type="timestamp", is_nullable=True)
+    )
     assert template == "http://r/StudentSection/{student_id}/{course_id}/{term_start}"
-    assert "createdAt" in _poms(g, tm)  # the junction metadata is still exported
-    assert "subject template uses its foreign-key columns" in ttl
+    assert "createdAt" in poms
+    assert "subject template uses its foreign-key and NOT NULL columns" in ttl
+
+
+def test_keyless_join_table_subject_keeps_not_null_metadata():
+    # The same song at two positions is two rows; dropping a NOT NULL column from
+    # the template would merge them into one subject.
+    template, poms, _ = _keyless_join_table_template(
+        Column(name="created_at", data_type="timestamp", is_nullable=True),
+        Column(name="position", data_type="integer", is_nullable=False),
+    )
+    assert template == "http://r/StudentSection/{student_id}/{course_id}/{term_start}/{position}"
+    assert {"createdAt", "position"} <= set(poms)
 
 
 def test_join_table_carries_both_foreign_key_relationships():
