@@ -28,6 +28,7 @@ from r2g.mapping_changes import (
     load_collections,
     load_items,
     migration_items,
+    migration_reload_tables,
     save_changes,
     written_by,
 )
@@ -579,14 +580,20 @@ def test_a_reload_is_checked_on_everything_it_rewrites():
     assert [i.where for i in edge] == [
         "collections/borrowed_by", "collections/loans",
         "edges/borrowed_by(loans.member_id -> members.id)"]
+    assert migration_reload_tables(
+        [ReloadAction(action_type="reload_collection", collection="authors", reason="r")], m
+    ) == {"authors"}
+    assert migration_reload_tables(
+        [ReloadAction(action_type="reload_edge", collection="wrote", reason="r")], m
+    ) == {"authors", "books"}
 
 
 def test_a_reload_that_finds_no_table_adds_nothing():
     """An empty include list would mean every table; a reload of none writes nothing."""
-    items = migration_items(
-        [ReloadAction(action_type="reload_edge", collection="no_such_edge", reason="r")],
-        mapping(), mapping())
+    actions = [ReloadAction(action_type="reload_edge", collection="no_such_edge", reason="r")]
+    items = migration_items(actions, mapping(), mapping())
     assert [i.where for i in items] == ["collections/no_such_edge"]
+    assert migration_reload_tables(actions, mapping()) == set()
 
 
 def test_a_migration_may_not_empty_a_collection_another_class_writes(studio, cp, tmp_path):
