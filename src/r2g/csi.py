@@ -204,6 +204,13 @@ def _property_roles(
     return roles
 
 
+_JOIN_KEY_DETAIL = (
+    "declared cross-source join key (P6.7) — kept bare on every "
+    "entity so the federation join spine survives; the shared label "
+    "is intentional, not an ambiguity"
+)
+
+
 def _resolve_label_collisions(
     conceptual_entities: List[Dict[str, Any]],
     physical_entities: Dict[str, Dict[str, Any]],
@@ -319,11 +326,7 @@ def _resolve_label_collisions(
             # must stay bare on every binding entity under every policy. Renaming
             # it would leave joinKeys pointing at a label no entity still holds.
             record["resolution"] = "join_key"
-            record["detail"] = (
-                "declared cross-source join key (P6.7) — kept bare on every "
-                "entity so the federation join spine survives; the shared label "
-                "is intentional, not an ambiguity"
-            )
+            record["detail"] = _JOIN_KEY_DETAIL
             records.append(record)
             occupied.add(label)
             continue
@@ -390,7 +393,19 @@ def _resolve_label_collisions(
             )
         records.append(record)
 
-    for entity in conceptual_entities:
+    _apply_renames(conceptual_entities, physical_entities, renames, drops)
+    return records
+
+
+def _apply_renames(
+    entities: List[Dict[str, Any]],
+    physical_entities: Dict[str, Dict[str, Any]],
+    renames: Dict[str, Dict[str, str]],
+    drops: Dict[str, set],
+) -> None:
+    """Rename (``renames``: entity -> {old: new}) and drop (``drops``) labels in place,
+    on each conceptual entity and its physical mapping alike."""
+    for entity in entities:
         name = entity["name"]
         mapping = renames.get(name)
         dropped = drops.get(name, set())
@@ -412,8 +427,6 @@ def _resolve_label_collisions(
                 for prop_name, spec in physical["properties"].items()
                 if prop_name not in dropped
             }
-
-    return records
 
 
 def _yield_join_entity_labels(
@@ -488,11 +501,7 @@ def _yield_join_entity_labels(
 
         if label in join_key_labels:
             record["resolution"] = "join_key"
-            record["detail"] = (
-                "declared cross-source join key (P6.7) — kept bare on every "
-                "entity so the federation join spine survives; the shared label "
-                "is intentional, not an ambiguity"
-            )
+            record["detail"] = _JOIN_KEY_DETAIL
             records.append(record)
             occupied.add(label)
             continue
@@ -533,21 +542,7 @@ def _yield_join_entity_labels(
             occupied.add(new_label)
         records.append(record)
 
-    for entity in join_entities:
-        mapping = renames.get(entity["name"])
-        if not mapping:
-            continue
-        entity["properties"] = [
-            {**prop, "name": mapping.get(prop["name"], prop["name"])}
-            for prop in entity["properties"]
-        ]
-        physical = physical_entities.get(entity["name"])
-        if physical is not None:
-            physical["properties"] = {
-                mapping.get(prop_name, prop_name): spec
-                for prop_name, spec in physical["properties"].items()
-            }
-
+    _apply_renames(join_entities, physical_entities, renames, {})
     return records
 
 
