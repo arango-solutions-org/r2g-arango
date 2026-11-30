@@ -248,6 +248,14 @@ def migration_items(actions: Iterable[Any], old: MappingConfig, new: MappingConf
                   tuple(dict.fromkeys(kinds)))
              for name, kinds in sorted(by_collection.items())]
     for action in actions:
+        new_name = (action.params or {}).get("new_name")
+        if action.action_type == "rename_collection" and new_name and \
+                new_name != action.collection:
+            # A rename is checked on what the collection holds afterwards too, under its
+            # new name: a migration may rename a collection and change its class.
+            items.append(Item(f"collections/{new_name}", written_by(new_name, new),
+                              ("rename_collection",)))
+            continue
         if action.action_type == "reload_collection":
             tables = {c.source_table for c in new.collections.values()
                       if c.target_collection == action.collection}
@@ -259,8 +267,25 @@ def migration_items(actions: Iterable[Any], old: MappingConfig, new: MappingConf
         else:
             continue
         if tables:  # an empty include is every table; a reload of none writes nothing
-            items += load_items(new, include=sorted(tables), drop=drop)
+            items += _by_database_collection(
+                load_items(new, include=sorted(tables), drop=drop), new)
     return _merged(items)
+
+
+def _by_database_collection(items: list[Item], config: MappingConfig) -> list[Item]:
+    """``load_items`` names a table it loads by its mapping key; a migration's items name
+    database collections, so a reload's loads are named by the collection they write,
+    and a renamed table's reload is recorded where it happens."""
+    out = []
+    for item in items:
+        key = item.where.removeprefix("collections/")
+        cm = config.collections.get(key) if item.what == ("load",) else None
+        if cm is not None:
+            name = (config.lpg.node_collection if config.graph_layout == "lpg"
+                    else cm.target_collection)
+            item = Item(f"collections/{name}", item.terms, item.what)
+        out.append(item)
+    return out
 
 
 def _merged(items: list[Item]) -> list[Item]:
