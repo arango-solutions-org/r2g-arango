@@ -7,8 +7,37 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **r2g requires relational-schema-analyzer 0.16 (#119).** The pin moves from
+  `>=0.11.0,<0.12.0` to `>=0.16.0,<0.17.0`. Three changes in between reach r2g:
+  - *An all-NULL sample no longer drops a foreign key.* When every sampled value in a
+    PostgreSQL reference column is NULL, foreign-key inference now treats the candidate as
+    not checked. It used to score it 0.0, which vetoes the key, so a correct inferred
+    foreign key could disappear.
+  - *An empty column is "not measured".* The denormalization probes return `None` for a
+    column with no values on PostgreSQL, MySQL and Snowflake, as they already did on SQL
+    Server and CSV. They returned 0.0, and the cross-source key check read that as "the hub
+    column is not unique" and lowered the key's score. Denormalization findings do not
+    change: they already ignored a 0.0.
+  - *Sampler errors and logs mask credentials,* and some sampler log events were renamed
+    (now `mysql_sampler_*`, `sqlserver_sampler_*` and `csv_sampler_read_failed`). A log
+    filter on the old names needs updating.
+
 ### Fixed
 
+- **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
+  PostgreSQL put the driver's error text in their message and chained the driver's exception,
+  which any traceback prints raw. Snowflake masked its message, but only the password as given,
+  not percent-encoded, and then chained the raw exception too. ClickHouse and the PostgreSQL
+  CDC listener didn't wrap the connection at all. Every source connector, its bulk-read
+  session, `preview_table_rows`, and both CDC listeners now mask every credential in the
+  connection string or parameters (raw, decoded and percent-encoded) and raise without the
+  driver's exception attached. A failed connection reads `Failed to connect to MySQL:
+  OperationalError: <driver text, credentials masked>`. The helpers (`secrets_in`, `redact`,
+  `connection_error` in `r2g.security`) use relational-schema-analyzer 0.16's `redact`
+  module, with r2g's `scheme://user:pass@` scrub added (#119). This closes a gap against PRD
+  P6.1, which says passwords and key paths must not appear in client errors.
 - **Under a control plane, the sensitive-key check follows actual writes (PRD P14.18).**
   A dry run wrote no keys but was refused when its mapping contained one built from a
   sensitive column. A migration checked every table in the mapping, so a sensitive-key
@@ -96,18 +125,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
-  PostgreSQL put the driver's error text in their message and chained the driver's exception,
-  which any traceback prints raw. Snowflake masked its message, but only the password as given,
-  not percent-encoded, and then chained the raw exception too. ClickHouse and the PostgreSQL
-  CDC listener didn't wrap the connection at all. Every source connector, its bulk-read
-  session, `preview_table_rows`, and both CDC listeners now mask every credential in the
-  connection string or parameters (raw, decoded and percent-encoded) and raise without the
-  driver's exception attached. A failed connection reads `Failed to connect to MySQL:
-  OperationalError: <driver text, credentials masked>`. The helpers (`secrets_in`, `redact`,
-  `connection_error` in `r2g.security`) mirror relational-schema-analyzer 0.16's `redact`
-  module, so r2g can import that once it requires RSA 0.16. This closes a gap against PRD
-  P6.1, which says passwords and key paths must not appear in client errors.
 - **`r2g secrets init` and `r2g secrets status` use the catalog's directory.** They
   hardwired `~/.r2g/secret.key`, while the catalog reads `secret.key` from its own
   directory and honours `R2G_CATALOG_DIR`. With that variable set (the control-plane
