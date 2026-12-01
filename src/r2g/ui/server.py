@@ -1706,8 +1706,6 @@ def create_app(
         issues = validate_config(snap.schema_data, new_config)
         if issues:
             raise HTTPException(status_code=400, detail={"validation_errors": issues})
-        if governed:
-            _refuse_sensitive_keys(new_config, snap, body.sensitivity_threshold)
         # The same gate as a load: what was loaded is the gated mapping, so the saved one
         # is gated before the two are compared. Otherwise every gated field reads as a
         # change, and the reload would write it.
@@ -1718,8 +1716,18 @@ def create_app(
             return {"migrated": True, "report": {"actions_executed": [], "actions_skipped": [], "errors": []}}
         g, written = None, []
         if governed:  # P14.10: every collection it writes, on what that collection holds
-            from r2g.mapping_changes import migration_items
+            from r2g.mapping_changes import migration_items, migration_reload_tables
 
+            # Renames and property updates do not rebuild keys.  Reloads do, so check
+            # exactly the source tables in the migration's established write set.
+            reload_tables = migration_reload_tables(plan.actions, new_config)
+            if not body.dry_run and reload_tables:
+                _refuse_sensitive_keys(
+                    new_config,
+                    snap,
+                    body.sensitivity_threshold,
+                    include=sorted(reload_tables),
+                )
             written = migration_items(plan.actions, old_config, new_config)
             g = await _govern(request, name, "data.migrate", written)
 
@@ -2200,8 +2208,14 @@ def create_app(
                 raise HTTPException(status_code=403, detail=governing.classify(
                     "POST", f"/api/projects/{name}/governance/emit")[1])
             _refuse_a_looser_gate(body.allow_sensitive, body.sensitivity_threshold)
-            _refuse_sensitive_keys(config, snap, body.sensitivity_threshold,
-                                   body.include_tables, body.exclude_tables)
+            if not body.dry_run:
+                _refuse_sensitive_keys(
+                    config,
+                    snap,
+                    body.sensitivity_threshold,
+                    body.include_tables,
+                    body.exclude_tables,
+                )
             written = load_items(config, body.include_tables, body.exclude_tables,
                                  drop=body.drop_collections)
             if not body.dry_run:  # it ends by declaring the named graph: checked if it changes

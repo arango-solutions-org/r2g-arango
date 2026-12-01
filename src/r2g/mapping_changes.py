@@ -230,6 +230,33 @@ def written_by(name: str, *configs: MappingConfig) -> tuple[str | None, ...]:
     return _unique(terms) if terms else (PROJECT_WIDE,)
 
 
+def migration_reload_tables(
+    actions: Iterable[Any],
+    config: MappingConfig,
+) -> set[str]:
+    """Source tables whose rows a migration reloads.
+
+    This is the same write set :func:`migration_items` uses for policy checks.
+    Keeping it here prevents the sensitive-key guard from independently guessing
+    which tables a reload writes.
+    """
+    tables: set[str] = set()
+    for action in actions:
+        if action.action_type == "reload_collection":
+            tables.update(
+                collection.source_table
+                for collection in config.collections.values()
+                if collection.target_collection == action.collection
+            )
+        elif action.action_type == "reload_edge":
+            tables.update(
+                edge.from_collection
+                for edge in config.edges
+                if edge.edge_collection == action.collection
+            )
+    return tables
+
+
 def migration_items(actions: Iterable[Any], old: MappingConfig, new: MappingConfig) -> list[Item]:
     """What a migration writes: each collection its plan touches, on the classes of what
     the collection holds before or after; and, for a reload, everything the reload writes.
@@ -248,19 +275,38 @@ def migration_items(actions: Iterable[Any], old: MappingConfig, new: MappingConf
                   tuple(dict.fromkeys(kinds)))
              for name, kinds in sorted(by_collection.items())]
     for action in actions:
-        if action.action_type == "reload_collection":
-            tables = {c.source_table for c in new.collections.values()
-                      if c.target_collection == action.collection}
-            drop = True
-        elif action.action_type == "reload_edge":
-            tables = {e.from_collection for e in new.edges
-                      if e.edge_collection == action.collection}
-            drop = False
-        else:
+        new_name = (action.params or {}).get("new_name")
+        if action.action_type == "rename_collection" and new_name and \
+                new_name != action.collection:
+            # A rename is checked on what the collection holds afterwards too, under its
+            # new name: a migration may rename a collection and change its class.
+            items.append(Item(f"collections/{new_name}", written_by(new_name, new),
+                              ("rename_collection",)))
             continue
+        if action.action_type not in {"reload_collection", "reload_edge"}:
+            continue
+        tables = migration_reload_tables([action], new)
+        drop = action.action_type == "reload_collection"
         if tables:  # an empty include is every table; a reload of none writes nothing
-            items += load_items(new, include=sorted(tables), drop=drop)
+            items += _by_database_collection(
+                load_items(new, include=sorted(tables), drop=drop), new)
     return _merged(items)
+
+
+def _by_database_collection(items: list[Item], config: MappingConfig) -> list[Item]:
+    """``load_items`` names a table it loads by its mapping key; a migration's items name
+    database collections, so a reload's loads are named by the collection they write,
+    and a renamed table's reload is recorded where it happens."""
+    out = []
+    for item in items:
+        key = item.where.removeprefix("collections/")
+        cm = config.collections.get(key) if item.what == ("load",) else None
+        if cm is not None:
+            name = (config.lpg.node_collection if config.graph_layout == "lpg"
+                    else cm.target_collection)
+            item = Item(f"collections/{name}", item.terms, item.what)
+        out.append(item)
+    return out
 
 
 def _merged(items: list[Item]) -> list[Item]:

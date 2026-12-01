@@ -1,6 +1,6 @@
 [project]
 name = "r2g-arango"
-version = "0.12.0"
+version = "0.13.0"
 description = "Project relational and structured data sources as a graph in ArangoDB."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -87,7 +87,10 @@ dependencies = [
     # schemas with one). Raised 2026-10-21.
     # 0.11.0 adds the dictionary layer (a vendored noun lexicon) that r2g's own
     # singularizer reads, and the extended known answers (r2g-arango#30). Raised 2026-10-26.
-    "relational-schema-analyzer>=0.11.0,<0.12.0",
+    # 0.16.0 has the `redact` module r2g's connection errors use (r2g-arango#119). From
+    # 0.15, an empty column is "not measured" rather than 0.0, and JSON-LD ids are full
+    # IRIs. Raised 2026-12-01.
+    "relational-schema-analyzer>=0.16.0,<0.17.0",
 ]
 
 # Optional extras let users install only what they need:
