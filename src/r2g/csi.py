@@ -23,12 +23,15 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from collections import Counter
 from importlib import resources
 from typing import Any, Dict, List, Optional, Tuple
 
 from .csi_identities import (
+    CollapsedMappingWarning,
     CsiIdentityError,  # noqa: F401  (re-exported: raised by mapping_to_csi)
+    collapsed_mappings,
     identity_issues,
     normalize_publisher_uri,
     publish_identities,
@@ -927,11 +930,18 @@ def mapping_to_csi(
         if curated_labels is not None
         else None
     )
+    # The physical mappings below are keyed by conceptual name, so a second source
+    # with the same name overwrites the first. A publisher export would mint one id
+    # for both, so it is refused; any other export keeps its output and is warned
+    # (r2g-arango#137), since all but one of the sources is left out of it.
+    sources = _mapping_sources(config, generated_names, plan)
     if publisher_uri is not None:
-        # The physical mappings below are keyed by conceptual name, so a second
-        # source with the same name overwrites the first. Legacy exports keep
-        # that behaviour; a publisher export would mint one id for both.
-        refuse_collapsed_mappings(*_mapping_sources(config, generated_names, plan))
+        refuse_collapsed_mappings(*sources)
+    else:
+        for problem in collapsed_mappings(*sources):
+            warnings.warn(CollapsedMappingWarning(
+                f"{problem}; this CSI keeps only one of them. Rename one (a curated label, "
+                "or the target collection) and export again."), stacklevel=2)
     for cm in config.collections.values():
         if not is_entity_collection(cm):
             # Edge collections are relationships, not entities. A join table

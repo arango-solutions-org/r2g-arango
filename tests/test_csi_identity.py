@@ -454,7 +454,11 @@ def test_collapsed_mappings_are_not_refused_without_a_publisher():
         },
         edges=[],
     )
-    doc = mapping_to_csi(config)  # legacy behaviour kept, pending an owner decision
+    # Not refused, so the output is what it was; but warned about (r2g-arango#137).
+    from r2g.csi_identities import CollapsedMappingWarning
+
+    with pytest.warns(CollapsedMappingWarning, match="'User'"):
+        doc = mapping_to_csi(config)
     assert list(doc["arangoPhysicalMapping"]["entities"]) == ["User"]
 
 
@@ -718,3 +722,72 @@ def test_a_join_table_exported_as_an_entity_is_seen_by_the_collapse_check():
     })
     with pytest.raises(CsiIdentityError, match="book_author'.*book_authors|book_authors'.*book_author"):
         mapping_to_csi(config, schema, generated_at=TS, publisher_uri=BASE)
+
+
+# ── 15. Collapsed names without a publisher (r2g-arango#137) ─────────
+
+
+def _collapsed_config() -> MappingConfig:
+    """Two tables whose collections both become the entity ``Customer``."""
+    return MappingConfig(collections={
+        t: CollectionMapping(source_table=t, target_collection=t) for t in ("customer", "customers")
+    })
+
+
+def test_without_a_publisher_a_collapsed_name_is_warned_about_and_the_output_unchanged():
+    """The publisher path refuses this; any other export keeps its output, but says that
+    one of the two sources is left out of it, naming both."""
+    import warnings
+
+    from r2g.csi_identities import CollapsedMappingWarning
+
+    with pytest.warns(CollapsedMappingWarning, match="customer'.*customers'") as caught:
+        doc = mapping_to_csi(_collapsed_config(), generated_at=TS)
+    assert len(caught) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", CollapsedMappingWarning)
+        assert mapping_to_csi(_collapsed_config(), generated_at=TS) == doc
+    with pytest.raises(CsiIdentityError):
+        mapping_to_csi(_collapsed_config(), generated_at=TS, publisher_uri=BASE)
+
+
+def test_two_relationships_collapsing_to_one_type_are_warned_about():
+    import warnings
+
+    from r2g.csi_identities import CollapsedMappingWarning
+
+    config = MappingConfig(
+        collections={t: CollectionMapping(source_table=t, target_collection=t)
+                     for t in ("order", "user")},
+        edges=[EdgeDefinition(edge_collection=name, from_collection="order", to_collection="user",
+                              from_fields=[field], to_fields=["id"])
+               for name, field in (("placed_by", "user_id"), ("placed_by", "agent_id"))])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        mapping_to_csi(config, generated_at=TS)
+    assert [str(w.message) for w in caught if w.category is CollapsedMappingWarning], caught
+
+
+def test_a_mapping_without_collapsed_names_is_not_warned_about():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mapping_to_csi(MappingConfig(collections={
+            t: CollectionMapping(source_table=t, target_collection=t) for t in ("users", "orders")
+        }), generated_at=TS)
+
+
+def test_cli_warns_about_a_collapsed_name_and_still_writes(tmp_path):
+    config = tmp_path / "mapping.yaml"
+    config.write_text(
+        "collections:\n"
+        "  customer:\n    source_table: customer\n    target_collection: customer\n"
+        "  customers:\n    source_table: customers\n    target_collection: customers\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.csi.json"
+    result = _run_cli("--config", str(config), "-o", str(out))
+    assert result.exit_code == 0, result.output
+    assert "Warning:" in result.output and "customers" in result.output
+    assert out.exists()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -626,7 +627,11 @@ def export_csi(
     from datetime import datetime, timezone
 
     from r2g.csi import mapping_to_csi, validate_csi
-    from r2g.csi_identities import carries_identity, require_identity_integrity
+    from r2g.csi_identities import (
+        CollapsedMappingWarning,
+        carries_identity,
+        require_identity_integrity,
+    )
     from r2g.curated_labels import CuratedPlan, load_curated_labels
 
     # Validated before the try: typer.Exit is an Exception, so raising it inside
@@ -654,22 +659,30 @@ def export_csi(
         # Forward the bitemporal stamps RSA >= 0.8.0 records on the physical schema
         # (DESIGN-ADDENDUM-bitemporal): r2g neither mints nor reshapes them.
         valid_from = getattr(schema, "valid_from", None) if schema is not None else None
-        doc = mapping_to_csi(
-            mapping,
-            schema,
-            source_type=source_type,
-            source_ref=source_ref,
-            generated_at=generated_at,
-            label_policy=label_policy,
-            transaction_time=getattr(schema, "transaction_time", None) if schema is not None else None,
-            valid_time={"from": valid_from} if valid_from else None,
-            valid_time_source=getattr(schema, "valid_time_source", None) if schema is not None else None,
-            predecessor_fingerprint=(
-                getattr(schema, "predecessor_fingerprint", None) if schema is not None else None
-            ),
-            curated_labels=curated,
-            publisher_uri=publisher_uri,
-        )
+        # A collapsed conceptual name is warned about, not refused, without a publisher
+        # URI (r2g-arango#137); it is caught here to be printed, and nothing else is.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", CollapsedMappingWarning)
+            doc = mapping_to_csi(
+                mapping,
+                schema,
+                source_type=source_type,
+                source_ref=source_ref,
+                generated_at=generated_at,
+                label_policy=label_policy,
+                transaction_time=getattr(schema, "transaction_time", None) if schema is not None else None,
+                valid_time={"from": valid_from} if valid_from else None,
+                valid_time_source=getattr(schema, "valid_time_source", None) if schema is not None else None,
+                predecessor_fingerprint=(
+                    getattr(schema, "predecessor_fingerprint", None) if schema is not None else None
+                ),
+                curated_labels=curated,
+                publisher_uri=publisher_uri,
+            )
+        collapsed = [str(w.message) for w in caught if issubclass(w.category, CollapsedMappingWarning)]
+        for w in caught:
+            if not issubclass(w.category, CollapsedMappingWarning):
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
         if validate:
             validate_csi(doc)
         elif publisher_uri is not None or carries_identity(doc):
@@ -686,6 +699,8 @@ def export_csi(
                 raise typer.Exit(code=1)
         Path(output).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         console.print(f"[green]Wrote CSI v1 document:[/green] [bold]{output}[/bold]")
+        for message in collapsed:
+            console.print(f"[yellow]Warning:[/yellow] {escape(message)}")
         console.print(
             f"  [dim]{len(doc['conceptualModel']['entities'])} entities, "
             f"{len(doc['conceptualModel']['relationships'])} relationships"
