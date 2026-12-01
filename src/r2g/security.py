@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -170,6 +173,48 @@ def scrub_dsn_credentials(text: str) -> str:
     return _DSN_CRED_RE.sub(r"\1***:***@", text)
 
 
+# ── Connection errors (#118, #119) ───────────────────────────────────────────
+#
+# A driver's error text goes into r2g's message, and from there into logs, CLI output, the
+# UI and MCP responses, and any printed traceback. Whether a driver repeats the password or
+# token it was given depends on the driver and the failure (Snowflake's was caught doing
+# it), so connectors treat driver text as untrusted. Finding and masking the credentials is
+# relational-schema-analyzer's ``redact`` module (RSA 0.16); r2g adds one step, scrubbing
+# any ``scheme://user:pass@`` it was not told about. RSA is imported when a connection has
+# failed, not when this module loads, because modules that never connect import this one.
+
+#: What a masked credential reads as (``relational_schema_analyzer.redact.MASK``).
+SECRET_MASK = "***"
+
+
+def secrets_in(*sources: Any) -> list[str]:
+    """Every credential in ``sources``, longest first.
+
+    A source is a connection string (URL or libpq ``key=value`` form), a mapping of
+    connection parameters, or ``None``. Anything else is ignored.
+    """
+    from relational_schema_analyzer.redact import secrets_in as rsa_secrets_in
+
+    return rsa_secrets_in(*sources)
+
+
+def redact(text: str, secrets: Iterable[str]) -> str:
+    """``text`` with every secret masked (longest first) and any ``user:pass@`` scrubbed."""
+    from relational_schema_analyzer.redact import redact as rsa_redact
+
+    return scrub_dsn_credentials(rsa_redact(text, secrets))
+
+
+def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> RuntimeError:
+    """The exception to raise **``from None``** when a connection fails.
+
+    ``"<what>: <DriverError>: <driver text, secrets masked>"``. ``from None`` matters: a
+    chained ``__cause__`` is the driver's original exception, and any traceback prints it
+    unmasked.
+    """
+    return RuntimeError(f"{what}: {type(err).__name__}: {redact(str(err), secrets)}")
+
+
 def redact_source_dump(dump: dict) -> dict:
     """Return a copy of a serialized ``SourceConfig`` with its DSN masked."""
     out = dict(dump)
@@ -225,3 +270,24 @@ def redact_connection_string(url: str) -> str:
     return urlunparse(
         parsed._replace(netloc=new_netloc, query=query)
     )
+
+
+#: Bind addresses that listen only on this machine, where the Studio and the MCP server
+#: run without a token. Not ``""``: an empty bind address listens on every interface.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+def one_line(text: str) -> str:
+    """``text`` with every control or line-separator character written as its escape.
+
+    Names from a source or a mapping are written into ``#`` comment lines of files an
+    operator runs or a tool reads: generated import scripts, R2RML mappings. A newline
+    in one would end the comment and make the rest of the name a command, or a triple.
+    Escaping (``\\n``, ``\\x00``, ``\\u2028``) keeps it on its line and still readable.
+    """
+    out = []
+    for ch in text:
+        if unicodedata.category(ch)[0] == "C" or ch in "\u2028\u2029":
+            out.append(ch.encode("unicode_escape").decode("ascii"))
+        else:
+            out.append(ch)
+    return "".join(out)
