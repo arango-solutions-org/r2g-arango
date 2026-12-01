@@ -40,6 +40,12 @@ class CsiIdentityError(ValueError):
     """A publisher URI or a document's mapping ids cannot be published as they are."""
 
 
+class CollapsedMappingWarning(UserWarning):
+    """Distinct physical sources share one conceptual name, so a CSI export without a
+    publisher URI keeps only one of them (r2g-arango#137). The document is unchanged;
+    :func:`refuse_collapsed_mappings` refuses the same thing when ids are minted."""
+
+
 def normalize_publisher_uri(value: Any, *, field: str = "publisher_uri") -> str:
     """``value`` without trailing ``/``, or :class:`CsiIdentityError` naming ``field``.
 
@@ -237,26 +243,37 @@ def require_identity_integrity(document: Dict[str, Any]) -> None:
         )
 
 
+def collapsed_mappings(
+    entity_sources: Dict[str, List[str]],
+    relationship_sources: Dict[str, List[str]],
+) -> List[str]:
+    """One line per conceptual name that distinct physical sources share.
+
+    ``entity_sources`` maps each final conceptual entity name (after naming and
+    curated renames) to a description of every distinct physical source behind
+    it; ``relationship_sources`` does the same for relationship types. The
+    physical mapping is keyed by that name, so all but one source would be lost.
+    """
+    return [
+        f"{kind} {name!r} would map {len(sources)} distinct physical sources: " + "; ".join(sources)
+        for kind, by_name in (("entity", entity_sources), ("relationship", relationship_sources))
+        for name, sources in sorted(by_name.items())
+        if len(sources) > 1
+    ]
+
+
 def refuse_collapsed_mappings(
     entity_sources: Dict[str, List[str]],
     relationship_sources: Dict[str, List[str]],
 ) -> None:
     """Refuse when distinct physical sources would share one conceptual name.
 
-    ``entity_sources`` maps each final conceptual entity name (after naming and
-    curated renames) to a description of every distinct physical source behind
-    it; ``relationship_sources`` does the same for relationship types. The
-    physical mapping is keyed by that name, so a second source silently
+    The physical mapping is keyed by that name, so a second source silently
     overwrites the first and both would be published under one id. That is
-    caught here, from the inputs, because nothing in the finished document
-    still shows the source that was lost.
+    caught here, from the inputs (see :func:`collapsed_mappings`), because
+    nothing in the finished document still shows the source that was lost.
     """
-    problems = [
-        f"{kind} {name!r} would map {len(sources)} distinct physical sources: " + "; ".join(sources)
-        for kind, by_name in (("entity", entity_sources), ("relationship", relationship_sources))
-        for name, sources in sorted(by_name.items())
-        if len(sources) > 1
-    ]
+    problems = collapsed_mappings(entity_sources, relationship_sources)
     if problems:
         raise CsiIdentityError(
             "refusing to mint mapping ids: one conceptual name would identify several physical "

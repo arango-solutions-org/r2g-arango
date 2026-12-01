@@ -21,6 +21,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`export-csi` warns when two sources share one entity name or relationship type (#137, PRD
+  P12.17).** The physical mapping is keyed by that name, so without `--publisher-uri` the export
+  kept only one of the sources: a CSI declaring `Customer` twice mapped only one of the two
+  tables, and passed validation. The output is unchanged, but each such name is now reported, as
+  a `CollapsedMappingWarning` from `mapping_to_csi` and a printed warning from `export-csi`,
+  naming every source behind it. With `--publisher-uri` it is refused, as before. Rename one of
+  the sources (a curated label, or the target collection) to keep both.
+
 - **Vendored CSI schema synced to arangodb-schema-analyzer 0.21.0 (#91, PRD P12.10, P12.14).**
   `src/r2g/schemas/csi_v1.schema.json` now matches the analyzer's released 0.21.0 schema apart from
   r2g's vendored-copy `description`; the new definitions are additive, so r2g's CSI output is
