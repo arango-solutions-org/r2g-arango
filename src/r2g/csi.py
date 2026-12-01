@@ -1193,7 +1193,9 @@ def _mapping_sources(
     """
     entities: Dict[str, List[str]] = {}
     for cm in config.collections.values():
-        if cm.collection_type == "edge" or cm.is_join_table:
+        # The same rule the export uses (#88): a join table still loaded as a vertex is
+        # an entity, so it can collide with another table's name too.
+        if not is_entity_collection(cm):
             continue
         name = generated_names[cm.target_collection]
         final = plan.entity(name) if plan is not None else name

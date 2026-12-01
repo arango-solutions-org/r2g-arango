@@ -687,3 +687,34 @@ def test_asa_mints_the_same_ids_for_an_r2g_legacy_export():
     ours = _export(publisher_uri=BASE)
     assert theirs["arangoPhysicalMapping"] == ours["arangoPhysicalMapping"]
     assert theirs["physicalMapping"] == ours["physicalMapping"]
+
+
+def test_a_join_table_exported_as_an_entity_is_seen_by_the_collapse_check():
+    """A join table still loaded as a vertex is an entity (#88, ``is_entity_collection``),
+    so a publisher export refuses it sharing a name with another table, as it refuses two
+    ordinary tables; the check used to skip every flagged join table, so the two were
+    published under one id and one of them was lost."""
+    from r2g.types import ForeignKey
+
+    def table(name, cols, fks=()):
+        return Table(name=name, columns=[Column(name=c, data_type="integer") for c in cols],
+                     primary_key=[] if fks else ["id"], foreign_keys=list(fks))
+
+    schema = Schema(tables={
+        "book": table("book", ["id"]),
+        "author": table("author", ["id"]),
+        "book_author": table("book_author", ["book_id", "author_id"], [
+            ForeignKey(column="book_id", foreign_table="book", foreign_column="id"),
+            ForeignKey(column="author_id", foreign_table="author", foreign_column="id")]),
+        "book_authors": table("book_authors", ["id"]),
+    })
+    config = MappingConfig(collections={
+        "book": CollectionMapping(source_table="book", target_collection="book"),
+        "author": CollectionMapping(source_table="author", target_collection="author"),
+        "book_author": CollectionMapping(source_table="book_author",
+                                         target_collection="book_author", is_join_table=True),
+        "book_authors": CollectionMapping(source_table="book_authors",
+                                          target_collection="book_authors"),
+    })
+    with pytest.raises(CsiIdentityError, match="book_author'.*book_authors|book_authors'.*book_author"):
+        mapping_to_csi(config, schema, generated_at=TS, publisher_uri=BASE)
