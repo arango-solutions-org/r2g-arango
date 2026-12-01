@@ -19,6 +19,69 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has no key to point at. A reviewed key overlay declaring the view's key and the reference
   restores both.
 
+## [0.13.0] — 2026-12-01
+
+### Changed
+
+- **r2g requires relational-schema-analyzer 0.16 (#119).** The pin moves from
+  `>=0.11.0,<0.12.0` to `>=0.16.0,<0.17.0`. Three changes in between reach r2g:
+  - *An all-NULL sample no longer drops a foreign key.* When every sampled value in a
+    PostgreSQL reference column is NULL, foreign-key inference now treats the candidate as
+    not checked. It used to score it 0.0, which vetoes the key, so a correct inferred
+    foreign key could disappear.
+  - *An empty column is "not measured".* The denormalization probes return `None` for a
+    column with no values on PostgreSQL, MySQL and Snowflake, as they already did on SQL
+    Server and CSV. They returned 0.0, and the cross-source key check read that as "the hub
+    column is not unique" and lowered the key's score. Denormalization findings do not
+    change: they already ignored a 0.0.
+  - *Sampler errors and logs mask credentials,* and some sampler log events were renamed
+    (now `mysql_sampler_*`, `sqlserver_sampler_*` and `csv_sampler_read_failed`). A log
+    filter on the old names needs updating.
+
+### Fixed
+
+- **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
+  PostgreSQL put the driver's error text in their message and chained the driver's exception,
+  which any traceback prints raw. Snowflake masked its message, but only the password as given,
+  not percent-encoded, and then chained the raw exception too. ClickHouse and the PostgreSQL
+  CDC listener didn't wrap the connection at all. Every source connector, its bulk-read
+  session, `preview_table_rows`, and both CDC listeners now mask every credential in the
+  connection string or parameters (raw, decoded and percent-encoded) and raise without the
+  driver's exception attached. A failed connection reads `Failed to connect to MySQL:
+  OperationalError: <driver text, credentials masked>`. The helpers (`secrets_in`, `redact`,
+  `connection_error` in `r2g.security`) use relational-schema-analyzer 0.16's `redact`
+  module, with r2g's `scheme://user:pass@` scrub added (#119). This closes a gap against PRD
+  P6.1, which says passwords and key paths must not appear in client errors.
+- **Under a control plane, the sensitive-key check follows actual writes (PRD P14.18).**
+  A dry run wrote no keys but was refused when its mapping contained one built from a
+  sensitive column. A migration checked every table in the mapping, so a sensitive-key
+  table it did not reload blocked an unrelated migration. Applied loads still check all
+  included tables; applied migrations now check the same reload-table write set used by
+  their policy decision.
+- **A migration that reloads a relationship writes back every relationship stored in its
+  collection.** It dropped the whole edge collection but reloaded only the first relationship
+  stored there, so when two tables wrote into one edge collection, the other table's edges were
+  deleted and never written back.
+- **Under a control plane, a renamed collection is checked on its class after the rename
+  (PRD P14.10).** A migration may rename a collection and change its class; it was checked only
+  on the class the collection had before. A reload's writes are also recorded under the
+  database collection they go to, not the mapping key, so a renamed table's reload is recorded
+  where it happens.
+- **Under a control plane, a migration is checked on everything its reloads rewrite (#124,
+  PRD P14.10).** A reload runs the load for the tables it reloads, so reloading one
+  relationship rewrote its starting table's documents and other relationships, and reloading
+  a collection dropped and rewrote the relationships starting from it, emptying an edge
+  collection that other tables also write to. The policy was asked only about what the plan
+  named. Each is now checked, as a load of those tables is, so a user who may change one class
+  can no longer empty a collection that holds another's.
+- **The Studio's `hash` and `tokenize` masks load (PRD P5c.1.4, P9.6).** "Mask this field" writes
+  `MD5(TO_STRING(@col))` or `SHA512(TO_STRING(@col))`, which only ArangoDB evaluated, so mapping
+  validation refused them and neither a load nor a migration could use either mask; only `redact`
+  and `nullify` worked. r2g now evaluates `MD5` and `SHA512` itself, with ArangoDB's digests
+  (lower-case hex of the value's text; checked against ArangoDB 3.12). One difference: a blank
+  value stays blank, where ArangoDB would digest the empty text. A mapping that used these
+  functions elsewhere now has them evaluated by r2g instead of ArangoDB.
+
 ## [0.12.0] — 2026-11-24
 
 ### Added
@@ -89,6 +152,27 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load wrote documents and edge endpoints that a later stream or CDC run could not
   find. A separator containing `[` or `]`, which `--merge-attributes` cannot express,
   is now refused with a pointer to JSONL mode.
+- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
+  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
+  run left the first run's extra chunk files beside a manifest that did not list them. A run that
+  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
+  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
+  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
+  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
+  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
+  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
+  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
+  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
+  kept, except one at a path the new run writes, which is overwritten as before, and anything at
+  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
+  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
+  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
+  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
+  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
+  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
+  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
+  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
+  which the next run removes.
 
 ### Security
 
@@ -1427,7 +1511,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.10.0...v0.11.0
