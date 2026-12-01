@@ -271,7 +271,12 @@ def mapping_to_r2rml(
     # the class IRI the fabric queries with), for resolving FK edge endpoints
     # to the TriplesMaps that host them. Physical table/column names stay in
     # rr:tableName / rr:column / rr:template.
-    from .csi import curated_plan_for_mapping, entity_names_for_mapping, owl_property_name
+    from .csi import (
+        curated_plan_for_mapping,
+        entity_names_for_mapping,
+        is_entity_collection,
+        owl_property_name,
+    )
 
     generated_names, _ = entity_names_for_mapping(config, schema)
 
@@ -296,7 +301,7 @@ def mapping_to_r2rml(
     entity_by_source: Dict[str, str] = {
         cm.source_table: _entity(generated_names[cm.target_collection])
         for cm in config.collections.values()
-        if cm.collection_type != "edge" and not cm.is_join_table
+        if is_entity_collection(cm)
     }
     strangers = sorted({entity for entity, _ in renames} - set(entity_by_source.values()))
     if strangers:
@@ -334,7 +339,7 @@ def mapping_to_r2rml(
     ]
 
     for cm in config.collections.values():
-        if cm.collection_type == "edge" or cm.is_join_table:
+        if not is_entity_collection(cm):
             continue
         # CC-12 conceptual class name; physical names stay in the logical table.
         generated_entity = generated_names[cm.target_collection]
@@ -348,7 +353,20 @@ def mapping_to_r2rml(
 
         notes: List[str] = []
         pk = list(table.primary_key or [])
-        if not pk:
+        fk_cols = list(dict.fromkeys(c for fk in table.foreign_keys for c in fk.columns))
+        if not pk and cm.is_join_table and fk_cols:
+            # A NULL in a template column yields no subject (R2RML 7.3), so a
+            # nullable junction column such as created_at would drop the row.
+            # NOT NULL columns (position, quantity) stay, so rows that repeat a
+            # foreign-key pair keep distinct subjects, as the load keeps them.
+            pk = fk_cols + [
+                c.name for c in table.columns if c.name not in fk_cols and not c.is_nullable
+            ]
+            notes.append(
+                f"# NOTE: {cm.source_table!r} has no primary key; subject template "
+                f"uses its foreign-key and NOT NULL columns"
+            )
+        elif not pk:
             # R2RML needs a subject; with no declared PK, template over every
             # column so rows still get distinct (if verbose) IRIs.
             pk = [c.name for c in table.columns]
