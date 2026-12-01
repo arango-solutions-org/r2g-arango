@@ -9,6 +9,12 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Under a control plane, the sensitive-key check follows actual writes (PRD P14.18).**
+  A dry run wrote no keys but was refused when its mapping contained one built from a
+  sensitive column. A migration checked every table in the mapping, so a sensitive-key
+  table it did not reload blocked an unrelated migration. Applied loads still check all
+  included tables; applied migrations now check the same reload-table write set used by
+  their policy decision.
 - **A migration that reloads a relationship writes back every relationship stored in its
   collection.** It dropped the whole edge collection but reloaded only the first relationship
   stored there, so when two tables wrote into one edge collection, the other table's edges were

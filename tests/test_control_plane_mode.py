@@ -958,7 +958,7 @@ class TestTheGateHoldsUnderAControlPlane:
 
     def test_a_sensitive_key_is_refused(self, governed, setup):
         """A key is built from the row's values, so a sensitive primary key reaches the
-        graph whatever the gate excludes; such a load or migration is refused."""
+        graph whatever the gate excludes; an operation that writes it is refused."""
         tmp_path, configs = setup
         (tmp_path / "customer-360.yaml").write_text(self.PLAIN)
         self._loaded(governed, tmp_path)  # keyed by id: loads
@@ -968,10 +968,9 @@ class TestTheGateHoldsUnderAControlPlane:
         table.primary_key = ["ssn"]
         catalog.create_snapshot("src", snap.schema_data)
         loads = len(configs)
-        for route in ("load", "migrate"):
-            r = governed.post(f"/api/projects/customer-360/{route}", headers=bearer(), json={})
-            assert r.status_code == 403, (route, r.text)
-            assert "t.ssn" in r.json()["detail"] and "key overlay" in r.json()["detail"]
+        r = governed.post("/api/projects/customer-360/load", headers=bearer(), json={})
+        assert r.status_code == 403, r.text
+        assert "t.ssn" in r.json()["detail"] and "key overlay" in r.json()["detail"]
         assert len(configs) == loads
         # An empty include list is every table to the pipeline, so it is to the check.
         r = governed.post("/api/projects/customer-360/load", headers=bearer(),
@@ -982,6 +981,61 @@ class TestTheGateHoldsUnderAControlPlane:
         r = governed.post("/api/projects/customer-360/load", headers=bearer(),
                           json={"exclude_tables": ["t"]})
         assert r.status_code == 202, r.text
+        # A dry run writes no key, for either operation.
+        r = governed.post("/api/projects/customer-360/load", headers=bearer(),
+                          json={"dry_run": True})
+        assert r.status_code == 202, r.text
+        changed = self.PLAIN.replace("edges", "    exclude_fields: [name]\nedges")
+        (tmp_path / "customer-360.yaml").write_text(changed)
+        r = governed.post("/api/projects/customer-360/migrate", headers=bearer(),
+                          json={"dry_run": True})
+        assert r.status_code == 200, r.text
+        # Applying that migration reloads t, so it would write the sensitive key.
+        r = governed.post("/api/projects/customer-360/migrate", headers=bearer(), json={})
+        assert r.status_code == 403, r.text
+        assert "t.ssn" in r.json()["detail"] and "key overlay" in r.json()["detail"]
+
+    def test_an_unrelated_migration_is_not_blocked_by_a_sensitive_key(
+        self, governed, setup
+    ):
+        """A migration checks keys only for tables its reload write set contains."""
+        from r2g.types import Column, Table
+
+        tmp_path, _configs = setup
+        (tmp_path / "customer-360.yaml").write_text(self.PLAIN)
+        self._loaded(governed, tmp_path)
+        catalog = CatalogManager(tmp_path)
+        snap = catalog.get_latest_snapshot("src")
+        snap.schema_data.tables["t"].primary_key = ["ssn"]
+        snap.schema_data.tables["safe"] = Table(
+            name="safe",
+            columns=[
+                Column(
+                    name="id",
+                    data_type="integer",
+                    is_nullable=False,
+                    is_primary_key=True,
+                )
+            ],
+            primary_key=["id"],
+        )
+        catalog.create_snapshot("src", snap.schema_data)
+        (tmp_path / "customer-360.yaml").write_text(
+            self.PLAIN.replace(
+                "edges",
+                "  safe:\n    source_table: safe\n"
+                "    target_collection: safe\nedges",
+            )
+        )
+
+        response = governed.post(
+            "/api/projects/customer-360/migrate",
+            headers=bearer(),
+            json={},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["report"]["errors"] == []
 
     @pytest.mark.parametrize("kind", ["redact", "nullify", "hash", "tokenize"])
     def test_every_mask_the_studio_offers_loads(self, governed, setup, kind):
