@@ -7,6 +7,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Vendored CSI schema synced to arangodb-schema-analyzer 0.21.0 (#91, PRD P12.10, P12.14).**
+  `src/r2g/schemas/csi_v1.schema.json` now matches the analyzer's released 0.21.0 schema apart from
+  r2g's vendored-copy `description`; the new definitions are additive, so r2g's CSI output is
+  unchanged. The `[test]`/`[dev]` analyzer range is now `>=0.21.0,<0.23`. No runtime dependency.
+
 ### Fixed
 
 - **The R2RML can name collided labels as the CSI does (#17).** `export-csi` qualifies an
