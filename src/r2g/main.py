@@ -595,6 +595,15 @@ def export_csi(
     allow_unapplied_labels: bool = typer.Option(
         False, "--allow-unapplied-labels", help=_ALLOW_UNAPPLIED_HELP
     ),
+    publisher_uri: Optional[str] = typer.Option(
+        None,
+        "--publisher-uri",
+        help=(
+            "Publish mapping ids under this absolute http(s) URI (no query or fragment; "
+            "a trailing / is dropped). Ids are deterministic for the same names; a rename "
+            "changes them. Refused when two physical sources would share one conceptual name."
+        ),
+    ),
 ) -> None:
     """Emit a forward CSI v1 interchange document from an r2g mapping.
 
@@ -609,10 +618,15 @@ def export_csi(
     qualifies them.
 
     ``--curated-labels`` applies a curator's names (P12.12) before that check.
+
+    ``--publisher-uri`` gives every mapping entry a publisher-scoped id
+    (r2g-arango#91). ``--no-validate`` skips the JSON Schema only: mapping-id
+    integrity is checked whenever the document carries ids.
     """
     from datetime import datetime, timezone
 
     from r2g.csi import mapping_to_csi, validate_csi
+    from r2g.csi_identities import carries_identity, require_identity_integrity
     from r2g.curated_labels import CuratedPlan, load_curated_labels
 
     # Validated before the try: typer.Exit is an Exception, so raising it inside
@@ -654,9 +668,14 @@ def export_csi(
                 getattr(schema, "predecessor_fingerprint", None) if schema is not None else None
             ),
             curated_labels=curated,
+            publisher_uri=publisher_uri,
         )
         if validate:
             validate_csi(doc)
+        elif publisher_uri is not None or carries_identity(doc):
+            # --no-validate skips the JSON Schema, never mapping-id integrity:
+            # an id published wrong is referenced by every consumer that read it.
+            require_identity_integrity(doc)
         if curated is not None:
             plan = CuratedPlan(records=doc["provenance"]["curatedLabels"])
             if not _report_curated_plan(plan) and not allow_unapplied_labels:
@@ -742,6 +761,13 @@ def export_r2rml(
     allow_unapplied_labels: bool = typer.Option(
         False, "--allow-unapplied-labels", help=_ALLOW_UNAPPLIED_HELP
     ),
+    csi_file: Optional[str] = typer.Option(
+        None,
+        "--csi",
+        help="CSI JSON written by export-csi from the same mapping: each column predicate "
+        "takes the name the CSI's label-collision renames gave it, so every CSI property "
+        "backed by a column has a predicate map. Without it, a collided label keeps its bare name.",
+    ),
 ) -> None:
     """Emit an R2RML mapping (relational -> RDF) for SPARQL->SQL pushdown via Ontop.
 
@@ -749,7 +775,8 @@ def export_r2rml(
     relational database with no data movement. Concept IRIs default to the same
     namespace the AQL leg uses, so both federation legs share one vocabulary.
     ``--curated-labels`` must be the same file given to ``export-csi``, or the
-    two legs will name concepts differently.
+    two legs will name concepts differently. ``--csi`` makes the predicates
+    follow that CSI's label-collision renames (r2g-arango#17).
     """
     from r2g.csi import curated_plan_for_mapping, is_entity_collection
     from r2g.curated_labels import load_curated_labels
@@ -767,6 +794,7 @@ def export_r2rml(
                     f"(--allow-unapplied-labels to write anyway).[/red]"
                 )
                 raise typer.Exit(code=1)
+        csi = json.loads(Path(csi_file).read_text(encoding="utf-8")) if csi_file else None
         ttl = mapping_to_r2rml(
             mapping,
             schema,
@@ -774,6 +802,7 @@ def export_r2rml(
             resource_base=resource_base,
             source_type=source_type,
             curated_labels=curated,
+            csi=csi,
         )
         Path(output).write_text(ttl, encoding="utf-8")
         n_entities = sum(1 for cm in mapping.collections.values() if is_entity_collection(cm))
