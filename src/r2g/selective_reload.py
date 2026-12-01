@@ -200,13 +200,11 @@ class SelectiveReloader:
             })
             return
 
-        edge_def = None
-        for e in self.config.edges:
-            if e.edge_collection == action.collection:
-                edge_def = e
-                break
+        # Every relationship stored in the collection: it is dropped whole below, so each
+        # must be written back, not only the first one found (#124 follow-up).
+        edge_defs = [e for e in self.config.edges if e.edge_collection == action.collection]
 
-        if edge_def is None:
+        if not edge_defs:
             report.actions_skipped.append({
                 "action": "reload_edge",
                 "collection": action.collection,
@@ -218,7 +216,7 @@ class SelectiveReloader:
         self.writer.ensure_collection(action.collection, edge=True)
 
         pipeline = self._make_pipeline(
-            include_tables={edge_def.from_collection}, drop_collections=False
+            include_tables={e.from_collection for e in edge_defs}, drop_collections=False
         )
         results = pipeline.run()
         rows = sum(c for _, c in results.get("edges", []))
