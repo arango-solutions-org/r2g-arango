@@ -242,6 +242,7 @@ pipx install 'r2g-arango[mysql,ui]'                 # mapping studio against MyS
 pipx install 'r2g-arango[sqlserver,ui]'             # mapping studio against SQL Server
 pipx install 'r2g-arango[postgres,kafka]'           # batch load + Kafka CDC worker
 pipx install 'r2g-arango[snowflake,ui]'             # Snowflake source via the studio
+pipx install 'r2g-arango[snowflake,ui,ontology]'    # + import a curated ontology (OWL/Turtle)
 pipx install 'r2g-arango[clickhouse,ui]'            # ClickHouse source via the studio
 pipx install 'r2g-arango[postgres,llm]'             # PG + AI ontology suggestions (Phase 10)
 pipx install 'r2g-arango[postgres,ontology]'        # PG + deterministic ontology engine (Phase 10)
@@ -342,6 +343,13 @@ In Studio, **Load** uses the direct streaming path from Snowflake to ArangoDB.
 batch artifact; it does not execute the script or create its input files. The
 bundled live demo and role/setup instructions are in
 `examples/snowflake_customer_360/README.md`.
+
+For a governed handoff built from a curated OWL/Turtle physical mapping, follow
+the [curated ontology approval-bundle workflow](docs/CURATED-ONTOLOGY-BUNDLES.md).
+It pins one source snapshot and registered ArangoDB target, reconciles the
+ontology before project creation. The secret-free package for IT to inspect
+and approve before extraction or import is designed there but not built yet
+(PRD P6.14).
 
 ### 1. Extract schema from PostgreSQL
 
