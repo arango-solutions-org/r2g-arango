@@ -266,7 +266,8 @@ def _build_graph_creation_arangosh(
 
     js_lines = [
         'var graph = require("@arangodb/general-graph");',
-        f"try {{ graph._drop({json.dumps(graph_name)}, true); }} catch(e) {{}}",
+        # Drop only the graph definition: dropCollections=true would empty what was just loaded.
+        f"try {{ graph._drop({json.dumps(graph_name)}); }} catch(e) {{}}",
         "var edgeDefs = [",
         ",\n".join(rel_parts),
         "];",

@@ -433,6 +433,43 @@ class TestLpgPipelineRouting:
         dropped = [c.args[0] for c in writer.drop_collection.call_args_list]
         assert sorted(dropped) == ["edges", "nodes"]
 
+    def test_partial_run_keeps_the_shared_lpg_collections(self, writer):
+        """A reload of one table dropped the shared node and edge collections and wrote back
+        only that table: every other label was erased."""
+        _run("lpg", writer, drop_collections=True, include_tables={"orders"})
+        # orders writes every edge, so the edge collection is rewritten whole; nodes is shared.
+        assert [c.args[0] for c in writer.drop_collection.call_args_list] == ["edges"]
+
+    def test_pg_partial_run_drops_only_collections_it_rewrites_whole(self, writer):
+        _run("pg", writer, drop_collections=True, include_tables={"orders"})
+        dropped = [c.args[0] for c in writer.drop_collection.call_args_list]
+        assert sorted(dropped) == ["Order", "placedBy"]
+
+    def test_edge_collection_shared_by_two_relationships(self, writer):
+        """Each relationship dropped the shared edge collection before writing, so the
+        second erased the first's edges; a run of one table erased the other's."""
+        schema, config, connector = _two_table_setup("pg")
+        config.edges.append(
+            EdgeDefinition(
+                edge_collection="placedBy",
+                from_collection="accounts",
+                to_collection="accounts",
+                from_fields=["id"],
+                to_fields=["id"],
+            )
+        )
+
+        def dropped(**kw):
+            writer.drop_collection.reset_mock()
+            StreamingPipeline(
+                source_connector=connector, arango_writer=writer, schema=schema,
+                config=config, drop_collections=True, **kw,
+            ).run()
+            return sorted(c.args[0] for c in writer.drop_collection.call_args_list)
+
+        assert dropped() == ["Account", "Order", "placedBy"]
+        assert dropped(include_tables={"orders"}) == ["Order"]
+
     def test_indexes_are_provisioned_with_the_right_edge_flag(self, writer):
         _run("lpg", writer)
         calls = {c.args[0]: c for c in writer.ensure_indexes.call_args_list}

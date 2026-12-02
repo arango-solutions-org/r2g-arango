@@ -181,10 +181,6 @@ class StreamingPipeline:
         from r2g.lpg import edge_indexes, vertex_indexes
 
         lpg = self.config.lpg
-        if self.drop_collections:
-            # Edges first: they reference the nodes.
-            self.writer.drop_collection(lpg.edge_collection)
-            self.writer.drop_collection(lpg.node_collection)
         self.writer.ensure_indexes(lpg.node_collection, vertex_indexes(lpg), edge=False)
         self.writer.ensure_indexes(lpg.edge_collection, edge_indexes(lpg), edge=True)
         logger.info(
@@ -192,6 +188,31 @@ class StreamingPipeline:
             node_collection=lpg.node_collection,
             edge_collection=lpg.edge_collection,
         )
+
+    def _drop_target_collections(self) -> None:
+        """Drop each target collection once, before any table writes to it.
+
+        Several tables can write one collection (two tables mapped to one target, two
+        relationships sharing an edge collection, every type in the LPG layout). Dropping
+        per table erased the rows of the tables written before it, and a run limited to some
+        tables erased the rows of the tables it left out. So a collection is dropped only
+        when every table that writes it is part of this run; otherwise its rows are replaced
+        in place.
+        """
+        lpg = self._lpg
+        writers: dict[str, set[str]] = {}
+        for cm in self.config.collections.values():
+            if cm.collection_type == "document":
+                name = lpg.node_collection if lpg is not None else cm.target_collection
+                writers.setdefault(name, set()).add(cm.source_table)
+        for edge_def in self.config.edges:
+            name = lpg.edge_collection if lpg is not None else edge_def.edge_collection
+            writers.setdefault(name, set()).add(edge_def.from_collection)
+        for name, tables in writers.items():
+            if all(self._should_include_table(t) for t in tables):
+                self.writer.drop_collection(name)
+            else:
+                logger.info("shared_collection_kept", collection=name)
 
     def _should_skip_collection(self, writer: ArangoWriter, collection_name: str) -> bool:
         if not self.skip_existing:
@@ -385,8 +406,6 @@ class StreamingPipeline:
         if not self.dry_run and lpg is None:
             if self._should_skip_collection(w, target):
                 return (target, 0)
-            if self.drop_collections:
-                w.drop_collection(target)
             w.ensure_collection(target, edge=False)
 
         if not table_def.primary_key:
@@ -483,8 +502,6 @@ class StreamingPipeline:
         if not self.dry_run and lpg is None:
             if self._should_skip_collection(w, edge_name):
                 return (edge_name, 0)
-            if self.drop_collections:
-                w.drop_collection(edge_name)
             w.ensure_collection(edge_name, edge=True)
 
         from r2g.config import ConfigManager
@@ -680,6 +697,9 @@ class StreamingPipeline:
         # graph is recreated from the current edge definitions at the end.
         if not self.dry_run and self.drop_collections and graph_name:
             self.writer.drop_named_graph(graph_name)
+
+        if not self.dry_run and self.drop_collections and not self.skip_existing:
+            self._drop_target_collections()
 
         # Hoisted out of the per-table path on purpose — see
         # _prepare_lpg_collections. Covers both the sequential and parallel

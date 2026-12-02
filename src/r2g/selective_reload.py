@@ -10,6 +10,9 @@ from r2g.types import RESERVED_ATTRIBUTES
 
 logger = get_logger(__name__)
 
+_RELOADS = {"reload_collection", "reload_edge"}
+_CHANGES_COLLECTIONS = _RELOADS | {"drop_collection", "drop_edge", "rename_collection"}
+
 
 @dataclass
 class ReloadReport:
@@ -74,6 +77,9 @@ class SelectiveReloader:
     def execute(self, dry_run: bool = False) -> ReloadReport:
         """Execute the reload plan. Returns a report of what was done.
 
+        The plan stops at the first failed action: later actions assume the earlier ones
+        happened, and a drop that runs after a failed step loses data that nothing reloads.
+
         Before any action writes, the mapping fingerprint is removed from the
         ``_cdf_ingest`` record of every collection the new mapping writes and every
         collection the plan names (renamed, dropped or reloaded ones included): a
@@ -82,17 +88,37 @@ class SelectiveReloader:
         the CLI's ``selective-reload`` and the Studio's migrate endpoint.
         """
         report = ReloadReport()
-        if not dry_run and self.plan.actions:
+        if dry_run:
+            for action in self.plan.actions:
+                report.actions_skipped.append({
+                    "action": action.action_type,
+                    "collection": action.collection,
+                    "reason": action.reason,
+                })
+            return report
+
+        types = {a.action_type for a in self.plan.actions}
+        if types & _RELOADS and not (
+            self._has_source() and self.schema is not None and self.config is not None
+        ):
+            # Refuse before any change: dropping and then skipping the reload loses the data.
+            report.errors.append({
+                "action": "plan",
+                "collection": "",
+                "error": "the plan reloads data but no source connection, schema and config "
+                "were given; nothing was changed",
+            })
+            return report
+
+        if self.plan.actions:
             report.fingerprints_cleared = sorted(self._clear_fingerprints())
+
+        # ArangoDB refuses to drop or rename a collection that is part of a named graph
+        # (ERR 1942), so the definition goes first; the collections are kept.
+        graph = self.graph_name if types & _CHANGES_COLLECTIONS else None
+        graph_dropped = graph is not None and self.writer.drop_named_graph(graph)
         for action in self.plan.actions:
             try:
-                if dry_run:
-                    report.actions_skipped.append({
-                        "action": action.action_type,
-                        "collection": action.collection,
-                        "reason": action.reason,
-                    })
-                    continue
                 self._dispatch(action, report)
             except Exception as e:
                 report.errors.append({
@@ -106,6 +132,12 @@ class SelectiveReloader:
                     collection=action.collection,
                     error=str(e),
                 )
+                break
+        if graph is not None and graph_dropped and not report.errors and not self.writer.db.has_graph(graph):
+            self._rebuild_graph(
+                ReloadAction(action_type="rebuild_graph", collection="", reason="restore named graph"),
+                report,
+            )
         return report
 
     def _clear_fingerprints(self) -> set[str]:
@@ -149,6 +181,14 @@ class SelectiveReloader:
         )
         if old_name == new_name:
             return
+        db = self.writer.db
+        if db.has_collection(new_name) and db.has_collection(old_name):
+            # An earlier failed run can leave the new name created empty beside the data.
+            if db.collection(new_name).count():
+                raise RuntimeError(
+                    f"cannot rename {old_name!r} to {new_name!r}: both exist and hold documents"
+                )
+            db.delete_collection(new_name)
         # Idempotent: if the new collection already exists (e.g. rerun), skip.
         if self.writer.db.has_collection(new_name):
             report.actions_skipped.append({
@@ -189,14 +229,6 @@ class SelectiveReloader:
 
     def _reload_collection(self, action: ReloadAction, report: ReloadReport) -> None:
         """Reload a single document collection from the source."""
-        if not self._has_source() or self.schema is None or self.config is None:
-            report.actions_skipped.append({
-                "action": "reload_collection",
-                "collection": action.collection,
-                "reason": "no PostgreSQL connection configured",
-            })
-            return
-
         target_tables = set()
         for cm in self.config.collections.values():
             if cm.target_collection == action.collection:
@@ -212,6 +244,7 @@ class SelectiveReloader:
 
         pipeline = self._make_pipeline(include_tables=target_tables, drop_collections=True)
         results = pipeline.run()
+        _raise_on_row_errors(results)
         rows = sum(c for _, c in results.get("documents", []))
         report.rows_reloaded += rows
         report.actions_executed.append({
@@ -223,14 +256,6 @@ class SelectiveReloader:
 
     def _reload_edge(self, action: ReloadAction, report: ReloadReport) -> None:
         """Reload a single edge collection from the source."""
-        if not self._has_source() or self.schema is None or self.config is None:
-            report.actions_skipped.append({
-                "action": "reload_edge",
-                "collection": action.collection,
-                "reason": "no PostgreSQL connection configured",
-            })
-            return
-
         # Every relationship stored in the collection: it is dropped whole below, so each
         # must be written back, not only the first one found (#124 follow-up).
         edge_defs = [e for e in self.config.edges if e.edge_collection == action.collection]
@@ -250,6 +275,7 @@ class SelectiveReloader:
             include_tables={e.from_collection for e in edge_defs}, drop_collections=False
         )
         results = pipeline.run()
+        _raise_on_row_errors(results)
         rows = sum(c for _, c in results.get("edges", []))
         report.rows_reloaded += rows
         report.actions_executed.append({
@@ -320,3 +346,12 @@ class SelectiveReloader:
             "collection": self.graph_name,
             "reason": action.reason,
         })
+
+
+def _raise_on_row_errors(results: dict[str, Any]) -> None:
+    """A reload whose rows failed is a failed action, not a reload of every row read."""
+    errors: dict[str, list[str]] = results.get("errors") or {}
+    failed = sum(len(e) for e in errors.values())
+    if failed:
+        where = ", ".join(sorted(errors))
+        raise RuntimeError(f"{failed} row error(s) while reloading {where}")
