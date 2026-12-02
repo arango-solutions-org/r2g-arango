@@ -89,6 +89,16 @@ def _owners_of(entity: dict[str, Any]) -> list[str]:
 # Page size of list calls; every page is read (``paging.after``).
 _PAGE_LIMIT = 1000
 
+
+def _more_restrictive_tier(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    """Of two tier FQNs, the one at the higher sensitivity level (``a`` on a tie)."""
+    from r2g.classification import sensitivity_rank, tier_of
+
+    if a is None or b is None:
+        return a or b
+    rank = {t: sensitivity_rank(tier_of(Classification(tier=t))) for t in (a, b)}
+    return b if rank[b] > rank[a] else a
+
 def _column_classifications(entity: dict[str, Any]) -> dict[str, Classification]:
     """Per-column classifications from a table entity's ``columns`` field."""
     out: dict[str, Classification] = {}
@@ -446,7 +456,7 @@ class OpenMetadataProvider:
                     "glossary_terms": list(
                         dict.fromkeys([*held.glossary_terms, *cls.glossary_terms])
                     ),
-                    "tier": held.tier or cls.tier,
+                    "tier": _more_restrictive_tier(held.tier, cls.tier),
                 })
         return out
 

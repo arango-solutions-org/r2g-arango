@@ -319,6 +319,23 @@ class TestClassificationCapture:
         assert cols["ssn"].tags == ["PII.Sensitive", "PII.NonSensitive"]
         assert cols["email"].tags == ["PII.NonSensitive"]
 
+    def test_same_table_name_keeps_the_more_restrictive_tier(self):
+        p = _provider()
+        asset = p.get_asset("pg.shop.public")
+
+        def col(tier):
+            return {"name": "ssn", "tags": [{"tagFQN": tier, "labelType": "Manual"}]}
+
+        def _two(path, params=None):
+            if path == "/tables":
+                return {"data": [{"name": "customers", "columns": [col("Tier.Tier4")]},
+                                 {"name": "customers", "columns": [col("Tier.Tier1")]}]}
+            return _fake_get(path, params)
+
+        p._get = _two  # type: ignore[method-assign]
+        cols = p.resolve_source(asset).column_classifications["customers"]
+        assert cols["ssn"].tier == "Tier.Tier1"
+
     def test_no_credentials_in_resolved_classifications(self):
         p = _provider()
         resolved = p.resolve_source(p.get_asset("pg.shop.public.users"))
