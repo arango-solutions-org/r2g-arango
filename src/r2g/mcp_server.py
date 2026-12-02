@@ -692,6 +692,9 @@ def start_load(
 
     try:
         config = ConfigManager.load_config(project.mapping_config_path)
+        from r2g.config import refuse_unreachable_edges
+
+        refuse_unreachable_edges(snap.schema_data, config)  # #154: no edge to no document
         conn_str = _resolve_conn_string(source.connection_string)
 
         writer = ArangoWriter(

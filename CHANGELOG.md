@@ -40,6 +40,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
 
+### Fixed
+
+- **A mapping whose edges would point at no document is refused on every load path (#154, PRD
+  P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
+  documents are keyed by their primary key in key order (or every column without one). An edge to
+  a non-primary UNIQUE key, or to a composite key's columns listed in another order, loaded edges
+  that pointed at nothing, and so did a join table whose foreign key does. Such a mapping is now
+  refused before anything is written, naming the edge and the target's key: by `validate_config`
+  (the Studio's load, migrate and arangoimport preview), `transform-edges`, `transform-all`,
+  `generate-csv-import`, `stream`, `cdc-start`, `kafka-start`, `selective-reload` and the MCP
+  server's `start_load`. Point the edge at the target's key, or leave it out.
+
 ## [0.16.0] — 2026-12-02
 
 ### Added
