@@ -109,11 +109,11 @@ class TestTheControlPlanesOwnReads:
     the project ontology to where its data lives, and reads nothing else with it."""
 
     def test_its_service_token_reads_a_projects_mapping(self, governed):
-        # Past the gate: the route answers (400, the fixture's source has no snapshot),
+        # Past the gate: the route answers (409, the fixture's pinned snapshot is absent),
         # where a forged token is refused at the gate.
         for name in ("customer-360", "someone-elses"):
             path = f"/api/projects/{name}/graph-data"
-            assert governed.get(path, headers=bearer(SERVICE)).status_code == 400
+            assert governed.get(path, headers=bearer(SERVICE)).status_code == 409
             assert governed.get(path, headers=bearer("forged")).status_code == 401
 
     def test_its_service_token_reads_nothing_else(self, governed):
@@ -125,7 +125,7 @@ class TestTheControlPlanesOwnReads:
 
     def test_a_users_context_still_reads_only_the_project_it_opens(self, governed):
         assert governed.get("/api/projects/customer-360/graph-data",
-                            headers=bearer()).status_code == 400
+                            headers=bearer()).status_code == 409
         assert governed.get("/api/projects/someone-elses/graph-data",
                             headers=bearer()).status_code == 404
 
@@ -429,7 +429,7 @@ def test_the_page_renews_its_context_for_r2g():
 def test_api_fetch_keeps_the_auth_header_when_a_caller_passes_headers():
     """Spreading opts after headers used to let a caller's headers drop the token."""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
-    assert "{ ...opts, headers: _authHeaders(opts.headers) }" in html
+    assert "{ ...opts, headers: _authHeaders(opts.headers, includeJson) }" in html
     assert "{ headers: _authHeaders(opts.headers), ...opts }" not in html
 
 
@@ -721,7 +721,8 @@ class TestATargetIsBoundAtCreation:
         monkeypatch.setenv("ARANGO_PASSWORD", "server-env-secret")
         catalog = CatalogManager(tmp_path)
         (tmp_path / "t.csv").write_text("id,name\n1,a\n")
-        catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
+        # The projects exist before this snapshot, so each is pinned to it (P6.12).
+        snap = catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
             Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
             Column(name="name", data_type="text", is_nullable=True)], primary_key=["id"])}))
         catalog.add_target("tgt-a", endpoint="http://arango-a:8529", database="graph_a",
@@ -731,7 +732,7 @@ class TestATargetIsBoundAtCreation:
         for name, tgt in (("customer-360", "tgt-a"), ("someone-elses", "tgt-b")):
             (tmp_path / f"{name}.yaml").write_text(
                 "collections:\n  t:\n    source_table: t\n    target_collection: t\nedges: []\n")
-            catalog.update_project(name, target_name=tgt)
+            catalog.update_project(name, target_name=tgt, schema_snapshot_id=snap.id)
         seen: dict[str, Any] = {}
 
         class Writer:
@@ -888,7 +889,8 @@ class TestTheGateHoldsUnderAControlPlane:
         from r2g.ui import server
 
         catalog = CatalogManager(tmp_path)
-        catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
+        # The project exists before this snapshot, so it is pinned to it (P6.12).
+        snap = catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
             Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
             Column(name="name", data_type="text", is_nullable=True),
             Column(name="ssn", data_type="text", is_nullable=True,
@@ -896,7 +898,7 @@ class TestTheGateHoldsUnderAControlPlane:
         ], primary_key=["id"])}))
         catalog.add_target("tgt-a", endpoint="http://arango-a:8529", database="graph_a",
                            username="a", password="pw-a")
-        catalog.update_project("customer-360", target_name="tgt-a")
+        catalog.update_project("customer-360", target_name="tgt-a", schema_snapshot_id=snap.id)
         configs: list[Any] = []
 
         class Writer:
@@ -967,6 +969,10 @@ class TestTheGateHoldsUnderAControlPlane:
         table = snap.schema_data.tables["t"]
         table.primary_key = ["ssn"]
         catalog.create_snapshot("src", snap.schema_data)
+        # The project reads the snapshot it is pinned to (P6.12): rebase it onto this one.
+        r = governed.post("/api/projects/customer-360/rebase-snapshot", headers=bearer(),
+                          json={"apply": True})
+        assert r.status_code == 200, r.text
         loads = len(configs)
         r = governed.post("/api/projects/customer-360/load", headers=bearer(), json={})
         assert r.status_code == 403, r.text
@@ -1026,6 +1032,21 @@ class TestTheGateHoldsUnderAControlPlane:
             primary_key=["id"],
         )
         catalog.create_snapshot("src", snap.schema_data)
+        # The project reads the snapshot it is pinned to (P6.12): rebase it onto this one.
+        r = governed.post("/api/projects/customer-360/rebase-snapshot", headers=bearer(),
+                          json={"apply": True})
+        assert r.status_code == 200, r.text
+        # A rebase invalidates the earlier load (#106), so the project is loaded again,
+        # leaving out t, whose key is now sensitive: a full load would be refused for it.
+        r = governed.post("/api/projects/customer-360/load", headers=bearer(),
+                          json={"exclude_tables": ["t"]})
+        assert r.status_code == 202, r.text
+        for _ in range(50):
+            if CatalogManager(tmp_path).get_project("customer-360").loaded_mapping:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("the load never recorded its mapping")
         (tmp_path / "customer-360.yaml").write_text(
             self.PLAIN.replace(
                 "edges",
