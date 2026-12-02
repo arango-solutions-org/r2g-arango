@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -595,6 +596,24 @@ def export_csi(
     allow_unapplied_labels: bool = typer.Option(
         False, "--allow-unapplied-labels", help=_ALLOW_UNAPPLIED_HELP
     ),
+    publisher_uri: Optional[str] = typer.Option(
+        None,
+        "--publisher-uri",
+        help=(
+            "Publish mapping ids under this absolute http(s) URI (no query or fragment; "
+            "a trailing / is dropped). Ids are deterministic for the same names; a rename "
+            "changes them. Refused when two physical sources would share one conceptual name."
+        ),
+    ),
+    allow_collapsed_names: bool = typer.Option(
+        False,
+        "--allow-collapsed-names",
+        help=(
+            "Write the CSI even when two physical sources share one conceptual entity name or "
+            "relationship type, which keeps only one of them, as earlier releases did. Without "
+            "--publisher-uri only; a publisher export always refuses."
+        ),
+    ),
 ) -> None:
     """Emit a forward CSI v1 interchange document from an r2g mapping.
 
@@ -609,10 +628,23 @@ def export_csi(
     qualifies them.
 
     ``--curated-labels`` applies a curator's names (P12.12) before that check.
+
+    ``--publisher-uri`` gives every mapping entry a publisher-scoped id
+    (r2g-arango#91). ``--no-validate`` skips the JSON Schema only: mapping-id
+    integrity is checked whenever the document carries ids.
+
+    Two physical sources sharing one conceptual name (``customer`` and ``customers``
+    both ``Customer``) leave all but one of them out of the document, so the export is
+    refused, naming them; ``--allow-collapsed-names`` writes it anyway (r2g-arango#137).
     """
     from datetime import datetime, timezone
 
     from r2g.csi import mapping_to_csi, validate_csi
+    from r2g.csi_identities import (
+        CollapsedMappingWarning,
+        carries_identity,
+        require_identity_integrity,
+    )
     from r2g.curated_labels import CuratedPlan, load_curated_labels
 
     # Validated before the try: typer.Exit is an Exception, so raising it inside
@@ -640,23 +672,45 @@ def export_csi(
         # Forward the bitemporal stamps RSA >= 0.8.0 records on the physical schema
         # (DESIGN-ADDENDUM-bitemporal): r2g neither mints nor reshapes them.
         valid_from = getattr(schema, "valid_from", None) if schema is not None else None
-        doc = mapping_to_csi(
-            mapping,
-            schema,
-            source_type=source_type,
-            source_ref=source_ref,
-            generated_at=generated_at,
-            label_policy=label_policy,
-            transaction_time=getattr(schema, "transaction_time", None) if schema is not None else None,
-            valid_time={"from": valid_from} if valid_from else None,
-            valid_time_source=getattr(schema, "valid_time_source", None) if schema is not None else None,
-            predecessor_fingerprint=(
-                getattr(schema, "predecessor_fingerprint", None) if schema is not None else None
-            ),
-            curated_labels=curated,
-        )
+        # Without a publisher URI the library warns about a collapsed conceptual name, and
+        # the command refuses it unless --allow-collapsed-names (r2g-arango#137): it is
+        # caught here for that, and nothing else is.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", CollapsedMappingWarning)
+            doc = mapping_to_csi(
+                mapping,
+                schema,
+                source_type=source_type,
+                source_ref=source_ref,
+                generated_at=generated_at,
+                label_policy=label_policy,
+                transaction_time=getattr(schema, "transaction_time", None) if schema is not None else None,
+                valid_time={"from": valid_from} if valid_from else None,
+                valid_time_source=getattr(schema, "valid_time_source", None) if schema is not None else None,
+                predecessor_fingerprint=(
+                    getattr(schema, "predecessor_fingerprint", None) if schema is not None else None
+                ),
+                curated_labels=curated,
+                publisher_uri=publisher_uri,
+            )
+        collapsed = [str(w.message) for w in caught if issubclass(w.category, CollapsedMappingWarning)]
+        for w in caught:
+            if not issubclass(w.category, CollapsedMappingWarning):
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        if collapsed and not allow_collapsed_names:
+            console.print(
+                f"[red]Not written: {len(collapsed)} conceptual name(s) would each keep only "
+                f"one of their physical sources (--allow-collapsed-names to write anyway):[/red]"
+            )
+            for message in collapsed:
+                console.print(f"  {escape(message)}")
+            raise typer.Exit(code=1)
         if validate:
             validate_csi(doc)
+        elif publisher_uri is not None or carries_identity(doc):
+            # --no-validate skips the JSON Schema, never mapping-id integrity:
+            # an id published wrong is referenced by every consumer that read it.
+            require_identity_integrity(doc)
         if curated is not None:
             plan = CuratedPlan(records=doc["provenance"]["curatedLabels"])
             if not _report_curated_plan(plan) and not allow_unapplied_labels:
@@ -667,6 +721,8 @@ def export_csi(
                 raise typer.Exit(code=1)
         Path(output).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         console.print(f"[green]Wrote CSI v1 document:[/green] [bold]{output}[/bold]")
+        for message in collapsed:
+            console.print(f"[yellow]Warning:[/yellow] {escape(message)}")
         console.print(
             f"  [dim]{len(doc['conceptualModel']['entities'])} entities, "
             f"{len(doc['conceptualModel']['relationships'])} relationships"
@@ -742,6 +798,13 @@ def export_r2rml(
     allow_unapplied_labels: bool = typer.Option(
         False, "--allow-unapplied-labels", help=_ALLOW_UNAPPLIED_HELP
     ),
+    csi_file: Optional[str] = typer.Option(
+        None,
+        "--csi",
+        help="CSI JSON written by export-csi from the same mapping: each column predicate "
+        "takes the name the CSI's label-collision renames gave it, so every CSI property "
+        "backed by a column has a predicate map. Without it, a collided label keeps its bare name.",
+    ),
 ) -> None:
     """Emit an R2RML mapping (relational -> RDF) for SPARQL->SQL pushdown via Ontop.
 
@@ -749,9 +812,10 @@ def export_r2rml(
     relational database with no data movement. Concept IRIs default to the same
     namespace the AQL leg uses, so both federation legs share one vocabulary.
     ``--curated-labels`` must be the same file given to ``export-csi``, or the
-    two legs will name concepts differently.
+    two legs will name concepts differently. ``--csi`` makes the predicates
+    follow that CSI's label-collision renames (r2g-arango#17).
     """
-    from r2g.csi import curated_plan_for_mapping
+    from r2g.csi import curated_plan_for_mapping, is_entity_collection
     from r2g.curated_labels import load_curated_labels
     from r2g.r2rml import mapping_to_r2rml
 
@@ -767,6 +831,7 @@ def export_r2rml(
                     f"(--allow-unapplied-labels to write anyway).[/red]"
                 )
                 raise typer.Exit(code=1)
+        csi = json.loads(Path(csi_file).read_text(encoding="utf-8")) if csi_file else None
         ttl = mapping_to_r2rml(
             mapping,
             schema,
@@ -774,13 +839,10 @@ def export_r2rml(
             resource_base=resource_base,
             source_type=source_type,
             curated_labels=curated,
+            csi=csi,
         )
         Path(output).write_text(ttl, encoding="utf-8")
-        n_entities = sum(
-            1
-            for cm in mapping.collections.values()
-            if cm.collection_type != "edge" and not cm.is_join_table
-        )
+        n_entities = sum(1 for cm in mapping.collections.values() if is_entity_collection(cm))
         console.print(f"[green]Wrote R2RML mapping:[/green] [bold]{output}[/bold]")
         console.print(
             f"  [dim]{n_entities} TriplesMaps, {len(mapping.edges)} FK relationships[/dim]"
@@ -1370,8 +1432,9 @@ def dump_tables(
     (or a subset if --tables is specified). Output files are named <table>.csv.
     """
     import psycopg
+    from psycopg import sql as pg_sql
 
-    from r2g.connectors.base import create_source_connector
+    from r2g.connectors.base import create_source_connector, table_output_file
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1399,8 +1462,10 @@ def dump_tables(
 
         with psycopg.connect(connection_string) as conn:
             for tbl in table_names:
-                csv_path = out / f"{tbl}.csv"
-                copy_sql = f"COPY {schema_filter}.{tbl} TO STDOUT WITH CSV HEADER"
+                csv_path = table_output_file(out, tbl)
+                copy_sql = pg_sql.SQL("COPY {} TO STDOUT WITH CSV HEADER").format(
+                    pg_sql.Identifier(pg_schema_name, tbl)
+                )
                 with csv_path.open("wb") as f:
                     with conn.cursor().copy(copy_sql) as copy:
                         for chunk in copy:
@@ -1784,6 +1849,7 @@ def cdc_start(
         if source is None:
             console.print(f"[red]Source '{source_name}' not found in catalog.[/red]")
             raise typer.Exit(code=1)
+        _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
         source_conn = source.connection_string
         if source_type not in ("postgresql", "snowflake"):
@@ -2292,9 +2358,10 @@ def mcp_cmd(
 
     import uvicorn
 
-    _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", ""}
+    from r2g.security import LOOPBACK_HOSTS
+
     token = (os.environ.get("R2G_API_TOKEN") or "").strip()
-    require_auth = bool(token) or host not in _LOOPBACK_HOSTS
+    require_auth = bool(token) or host not in LOOPBACK_HOSTS
     if require_auth and not token:
         token = secrets.token_urlsafe(32)
 
@@ -2320,6 +2387,18 @@ def mcp_cmd(
 # ── Source commands ───────────────────────────────────────────────────
 
 
+def _refuse_offline(source: Any, needs: str) -> None:
+    """Exit with the reason when *needs* would read from an offline source."""
+    from r2g.snapshot import is_offline
+
+    if is_offline(source):
+        console.print(
+            f"[red]Source '{source.name}' is offline (registered without a connection), "
+            f"so {needs} cannot read from it.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+
 def _get_catalog():
     from r2g.catalog import CatalogManager
     return CatalogManager()
@@ -2336,7 +2415,9 @@ def source_add(
             "clickhouse, csv, or kafka"
         ),
     ),
-    conn: str = typer.Option(..., "--conn", help="Connection string"),
+    conn: Optional[str] = typer.Option(
+        None, "--conn", help="Connection string (omit with --offline)"
+    ),
     description: str = typer.Option("", "--description", help="Description"),
     owner: str = typer.Option("", "--owner", help="Owner"),
     key_overlay: Optional[str] = typer.Option(
@@ -2344,8 +2425,24 @@ def source_add(
         "--key-overlay",
         help="Reviewed PK/FK overlay JSON or YAML (parsed and stored with the source)",
     ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help=(
+            "Register a source we cannot connect to: no connection string, and "
+            "snapshots are read from a schema file (source snapshot --from-file)"
+        ),
+    ),
 ) -> None:
     """Register a new data source."""
+    if offline and conn:
+        console.print("[red]--offline registers a source with no connection; drop --conn.[/red]")
+        raise typer.Exit(code=1)
+    if not offline and not conn:
+        console.print(
+            "[red]Give --conn, or --offline for a source we cannot connect to.[/red]"
+        )
+        raise typer.Exit(code=1)
     try:
         mgr = _get_catalog()
         overlay_data = None
@@ -2355,16 +2452,25 @@ def source_add(
 
             overlay_data = load_key_overlay(key_overlay)
             overlay_source = str(Path(key_overlay).expanduser().resolve())
+        from r2g.snapshot import OFFLINE_PARAM
+
         source = mgr.add_source(
             name,
             source_type,
-            conn,
+            conn or "",
             description=description,
             owner=owner,
+            source_params={OFFLINE_PARAM: True} if offline else None,
             key_overlay=overlay_data,
             key_overlay_source=overlay_source,
         )
-        console.print(f"[green]Source '{source.name}' added.[/green]")
+        if offline:
+            console.print(
+                f"[green]Offline source '{source.name}' added.[/green] "
+                f"Take its snapshot with: r2g source snapshot {source.name} --from-file <schema.json>"
+            )
+        else:
+            console.print(f"[green]Source '{source.name}' added.[/green]")
     except ValueError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)
@@ -2388,8 +2494,11 @@ def source_list() -> None:
     table.add_column("Description")
     table.add_column("Owner")
     table.add_column("Updated")
+    from r2g.snapshot import is_offline
+
     for s in sources:
-        table.add_row(s.name, s.source_type, s.description, s.owner, s.updated_at.isoformat())
+        kind = f"{s.source_type} (offline)" if is_offline(s) else s.source_type
+        table.add_row(s.name, kind, s.description, s.owner, s.updated_at.isoformat())
     console.print(table)
 
 
@@ -2418,19 +2527,46 @@ def source_snapshot(
         ),
     ),
     compare_last: bool = typer.Option(False, "--compare-last", help="Diff against previous snapshot"),
+    from_file: Optional[str] = typer.Option(
+        None,
+        "--from-file",
+        help=(
+            "Read the schema from this file (RSA PhysicalSchema JSON, as "
+            "ingest-schema writes) instead of connecting. Required for an "
+            "offline source."
+        ),
+    ),
 ) -> None:
     """Introspect the schema from the source and save a snapshot.
 
     Uses the source's ``source_type`` (``postgresql``, ``mysql``,
     ``sqlserver``, ``snowflake``, ``clickhouse``, or ``csv``) to pick the
-    right connector.
+    right connector. With ``--from-file`` the schema is read from a file
+    instead, and goes through the same key-overlay and classification steps.
     """
-    from r2g.snapshot import capture_source_snapshot
+    from r2g.snapshot import (
+        SchemaFileError,
+        capture_source_snapshot,
+        is_offline,
+        read_schema_file,
+    )
 
     mgr = _get_catalog()
     source = mgr.get_source(name)
     if source is None:
         console.print(f"[red]Source '{name}' not found.[/red]")
+        raise typer.Exit(code=1)
+    if from_file is None and is_offline(source):
+        console.print(
+            f"[red]Source '{name}' is offline (registered without a connection).[/red] "
+            f"Take its snapshot with --from-file <schema.json>."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        schema_file = read_schema_file(from_file) if from_file is not None else None
+    except SchemaFileError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -2439,12 +2575,19 @@ def source_snapshot(
             mgr,
             name,
             schema_name=pg_schema,
+            schema_file=schema_file,
         )
         schema = result.schema
+        captured = "read from file" if schema_file is not None else "captured"
         console.print(
             f"[green]Snapshot created:[/green] {snap.id}\n"
-            f"  {len(schema.tables)} tables captured at {snap.captured_at.isoformat()}"
+            f"  {len(schema.tables)} tables {captured} at {snap.captured_at.isoformat()}"
         )
+        if schema_file is not None:
+            console.print(
+                f"  [dim]Schema file {escape(schema_file.source)} "
+                f"(sha256 {schema_file.fingerprint[:12]}…)[/dim]"
+            )
         if result.classifications_applied:
             console.print(
                 f"  [cyan]Annotated {result.classifications_applied} column(s) "
@@ -2504,7 +2647,7 @@ def source_dump(
     so PostgreSQL goes through ``COPY TO STDOUT`` and Snowflake streams
     through the cursor; both produce comma-separated, header-row CSV.
     """
-    from r2g.connectors.base import create_source_connector
+    from r2g.connectors.base import create_source_connector, table_output_file
 
     mgr = _get_catalog()
     source = mgr.get_source(name)
@@ -2554,8 +2697,8 @@ def source_dump(
     try:
         total_rows = 0
         for tbl in table_names:
-            csv_path = out / f"{tbl}.csv"
             try:
+                csv_path = table_output_file(out, tbl)
                 rows = session.dump_table_to_csv(tbl, csv_path)
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
@@ -2571,16 +2714,8 @@ def source_dump(
         session.close()
 
 
-#: Source types suggest-keys can profile, with the schema used when --schema is
-#: absent. Each needs a sampler that implements key profiling AND can be governed
-#: (budget, per-query timeout, query tag, stats) -- relational-schema-analyzer's
-#: sampler contract requires both together. Snowflake's default defers to the
-#: schema in the connection URL, which RSA and r2g both let win over "PUBLIC".
-_KEY_PROBE_SOURCES: dict[str, str] = {"snowflake": "PUBLIC", "postgresql": "public"}
-
-
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
-    """A governed key-profiling sampler for ``kind`` (one of ``_KEY_PROBE_SOURCES``)."""
+    """A governed key-profiling sampler for ``kind`` (one of ``r2g.keys.KEY_PROBE_SOURCES``)."""
     from r2g.connectors.base import expand_env_vars
 
     url = expand_env_vars(connection_string)
@@ -2626,6 +2761,7 @@ def source_suggest_keys(
     database cancels any single query past --timeout.
     """
     from r2g.connectors.base import create_source_connector, normalize_source_type
+    from r2g.keys import KEY_PROBE_SOURCES
 
     mgr = _get_catalog()
     source = mgr.get_source(name)
@@ -2633,13 +2769,13 @@ def source_suggest_keys(
         console.print(f"[red]Source '{name}' not found.[/red]")
         raise typer.Exit(code=1)
     kind = normalize_source_type(source.source_type)
-    if kind not in _KEY_PROBE_SOURCES:
+    if kind not in KEY_PROBE_SOURCES:
         console.print(
             f"[red]suggest-keys supports Snowflake and PostgreSQL sources; '{name}' is "
             f"{source.source_type}.[/red] Use `source infer-fks` for references between declared keys."
         )
         raise typer.Exit(code=2)
-    profiled_schema = schema_name or _KEY_PROBE_SOURCES[kind]
+    profiled_schema = schema_name or KEY_PROBE_SOURCES[kind]
     out_path = Path(output or f"{name}.keys.draft.json").expanduser()
     if out_path.exists() and not force:
         console.print(f"[red]{out_path} exists.[/red] Pass --force to overwrite it.")
@@ -2879,6 +3015,7 @@ def source_infer_fks(
 
     sampler = None
     if sample:
+        _refuse_offline(source, "--sample")
         sampler = create_value_sampler(
             source.source_type,
             source.connection_string,
@@ -2955,8 +3092,9 @@ def source_infer_fks(
             records.append(c.accepted_record())
             accepted += 1
         if accepted:
-            # Carry the overlay record forward: this snapshot is the previous one
-            # plus accepted keys, so it was still built on that reviewed overlay.
+            # Carry the overlay and schema-file records forward: this snapshot is
+            # the previous one plus accepted keys, so it was still built on that
+            # reviewed overlay and read from the same file.
             mgr.create_snapshot(
                 name,
                 schema,
@@ -2965,6 +3103,8 @@ def source_infer_fks(
                 key_overlay_source=snap.key_overlay_source,
                 key_overlay_fingerprint=snap.key_overlay_fingerprint,
                 inferred_keys=records,
+                schema_file_source=snap.schema_file_source,
+                schema_file_fingerprint=snap.schema_file_fingerprint,
             )
             console.print(
                 f"[green]Accepted {accepted} candidate(s); wrote a new snapshot "
@@ -3204,6 +3344,7 @@ def source_analyze_denorm(
 
     sampler = None
     if sample:
+        _refuse_offline(source, "--sample")
         sampler = create_value_sampler(
             source.source_type,
             source.connection_string,
@@ -3667,7 +3808,7 @@ def entitlements_report(
     not enforce access at query time.
     """
     from r2g.classification import SENSITIVITY_ORDER
-    from r2g.governance import build_entitlement_report
+    from r2g.governance import build_entitlement_report, key_remedies
 
     threshold = threshold.strip().lower()
     if threshold not in SENSITIVITY_ORDER:
@@ -3748,6 +3889,19 @@ def entitlements_report(
             "by default (pass --allow-sensitive to override, or mask them). r2g advises; "
             "the serving layer enforces."
         )
+    for exposure in report.key_exposures:
+        console.print(
+            f"[yellow]Warning:[/yellow] {escape(exposure.source_table)}."
+            f"{escape(exposure.column)} ({exposure.level}) is written into the keys of "
+            f"{escape(exposure.collection)}; the gate "
+            "cannot exclude a key (under a control plane such a load is refused)."
+        )
+    if report.key_exposures:
+        source = mgr.get_source(proj.source_name)
+        for remedy in key_remedies(report.key_exposures, snap.schema_data, threshold=threshold,
+                                   source_name=proj.source_name,
+                                   source_type=source.source_type if source else None):
+            console.print(f"  [dim]{escape(remedy)}[/dim]")
 
 
 @entitlements_app.command("emit")
@@ -4220,6 +4374,72 @@ def history_cmd(
     console.print(table)
 
 
+target_app = typer.Typer(help="Manage ArangoDB targets (where projects load to).")
+app.add_typer(target_app, name="target")
+
+
+@target_app.command("add")
+def target_add(
+    name: str = typer.Option(..., "--name", help="Target name"),
+    endpoint: str = typer.Option(
+        "http://localhost:8529", "--endpoint", help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT",
+    ),
+    database: str = typer.Option(
+        ..., "--database", help="ArangoDB database name", envvar="ARANGO_DB",
+    ),
+    username: str = typer.Option(
+        "root", "--username", help="ArangoDB username", envvar="ARANGO_USER",
+    ),
+    password: str = typer.Option(
+        "", "--password", help="ArangoDB password (stored encrypted)", envvar="ARANGO_PASSWORD",
+    ),
+    description: str = typer.Option("", "--description", help="Description"),
+    project: Optional[str] = typer.Option(
+        None, "--project",
+        help="Under a control plane, the one transformation project that may use it",
+    ),
+) -> None:
+    """Register an ArangoDB target.
+
+    Under a control plane the Studio does not add targets, and a project can be created
+    only on one registered here (PRD P14.18); run this against the tenant's catalog
+    (``R2G_CATALOG_DIR``). With ``--project``, only that project is created on it and
+    loads to it; without, the first project created on it takes it.
+    """
+    try:
+        _get_catalog().add_target(name, endpoint, database, username, password, description,
+                                  project=project)
+    except ValueError as err:
+        console.print(f"[red]{err}[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Target '{name}' registered ({endpoint}, database {database}).[/green]")
+
+
+@target_app.command("list")
+def target_list() -> None:
+    """List registered ArangoDB targets (passwords are never shown)."""
+    targets = _get_catalog().list_targets()
+    if not targets:
+        console.print("[dim]No targets registered.[/dim]")
+        return
+    table = RichTable(title="Targets")
+    for col in ("Name", "Endpoint", "Database", "Username", "Project", "Description"):
+        table.add_column(col)
+    for t in targets:
+        table.add_row(t.name, t.endpoint, t.database, t.username, t.project or "",
+                      t.description)
+    console.print(table)
+
+
+@target_app.command("remove")
+def target_remove(name: str = typer.Argument(..., help="Target name to remove")) -> None:
+    """Remove a registered ArangoDB target."""
+    if not _get_catalog().remove_target(name):
+        console.print(f"[red]Target '{name}' not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Target '{name}' removed.[/green]")
+
+
 secrets_app = typer.Typer(help="Manage the R2G catalog secret key.")
 app.add_typer(secrets_app, name="secrets")
 
@@ -4234,17 +4454,17 @@ def secrets_init(
     on-disk key file is not touched and this command is a no-op.
     """
     import os
-    from pathlib import Path
 
     from cryptography.fernet import Fernet
 
+    from r2g.catalog import default_catalog_dir
     from r2g.security import SECRET_ENV, SECRET_FILENAME
 
     if os.environ.get(SECRET_ENV):
         console.print(f"[yellow]{SECRET_ENV} is set; on-disk key is ignored while it is present.[/yellow]")
         return
 
-    path = Path.home() / ".r2g" / SECRET_FILENAME
+    path = default_catalog_dir() / SECRET_FILENAME
     if path.exists() and not force:
         console.print(f"[yellow]Secret key already exists at {path} (use --force to replace).[/yellow]")
         return
@@ -4279,14 +4499,14 @@ def secrets_migrate() -> None:
 def secrets_status() -> None:
     """Show where the active secret key is coming from."""
     import os
-    from pathlib import Path
 
+    from r2g.catalog import default_catalog_dir
     from r2g.security import SECRET_ENV, SECRET_FILENAME
 
     if os.environ.get(SECRET_ENV):
         console.print(f"[green]Using {SECRET_ENV} environment variable.[/green]")
         return
-    path = Path.home() / ".r2g" / SECRET_FILENAME
+    path = default_catalog_dir() / SECRET_FILENAME
     if path.exists():
         console.print(f"[green]Using key file {path}.[/green]")
     else:

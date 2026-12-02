@@ -11,11 +11,208 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Curated ontology import and reconciliation against a pinned snapshot (#78, PRD P6.11–P6.13,
   P6.15).** The Studio imports a local OWL or Turtle closure (no `owl:imports` URL is fetched) through
-  relational-schema-analyzer, checks every mapped table or view, column, key and relationship against
-  one snapshot, and creates a project from it, bound to that snapshot and a non-`_system` target.
-  `POST /api/projects/{name}/rebase-snapshot` moves a project to its source's newest snapshot,
-  with a preview, and reruns the check. A source can include Snowflake views through its
-  `include_views` parameter. Not yet: the approval package (P6.14).
+  relational-schema-analyzer 0.17's `import_owl_bundle`, checks every mapped table or view, column,
+  key and relationship against one snapshot, and creates a project from it, bound to that snapshot
+  and a non-`_system` target. `POST /api/projects/{name}/rebase-snapshot` moves a project to its
+  source's newest snapshot, with a preview, and reruns the check. A source can include Snowflake
+  views through its `include_views` parameter. Not yet: the approval package (P6.14).
+
+### Changed
+
+- **r2g requires relational-schema-analyzer 0.17 (#150).** The pin moves from
+  `>=0.16.0,<0.17.0` to `>=0.17.0,<0.18.0`, for 0.17.0's `import_owl_bundle`, which the
+  curated-ontology import (#106) calls. Nothing r2g produces changes: relational-schema-analyzer
+  0.17.0 leaves its analysis output, and so every schema fingerprint, as it was. Its other
+  changes are to its own OWL export, which r2g does not call.
+
+- **A project reads the snapshot it is pinned to, not its source's newest (#78, PRD P6.12).**
+  The Studio, the CLI's `entitlements` and `ontology suggest` commands and the MCP server's
+  `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
+  existing project is pinned once to its source's newest snapshot, which is what it read before,
+  so nothing changes until a new snapshot is taken.
+
+## [0.15.0] — 2026-12-02
+
+### Changed
+
+- **`export-csi` refuses an export in which two sources share one entity name or relationship type
+  (#137, PRD P12.17).** This is a behaviour change. Since 0.14.0 such an export was written with a
+  warning, although the document keeps only one of the sources (for example, tables `customer` and
+  `customers` both become `Customer`). It now exits 1 without writing, naming every source behind
+  each shared name. Rename one of them (a curated label, or a different target collection), or pass
+  the new `--allow-collapsed-names` to write it as before, with the warning. A publisher export
+  (`--publisher-uri`) refuses as before, and the flag does not change that. `mapping_to_csi` in
+  the library still warns rather than refuses.
+
+### Fixed
+
+- **A refused sensitive key now says what can fix it (#126, PRD P14.18).** Under a control
+  plane, a load or migration that would write a sensitive column into a key is refused, and the
+  refusal advised a reviewed key overlay naming a non-sensitive key. That does not work for a
+  table whose declared primary key is sensitive: an overlay cannot replace a declared primary key,
+  and relational-schema-analyzer ignores it with a warning. The refusal now says, per table, what
+  can: for a table without a primary key, an overlay declaring one, naming its declared unique keys
+  with no sensitive or nullable column, or `r2g source suggest-keys` when there are none (Snowflake
+  and PostgreSQL); for a sensitive declared primary key, leaving the table out or reviewing the
+  classification; for an edge, leaving the edge out. `r2g entitlements report` prints the same.
+
+- **CSI export honors `include_fields` and `exclude_fields` on renamed columns (related to #91, PRD
+  P12.1).** A rename whose source column was filtered out was still exported as a property. It is
+  now omitted, with or without a schema, unless a field expression also targets it. A curated label
+  on a removed property is now unmatched, so `export-csi` and `export-r2rml` refuse to write without
+  `--allow-unapplied-labels`, and that property's name is free for another curated rename.
+
+## [0.14.0] — 2026-12-01
+
+### Added
+
+- **Publisher-scoped mapping ids in CSI (#91, PRD P12.17).** `export-csi --publisher-uri URI` (and
+  `mapping_to_csi(publisher_uri=...)`) gives every entity, relationship and property mapping a
+  deterministic id under the URI, records it as `provenance.publisher.uri` and writes the mapping
+  again as `physicalMapping`, as arangodb-schema-analyzer 0.21 does. Ids already in a document are
+  kept. Ids follow names: the same inputs give the same ids, but a change to the schema, label
+  policy, curated labels or naming rules can change them (carrying ids across a rename is the
+  analyzer's #52). An export that would give two tables or two edge definitions one conceptual name
+  is refused, naming them. `--no-validate` skips the JSON Schema only; id integrity is always
+  checked. Without `--publisher-uri` the output is unchanged.
+
+### Changed
+
+- **`export-csi` warns when two sources share one entity name or relationship type (#137, PRD
+  P12.17).** The physical mapping is keyed by that name, so without `--publisher-uri` the export
+  kept only one of the sources: a CSI declaring `Customer` twice mapped only one of the two
+  tables, and passed validation. The output is unchanged, but each such name is now reported, as
+  a `CollapsedMappingWarning` from `mapping_to_csi` and a printed warning from `export-csi`,
+  naming every source behind it. With `--publisher-uri` it is refused, as before. Rename one of
+  the sources (a curated label, or the target collection) to keep both.
+
+- **Vendored CSI schema synced to arangodb-schema-analyzer 0.21.0 (#91, PRD P12.10, P12.14).**
+  `src/r2g/schemas/csi_v1.schema.json` now matches the analyzer's released 0.21.0 schema apart from
+  r2g's vendored-copy `description`; the new definitions are additive, so r2g's CSI output is
+  unchanged. The `[test]`/`[dev]` analyzer range is now `>=0.21.0,<0.23`. No runtime dependency.
+
+### Fixed
+
+- **A join table that is still a document collection is exported as the entity it is loaded
+  as.** `generate-config` flags a table with exactly two foreign keys and no data columns beyond
+  junction metadata (`quantity`, `created_at`, …) `is_join_table`, and keeps it a `document`
+  collection, so `transform-all` and the streaming pipeline load it as a vertex plus one edge per
+  foreign key. `export-csi` and `export-r2rml` skipped every flagged table: the CSI declared both
+  of its foreign-key relationships with a `fromEntity` it never declared, and the R2RML listed
+  both under "Skipped edges", so the many-to-many link could not be queried through the R2RML
+  mapping. Both exporters, and `export-r2rml`'s TriplesMap count, now share one rule,
+  `r2g.csi.is_entity_collection`: every collection that is not an edge collection is an entity.
+  A join table whose `collection_type` is `edge` is still not an entity, as before. **What
+  changes for an existing mapping:** each flagged join table that is still a document collection
+  gains a CSI entity, with its key and junction-metadata columns as properties, and an R2RML
+  TriplesMap that carries both foreign keys. **No property of an existing entity is renamed**,
+  unless a join table was mapped by hand into another table's collection, where that entity is
+  declared twice and its colliding properties are qualified under `qualify`.
+  The new entity's columns usually carry the same labels as properties of the tables it links
+  (`student_id`, `created_at`). The other entities' collisions are resolved among themselves
+  exactly as before, and then the join entity yields: under `qualify` and `roles` each of its
+  colliding labels is qualified on the join entity only (`enrollmentStudentId`,
+  `enrollmentCreatedAt`), recorded in `provenance.labelCollisions` with `kind: "join_entity"`;
+  `warn` records them. A declared cross-source join key stays bare on every join entity that
+  carries it, bound there or not, and on a linked entity that alone already carried the label,
+  which then shares it with the join entity (recorded `join_key`). A binding on the join table
+  alone does not exempt the linked entities' collision with each other, as before. A join key
+  bound only on the join table refuses a curated rename on the join entity alone, so a curated
+  rename of the same label on a linked entity applies as before. A curated rename that
+  applied before is refused only where its target is the join entity's name or one of its labels
+  (`Course.title` renamed to "quantity" when the join table has a `quantity` column), as P12.12
+  refuses any name another entity carries. A join table with no primary key gets an R2RML
+  subject template over its foreign-key and NOT NULL columns, not every column, so a NULL in
+  a nullable junction column such as `created_at` does not drop the row, and rows that repeat a
+  foreign-key pair (`position`) keep distinct subjects. A mapping with no such table
+  exports byte-identical CSI and R2RML.
+- **The R2RML can name collided labels as the CSI does (#17).** `export-csi` qualifies an
+  attribute label two entities share (`name` becomes `accountName` on `Account`) and records the
+  rename in `provenance.labelCollisions`; `export-r2rml` kept the bare label, so a consumer joining
+  the two files on the predicate found no column map for every renamed property. `export-r2rml
+  --csi FILE` (`mapping_to_r2rml(..., csi=...)`) now renames each column predicate as that CSI's
+  `renamedTo` renamed it for the entity, so every CSI property backed by a column has a
+  predicate map under every `--label-policy`. Relationship predicates, `rr:tableName` and
+  `rr:column` are unchanged. A CSI that renames a property of an entity the mapping does not emit
+  (another mapping, or other `--curated-labels`) is refused, as is a malformed `labelCollisions`
+  or a new name that is not a lowerCamel identifier (including one export-csi writes for a column
+  named wholly in a non-Latin script; curate it first). **What changes for a caller:** nothing without
+  `--csi`; the output is byte-identical to before.
+
+## [0.13.0] — 2026-12-01
+
+### Changed
+
+- **r2g requires relational-schema-analyzer 0.16 (#119).** The pin moves from
+  `>=0.11.0,<0.12.0` to `>=0.16.0,<0.17.0`. Three changes in between reach r2g:
+  - *An all-NULL sample no longer drops a foreign key.* When every sampled value in a
+    PostgreSQL reference column is NULL, foreign-key inference now treats the candidate as
+    not checked. It used to score it 0.0, which vetoes the key, so a correct inferred
+    foreign key could disappear.
+  - *An empty column is "not measured".* The denormalization probes return `None` for a
+    column with no values on PostgreSQL, MySQL and Snowflake, as they already did on SQL
+    Server and CSV. They returned 0.0, and the cross-source key check read that as "the hub
+    column is not unique" and lowered the key's score. Denormalization findings do not
+    change: they already ignored a 0.0.
+  - *Sampler errors and logs mask credentials,* and some sampler log events were renamed
+    (now `mysql_sampler_*`, `sqlserver_sampler_*` and `csv_sampler_read_failed`). A log
+    filter on the old names needs updating.
+
+### Fixed
+
+- **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
+  PostgreSQL put the driver's error text in their message and chained the driver's exception,
+  which any traceback prints raw. Snowflake masked its message, but only the password as given,
+  not percent-encoded, and then chained the raw exception too. ClickHouse and the PostgreSQL
+  CDC listener didn't wrap the connection at all. Every source connector, its bulk-read
+  session, `preview_table_rows`, and both CDC listeners now mask every credential in the
+  connection string or parameters (raw, decoded and percent-encoded) and raise without the
+  driver's exception attached. A failed connection reads `Failed to connect to MySQL:
+  OperationalError: <driver text, credentials masked>`. The helpers (`secrets_in`, `redact`,
+  `connection_error` in `r2g.security`) use relational-schema-analyzer 0.16's `redact`
+  module, with r2g's `scheme://user:pass@` scrub added (#119). This closes a gap against PRD
+  P6.1, which says passwords and key paths must not appear in client errors.
+- **Under a control plane, the sensitive-key check follows actual writes (PRD P14.18).**
+  A dry run wrote no keys but was refused when its mapping contained one built from a
+  sensitive column. A migration checked every table in the mapping, so a sensitive-key
+  table it did not reload blocked an unrelated migration. Applied loads still check all
+  included tables; applied migrations now check the same reload-table write set used by
+  their policy decision.
+- **A migration that reloads a relationship writes back every relationship stored in its
+  collection.** It dropped the whole edge collection but reloaded only the first relationship
+  stored there, so when two tables wrote into one edge collection, the other table's edges were
+  deleted and never written back.
+- **Under a control plane, a renamed collection is checked on its class after the rename
+  (PRD P14.10).** A migration may rename a collection and change its class; it was checked only
+  on the class the collection had before. A reload's writes are also recorded under the
+  database collection they go to, not the mapping key, so a renamed table's reload is recorded
+  where it happens.
+- **Under a control plane, a migration is checked on everything its reloads rewrite (#124,
+  PRD P14.10).** A reload runs the load for the tables it reloads, so reloading one
+  relationship rewrote its starting table's documents and other relationships, and reloading
+  a collection dropped and rewrote the relationships starting from it, emptying an edge
+  collection that other tables also write to. The policy was asked only about what the plan
+  named. Each is now checked, as a load of those tables is, so a user who may change one class
+  can no longer empty a collection that holds another's.
+- **The Studio's `hash` and `tokenize` masks load (PRD P5c.1.4, P9.6).** "Mask this field" writes
+  `MD5(TO_STRING(@col))` or `SHA512(TO_STRING(@col))`, which only ArangoDB evaluated, so mapping
+  validation refused them and neither a load nor a migration could use either mask; only `redact`
+  and `nullify` worked. r2g now evaluates `MD5` and `SHA512` itself, with ArangoDB's digests
+  (lower-case hex of the value's text; checked against ArangoDB 3.12). One difference: a blank
+  value stays blank, where ArangoDB would digest the empty text. A mapping that used these
+  functions elsewhere now has them evaluated by r2g instead of ArangoDB.
+
+## [0.12.0] — 2026-11-24
+
+### Added
+
+- **A schema entered from a file, for a source we cannot connect to (#78, PRD P6.17).**
+  `r2g source add --offline` registers a source with no connection string, and
+  `r2g source snapshot NAME --from-file schema.json` takes its snapshot from RSA `PhysicalSchema`
+  JSON through the same key-overlay and classification steps as introspection. The snapshot records
+  the file's path and SHA-256. Commands that would read from an offline source refuse with the
+  reason instead of failing in a driver. Not yet: offline registration in the Studio and MCP, and
+  reading raw DDL (convert it to `PhysicalSchema` JSON first).
 - **Snowflake change capture through standard streams (#65, PRD P6.16).** `r2g cdc-start --source
   <snowflake source>` keeps an ArangoDB copy current from one Snowflake stream per mapped table,
   view or dynamic table, with no full reload. Inserts, updates and deletes go through the same
@@ -38,11 +235,153 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A project reads the snapshot it is pinned to, not its source's newest (#78, PRD P6.12).**
-  The Studio, the CLI's `entitlements` and `ontology suggest` commands and the MCP server's
-  `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
-  existing project is pinned once to its source's newest snapshot, which is what it read before,
-  so nothing changes until a new snapshot is taken.
+- **Under a control plane, a project sees only its own source, target and catalog (#61, PRD
+  P14.16).** Once the transformation project the control plane opens exists, the source, target
+  and catalog lists show only its source, the target its loads write to and the catalog its
+  source was imported from. A route about another one answers "not found", as for a name the
+  tenant does not have. Shared-key inference reads only the project's sources. Before the
+  project exists, the Studio still creates it from the tenant's sources. Without
+  `CONTROL_PLANE_URL` nothing changes.
+- **A table without a primary key gets a deterministic key, so its edges load (#108, PRD
+  known edge cases).** Each row is keyed by every column in schema order, with NULL written as
+  `%null` and keys over 200 characters hashed. Vertices, the edges that reference them and
+  PostgreSQL change capture build the key the same way, so a DELETE carrying the full old row
+  (`REPLICA IDENTITY FULL`) now removes the document. Identical rows collapse to one document,
+  and so do distinct rows whose values join to the same key (`('x_y', 'z')` and `('x', 'y_z')`
+  with the default `_` separator), as composite primary keys already do. An UPDATE to such a
+  row changes its key, so change capture writes a new document and the old one stays (known
+  limitation). The CSV-direct path still gives such a table no edges, and Snowflake stream
+  recovery still refuses such an object. **Upgrade:** a graph loaded before this change holds
+  these documents under keys ArangoDB generated; reload keyless tables and the edges that start
+  from them with `--drop-collections`, otherwise every document exists twice. In the `lpg`
+  layout `--drop-collections` drops the shared node and edge collections, so an `lpg` graph
+  needs a full reload.
+
+### Fixed
+
+- **`r2g secrets init` and `r2g secrets status` use the catalog's directory.** They
+  hardwired `~/.r2g/secret.key`, while the catalog reads `secret.key` from its own
+  directory and honours `R2G_CATALOG_DIR`. With that variable set (the control-plane
+  image sets it), `status` reported a file that did not exist and `init` wrote a second
+  key the catalog never read. Both now resolve the directory as the catalog does;
+  `R2G_CATALOG_DIR` is documented in the README and `.env.example`.
+- **CSV-direct import scripts build composite keys with the mapping's
+  `key_separator`.** `r2g generate-csv-import` and the Studio's CSV-mode import
+  preview joined composite primary and foreign keys with a hardcoded `_`, while every
+  other load path uses the mapping's separator. With any other separator a CSV-direct
+  load wrote documents and edge endpoints that a later stream or CDC run could not
+  find. A separator containing `[` or `]`, which `--merge-attributes` cannot express,
+  is now refused with a pointer to JSONL mode.
+- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
+  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
+  run left the first run's extra chunk files beside a manifest that did not list them. A run that
+  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
+  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
+  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
+  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
+  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
+  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
+  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
+  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
+  kept, except one at a path the new run writes, which is overwritten as before, and anything at
+  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
+  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
+  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
+  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
+  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
+  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
+  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
+  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
+  which the next run removes.
+
+### Security
+
+- **Identifiers a source reports are quoted in every query r2g sends back to it.** A
+  table or column name containing a quote character could end its identifier in the
+  row-count, streaming, dump and value-sampling queries for PostgreSQL, Snowflake and
+  ClickHouse, and `r2g dump-tables` did not quote names at all. Each name is now
+  quoted with its embedded quotes doubled (escaped, for ClickHouse). `r2g dump-tables`
+  and `r2g source dump` also refuse a table name that would write outside the output
+  directory, and `r2g generate-csv-import` one that would make its script read a file
+  from outside the data directory.
+
+- **Names in generated scripts and mappings stay inside their comments and strings.**
+  The arangoimport scripts (`r2g generate-import`, `r2g generate-csv-import`, and the
+  Studio's import preview) wrote table, column and collection names into `#` comment
+  lines as they were; a newline in a name ended the comment, and the operator running
+  the script ran the rest of the name. Every control and line-separator character in
+  a comment is now written as its escape. R2RML mappings (`r2g export-r2rml`) had the
+  same flaw in their comments on skipped edges and computed properties, where a newline
+  let a name add a triples map whose `rr:sqlQuery` the mapping engine would run against
+  the source. The OPA/Rego policy stub now writes collection and edge names as escaped
+  string literals, so a quote in one cannot end its string.
+
+- **Under a control plane, a project's load target is bound when the project is
+  created (PRD P14.18).** A request could relink a project to another project's
+  target, or create one at an address of its choosing and have the server's own
+  `ARANGO_*` credentials used there, and a load could turn the sensitive-field gate
+  off. Now:
+  - creation binds a target an administrator registered and no other project holds,
+    or registered for that project (`r2g target add --project`); before the project
+    exists, only such targets are listed or read;
+  - changing a project's target is refused;
+  - a project with no registered target does not load or migrate;
+  - a load or a migration may make the gate stricter, but not looser;
+  - a load or a migration that would write a sensitive column into a document or edge
+    key is refused, naming the column: keys are built from the row's values, so the
+    gate, which removes properties, cannot keep a sensitive primary key, a column of a
+    table without one, the key of the row an edge starts from, or a foreign key an edge
+    follows (rated as the column it points at) out of the graph. A reviewed key overlay
+    that names a key that is not sensitive is the remedy;
+  - a load whose include list is empty, which loads every table, is governed and
+    checked as the load of every table; the policy used to be asked about none.
+
+  Outside a control plane these do not change.
+  **Upgrading a control-plane deployment:** register a target with the new
+  `r2g target add` for every project whose endpoint and database no registered target
+  matches, with `--project` to keep it for that project. `r2g target list` and
+  `r2g target remove` complete it.
+
+- **The sensitive-field gate covers field expressions and migrations.** The gate
+  excluded a sensitive field's source columns, but a field expression reads its
+  columns from the row whether they are excluded or not, so an expression over a
+  sensitive column (`@ssn`, or `CONCAT(@name, @ssn)`) loaded what it computed, and so
+  did one that read a column without declaring it. A field is now rated by every column
+  its expressions reference, and a field the gate excludes loses its expressions too. A
+  field counts as masked only when each of its expressions is the mask the Studio's
+  "mask this field" writes, not because a description carries the mask marker, or
+  because a mask sits beside a second expression for the same property. A mapping that
+  maps one table with two document collections is refused: a load only ever wrote one
+  of them, so the gate could exclude a column from the other, and a migration could ask
+  the policy about one and rewrite the other. A migration
+  (`POST /api/projects/{name}/migrate`) now checks the mapping as a load does, and
+  applies the same gate, taking `allow_sensitive` and `sensitivity_threshold` likewise:
+  it used to reload a gated load's collections without the gate, and to send an
+  expression it could not check to ArangoDB as AQL. The migration plan
+  (`GET /api/projects/{name}/migration-plan`) is gated the same way, so it plans what
+  the migration does. The entitlement report (`r2g entitlements report`, and its
+  `key_exposures` in JSON) names every sensitive column a load would write into a key. A migration after a load with `allow_sensitive` now
+  needs `allow_sensitive` too, or it removes the sensitive fields that load wrote.
+
+- **An open Studio answers only requests addressed to a local name.** Bound to a
+  loopback address with no token, the Studio trusts that only this machine can reach
+  it, but it did not check the `Host` header, so a web page could rebind its own name
+  to 127.0.0.1 and call the API. It now refuses any request not addressed to
+  `localhost`, `127.0.0.1` or `[::1]`. `R2G_ALLOWED_HOSTS` adds names. Nor does it
+  accept a change from a page on another site, another local app included: a request
+  that changes something is refused when it names an `Origin` other than the Studio's
+  own scheme, host and port, or one listed in `R2G_CORS_ORIGINS`. A Studio with a token, or
+  under a control plane, is unchanged. An empty bind address (`--host ""`) listens on
+  every interface, and the Studio and `r2g mcp` no longer treat it as loopback, so it
+  needs a token like any other address others can reach.
+
+- **The Studio escapes a source's names and data.** Column names and each cell's
+  tooltip were written into the table preview's HTML unescaped, so a value stored in a
+  source row could put markup, and script, into the Studio of whoever previewed that
+  table. The table panel's primary-key list and the expression editor's column chips
+  wrote column names the same way, where whoever clicked the table ran it, under a
+  control plane too. All are now escaped, and the preview request encodes the source
+  and table names.
 
 ## [0.11.1] — 2026-11-19
 
@@ -1292,7 +1631,11 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.9.0...v0.10.0
