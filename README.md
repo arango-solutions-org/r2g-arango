@@ -134,7 +134,7 @@ r2g export-r2rml --config mapping.yaml --schema schema.json --output analytics.r
 - **Dry-run mode** -- `stream --dry-run` validates connectivity to both PostgreSQL and ArangoDB, reads and transforms all data, but skips writes and graph creation -- reports row counts and sample documents per collection for pre-flight validation
 - **Progress bars and throughput** -- Rich progress bars during streaming with real-time row counts; elapsed time and rows/second throughput displayed on completion
 - **Retry with backoff** -- transient ArangoDB write failures (connection errors, server overload) are retried with exponential backoff
-- **Collection management** -- `--drop-collections` flag drops and recreates target collections before import for idempotent re-runs
+- **Collection management** -- `--drop-collections` flag drops each target collection once before import, for idempotent re-runs; a collection that tables outside the run also write is kept and its rows replaced
 - **Table filtering** -- `--include-tables` and `--exclude-tables` on the `stream` command for selective import of large schemas
 - **Import error reporting** -- document-level errors from ArangoDB bulk imports are captured, logged, and displayed in the summary table instead of silently dropped
 - **Comprehensive type mapping** -- 50+ PostgreSQL types explicitly mapped to JSON types: integer variants, float variants, boolean, JSON/JSONB, UUID, timestamps, intervals, network types, geometric types, and text search types
@@ -512,7 +512,7 @@ Options:
 - `--on-duplicate replace` -- ArangoDB duplicate handling strategy (`replace`, `update`, `ignore`, `error`)
 - `--include-tables users,orders` -- only stream specified tables (and their edges)
 - `--exclude-tables audit_log` -- skip specified tables
-- `--drop-collections` -- drop and recreate target collections before import
+- `--drop-collections` -- drop each target collection once before import (a collection that a table outside the run also writes is kept, and its rows replaced)
 - `--skip-existing` -- skip collections that already have data (for resuming partial runs)
 
 Add `--dry-run` to preview row counts and sample documents without writing to ArangoDB:
