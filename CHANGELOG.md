@@ -11,11 +11,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
   `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
-  hashes the file) and indexes the tables, columns and foreign-key joins it references.
-  `check_coverage` checks that every entity collection's table and loaded columns, and every
-  foreign-key edge between entity collections, appear in it, and refuses naming each one that does
-  not. An `rr:sqlQuery` logical table is refused, since its columns cannot be checked. Edges the
-  R2RML cannot express (to or from a non-entity collection) are reported as unchecked.
+  hashes the file) and indexes each table's property columns, subject columns and foreign-key
+  references. `check_coverage` checks that a load and the file agree both ways: the columns loaded
+  as properties are exactly the ones the file maps (so a column the load or the sensitivity gate
+  leaves out is refused), no mapped property is replaced by a computed value such as a mask or
+  converted to another type by `type_overrides`, no property comes from an `rr:template` or
+  `rr:constant` object map, which a copy does not store, the subject IRI is built from the primary
+  key in key order, and each foreign-key edge matches one reference with
+  exactly its join pairs and points at the parent's primary key, while every reference the file
+  has from a table in the run is an edge the run writes. It refuses, naming each disagreement. An
+  `rr:sqlQuery` logical table, and a map with more than one value where R2RML allows one, are
+  refused. Edges the R2RML cannot express (to or from a non-entity collection) are reported as
+  unchecked.
 - **`r2g cdc-start --r2rml FILE` records which mapping loaded the copy (#144, PRD P6.18).** With a
   Snowflake source, the run is checked against the R2RML before any stream is read and refused,
   naming each gap, if it does not cover what the run writes. Each cycle's `_cdf_ingest` stamp then
