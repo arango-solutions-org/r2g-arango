@@ -319,7 +319,8 @@ class TestClassificationCapture:
         assert cols["ssn"].tags == ["PII.Sensitive", "PII.NonSensitive"]
         assert cols["email"].tags == ["PII.NonSensitive"]
 
-    def test_same_table_name_keeps_the_more_restrictive_tier(self):
+    @pytest.mark.parametrize("order", [("Tier.Tier4", "Tier.Tier1"), ("Tier.Tier1", "Tier.Tier4")])
+    def test_same_table_name_keeps_the_more_restrictive_tier(self, order):
         p = _provider()
         asset = p.get_asset("pg.shop.public")
 
@@ -328,8 +329,8 @@ class TestClassificationCapture:
 
         def _two(path, params=None):
             if path == "/tables":
-                return {"data": [{"name": "customers", "columns": [col("Tier.Tier4")]},
-                                 {"name": "customers", "columns": [col("Tier.Tier1")]}]}
+                return {"data": [{"name": "customers", "columns": [col(order[0])]},
+                                 {"name": "customers", "columns": [col(order[1])]}]}
             return _fake_get(path, params)
 
         p._get = _two  # type: ignore[method-assign]
