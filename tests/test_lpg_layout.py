@@ -470,6 +470,20 @@ class TestLpgPipelineRouting:
         assert dropped() == ["Account", "Order", "placedBy"]
         assert dropped(include_tables={"orders"}) == ["Order"]
 
+    def test_a_mapped_table_absent_from_the_schema_keeps_its_collection(self, writer):
+        """A mapped table the source no longer has (renamed there) has no job, so nothing
+        writes its collection: it was dropped and left empty."""
+        schema, config, connector = _two_table_setup("pg")
+        config.collections["legacy"] = CollectionMapping(
+            source_table="legacy_customers", target_collection="Legacy"
+        )
+        StreamingPipeline(
+            source_connector=connector, arango_writer=writer, schema=schema, config=config,
+            drop_collections=True,
+        ).run()
+        dropped = sorted(c.args[0] for c in writer.drop_collection.call_args_list)
+        assert dropped == ["Account", "Order", "placedBy"]
+
     def test_indexes_are_provisioned_with_the_right_edge_flag(self, writer):
         _run("lpg", writer)
         calls = {c.args[0]: c for c in writer.ensure_indexes.call_args_list}

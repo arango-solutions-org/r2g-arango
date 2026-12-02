@@ -196,20 +196,30 @@ class StreamingPipeline:
         relationships sharing an edge collection, every type in the LPG layout). Dropping
         per table erased the rows of the tables written before it, and a run limited to some
         tables erased the rows of the tables it left out. So a collection is dropped only
-        when every table that writes it is part of this run; otherwise its rows are replaced
-        in place.
+        when every table the mapping has write it also has a job in this run; one left out,
+        or mapped but absent from the schema, keeps it, and its rows are replaced in place.
         """
         lpg = self._lpg
-        writers: dict[str, set[str]] = {}
+
+        def node(name: str) -> str:
+            return lpg.node_collection if lpg is not None else name
+
+        def edge(name: str) -> str:
+            return lpg.edge_collection if lpg is not None else name
+
+        mapped: dict[str, set[str]] = {}
         for cm in self.config.collections.values():
             if cm.collection_type == "document":
-                name = lpg.node_collection if lpg is not None else cm.target_collection
-                writers.setdefault(name, set()).add(cm.source_table)
+                mapped.setdefault(node(cm.target_collection), set()).add(cm.source_table)
         for edge_def in self.config.edges:
-            name = lpg.edge_collection if lpg is not None else edge_def.edge_collection
-            writers.setdefault(name, set()).add(edge_def.from_collection)
-        for name, tables in writers.items():
-            if all(self._should_include_table(t) for t in tables):
+            mapped.setdefault(edge(edge_def.edge_collection), set()).add(edge_def.from_collection)
+        running: dict[str, set[str]] = {}
+        for table, cm in self._iter_document_jobs():
+            running.setdefault(node(cm.target_collection), set()).add(table)
+        for (edge_def,) in self._iter_edge_jobs():
+            running.setdefault(edge(edge_def.edge_collection), set()).add(edge_def.from_collection)
+        for name, tables in running.items():
+            if mapped[name] <= tables:
                 self.writer.drop_collection(name)
             else:
                 logger.info("shared_collection_kept", collection=name)
