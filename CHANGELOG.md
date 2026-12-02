@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
+  `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
+  hashes the file) and indexes the tables, columns and foreign-key joins it references.
+  `check_coverage` checks that every entity collection's table and loaded columns, and every
+  foreign-key edge between entity collections, appear in it, and refuses naming each one that does
+  not. An `rr:sqlQuery` logical table is refused, since its columns cannot be checked. Edges the
+  R2RML cannot express (to or from a non-entity collection) are reported as unchecked. The loaders
+  do not use it yet; `cdc-start` and `stream` gain `--r2rml` next.
+- `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
+
 ## [0.15.0] — 2026-12-02
 
 ### Changed
