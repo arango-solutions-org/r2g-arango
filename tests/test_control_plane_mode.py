@@ -918,8 +918,8 @@ class TestTheGateHoldsUnderAControlPlane:
             def __init__(self, **kw):
                 pass
 
-            def drop_named_graph(self, graph_name: str) -> bool:
-                return False
+            def named_graph_edge_definitions(self, graph_name: str) -> list | None:
+                return None
 
         class Pipeline:
             def __init__(self, **kw):

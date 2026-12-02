@@ -114,31 +114,71 @@ class SelectiveReloader:
             report.fingerprints_cleared = sorted(self._clear_fingerprints())
 
         # ArangoDB refuses to drop or rename a collection that is part of a named graph
-        # (ERR 1942), so the definition goes first; the collections are kept.
+        # (ERR 1942), so the definition goes first; the collections are kept. Its edge
+        # definitions are read first so a failed plan can put it back.
         graph = self.graph_name if types & _CHANGES_COLLECTIONS else None
-        graph_dropped = graph is not None and self.writer.drop_named_graph(graph)
-        for action in self.plan.actions:
-            try:
-                self._dispatch(action, report)
-            except Exception as e:
-                report.errors.append({
-                    "action": action.action_type,
-                    "collection": action.collection,
-                    "error": str(e),
-                })
-                logger.error(
-                    "selective_reload_action_failed",
-                    action=action.action_type,
-                    collection=action.collection,
-                    error=str(e),
+        saved = self.writer.named_graph_edge_definitions(graph) if graph else None
+        if graph and saved is not None:
+            self.writer.drop_named_graph(graph)
+        try:
+            for action in self.plan.actions:
+                if not self._run_action(action, report):
+                    break
+            if saved is not None and not report.errors and not _rebuilt(report):
+                self._run_action(
+                    ReloadAction(
+                        action_type="rebuild_graph", collection="", reason="restore named graph"
+                    ),
+                    report,
                 )
-                break
-        if graph is not None and graph_dropped and not report.errors and not self.writer.db.has_graph(graph):
-            self._rebuild_graph(
-                ReloadAction(action_type="rebuild_graph", collection="", reason="restore named graph"),
-                report,
-            )
+        finally:
+            if graph and saved is not None and not _rebuilt(report):
+                self._restore_graph(graph, saved, report)
         return report
+
+    def _run_action(self, action: ReloadAction, report: ReloadReport) -> bool:
+        """Run one action; a failure lands in the report. True when it did not fail."""
+        try:
+            self._dispatch(action, report)
+            return True
+        except Exception as e:
+            report.errors.append({
+                "action": action.action_type,
+                "collection": action.collection,
+                "error": str(e),
+            })
+            logger.error(
+                "selective_reload_action_failed",
+                action=action.action_type,
+                collection=action.collection,
+                error=str(e),
+            )
+            return False
+
+    def _restore_graph(
+        self, graph: str, saved: list[dict[str, Any]], report: ReloadReport
+    ) -> None:
+        """Put back the graph a failed plan dropped, over the collections that still exist
+        (creating a graph creates its missing collections, which would leave empty ones)."""
+        has = self.writer.db.has_collection
+        defs = []
+        for d in saved:
+            ends = {
+                k: [c for c in d[k] if has(c)]
+                for k in ("from_vertex_collections", "to_vertex_collections")
+            }
+            if has(d["edge_collection"]) and all(ends.values()):
+                defs.append({"edge_collection": d["edge_collection"], **ends})
+        try:
+            self.writer.create_named_graph(graph, defs)
+            report.actions_executed.append({
+                "action": "restore_graph",
+                "collection": graph,
+                "reason": "the plan did not finish; the graph it dropped is restored",
+            })
+        except Exception as e:
+            report.errors.append({"action": "restore_graph", "collection": graph, "error": str(e)})
+            logger.error("selective_reload_graph_restore_failed", graph=graph, error=str(e))
 
     def _clear_fingerprints(self) -> set[str]:
         from r2g.cdc.snowflake_streams import FreshnessRecorder, clear_mapping_fingerprints
@@ -186,7 +226,8 @@ class SelectiveReloader:
             # An earlier failed run can leave the new name created empty beside the data.
             if db.collection(new_name).count():
                 raise RuntimeError(
-                    f"cannot rename {old_name!r} to {new_name!r}: both exist and hold documents"
+                    f"cannot rename {old_name!r} to {new_name!r}: {new_name!r} already holds "
+                    "documents"
                 )
             db.delete_collection(new_name)
         # Idempotent: if the new collection already exists (e.g. rerun), skip.
@@ -355,3 +396,7 @@ def _raise_on_row_errors(results: dict[str, Any]) -> None:
     if failed:
         where = ", ".join(sorted(errors))
         raise RuntimeError(f"{failed} row error(s) while reloading {where}")
+
+
+def _rebuilt(report: ReloadReport) -> bool:
+    return any(a["action"] == "rebuild_graph" for a in report.actions_executed)

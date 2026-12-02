@@ -276,7 +276,7 @@ class TestSelectiveReloader:
         report = SelectiveReloader(writer=writer, plan=plan).execute()
 
         writer.db.collection.return_value.rename.assert_not_called()
-        assert "both exist" in report.errors[0]["error"]
+        assert "'new' already holds documents" in report.errors[0]["error"]
 
     def test_rename_replaces_an_empty_collection_left_under_the_new_name(self):
         writer = _mock_writer()
@@ -296,16 +296,26 @@ class TestSelectiveReloader:
         writer.db.collection("old").rename.assert_called_once_with("new")
         assert report.errors == []
 
+    @staticmethod
+    def _graph_writer(calls: list[str]) -> MagicMock:
+        writer = _mock_writer()
+        saved = [{"edge_collection": "e", "from_vertex_collections": ["a"],
+                  "to_vertex_collections": ["gone"]},
+                 {"edge_collection": "e2", "from_vertex_collections": ["a"],
+                  "to_vertex_collections": ["a"]}]
+        writer.named_graph_edge_definitions.return_value = saved
+        writer.drop_named_graph.side_effect = lambda g: calls.append("drop_graph") or True
+        writer.drop_collection.side_effect = lambda c: calls.append("drop " + c) or True
+        writer.db.has_collection.side_effect = lambda c: c != "gone"
+        return writer
+
     def test_named_graph_is_dropped_before_collections_and_restored(self):
         """ArangoDB refuses to drop a collection that belongs to a named graph (ERR 1942),
         so every drop in a reload failed once a graph existed."""
         from r2g.types import CollectionMapping, MappingConfig
 
-        writer = _mock_writer()
         calls: list[str] = []
-        writer.drop_named_graph.side_effect = lambda g: calls.append("drop_graph") or True
-        writer.drop_collection.side_effect = lambda c: calls.append("drop " + c) or True
-        writer.db.has_graph.return_value = False
+        writer = self._graph_writer(calls)
         config = MappingConfig(
             collections={"a": CollectionMapping(source_table="a", target_collection="a")}
         )
@@ -317,8 +327,48 @@ class TestSelectiveReloader:
         ).execute()
 
         assert calls == ["drop_graph", "drop x"]
-        writer.create_named_graph.assert_called_once()
+        writer.create_named_graph.assert_called_once_with("g", [])  # the new mapping's
         assert report.errors == []
+
+    def test_a_failed_plan_restores_the_graph_it_dropped(self):
+        """The graph was dropped before the plan and rebuilt only on success, so a failed
+        plan left the database with no graph."""
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.db.aql.execute.side_effect = RuntimeError("bad query")
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+            ReloadAction(action_type="aql_update", collection="a", reason="r", aql_query="Q"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, graph_name="g").execute()
+
+        assert [e["action"] for e in report.errors] == ["aql_update"]
+        # Only the definitions whose collections still exist: a graph creates missing ones.
+        writer.create_named_graph.assert_called_once_with("g", [
+            {"edge_collection": "e2", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+        ])
+        assert report.actions_executed[-1]["action"] == "restore_graph"
+
+    def test_a_failed_rebuild_lands_in_the_report(self):
+        """The rebuild ran outside the error handling, so its exception escaped execute()."""
+        from r2g.types import CollectionMapping, MappingConfig
+
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.create_named_graph.side_effect = [RuntimeError("ERR 1921"), None]
+        config = MappingConfig(
+            collections={"a": CollectionMapping(source_table="a", target_collection="a")}
+        )
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+        ])
+        report = SelectiveReloader(
+            writer=writer, plan=plan, config=config, graph_name="g"
+        ).execute()
+
+        assert [e["action"] for e in report.errors] == ["rebuild_graph"]
+        assert report.actions_executed[-1]["action"] == "restore_graph"
 
     def test_reload_with_failed_rows_is_an_error(self, monkeypatch):
         """Row errors were ignored: 9 of 10 failing rows reported 10 rows reloaded."""

@@ -320,6 +320,13 @@ class ArangoWriter:
         cursor = self.db.aql.execute(query, bind_vars=bind_vars or {})
         return list(cast("Cursor", cursor))
 
+    def named_graph_edge_definitions(self, graph_name: str) -> list[dict[str, Any]] | None:
+        """The named graph's edge definitions, or ``None`` when it does not exist."""
+        if not self.db.has_graph(graph_name):
+            return None
+        # cast: the sync database returns the list directly (see _should_skip_collection).
+        return list(cast(list[dict[str, Any]], self.db.graph(graph_name).edge_definitions()))
+
     def drop_named_graph(self, graph_name: str) -> bool:
         """Drop a named graph definition, keeping its collections intact.
 
