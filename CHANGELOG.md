@@ -14,8 +14,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hashes the file) and indexes each table's property columns, subject columns and foreign-key
   references. `check_coverage` checks that a load and the file agree both ways: the columns loaded
   as properties are exactly the ones the file maps (so a column the load or the sensitivity gate
-  leaves out is refused), no mapped property is replaced by a computed value such as a mask, the
-  subject IRI is built from the primary key, and each foreign-key edge matches one reference with
+  leaves out is refused), no mapped property is replaced by a computed value such as a mask or
+  converted to another type by `type_overrides`, no property comes from an `rr:template` or
+  `rr:constant` object map, which a copy does not store, the subject IRI is built from the primary
+  key in key order, and each foreign-key edge matches one reference with
   exactly its join pairs and points at the parent's primary key, while every reference the file
   has from a table in the run is an edge the run writes. It refuses, naming each disagreement. An
   `rr:sqlQuery` logical table, and a map with more than one value where R2RML allows one, are

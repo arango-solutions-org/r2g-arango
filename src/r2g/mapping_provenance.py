@@ -12,14 +12,17 @@ For each entity collection in the run, the check requires, both ways:
 
 * its source table appears as an ``rr:tableName``;
 * **the columns the loader writes as properties are exactly the table's property
-  columns in the R2RML** (``rr:column`` or ``rr:template`` placeholders in an object
-  map). A column the R2RML maps that the load leaves out (an excluded field, one the
-  sensitivity gate removed) would come back empty from the copy, so it is refused; so
-  is a loaded column the R2RML does not map;
+  columns in the R2RML** (``rr:column`` object maps). A column the R2RML maps that
+  the load leaves out (an excluded field, one the sensitivity gate removed) would come
+  back empty from the copy, so it is refused; so is a loaded column the R2RML does not
+  map;
 * no loaded property is replaced by a computed value (a mask, or any field expression
-  whose target is a mapped property), since the R2RML maps the raw column;
-* the subject IRI is built from the table's primary key, which is how the loader keys
-  its documents (a table without one is not checked here);
+  whose target is a mapped property), since the R2RML maps the raw column, and no
+  loaded column is converted to another JSON type by ``type_overrides``;
+* no object map is built from an ``rr:template`` or an ``rr:constant``: the copy
+  stores columns, so it holds no such property;
+* the subject IRI is built from the table's primary key columns, in key order, which
+  is how the loader keys its documents (a table without one is not checked here);
 
 and for each foreign-key edge between two entity collections:
 
@@ -56,6 +59,10 @@ R2RML_NS = "http://www.w3.org/ns/r2rml#"
 
 #: A table name as parts (``("sales", "orders")``), delimiters removed, with a leading
 #: default schema dropped so ``"public"."orders"`` and ``orders`` are the same table.
+#: Only lowercase ``public`` is dropped: Snowflake's ``PUBLIC`` is kept, since in
+#: PostgreSQL a quoted ``"PUBLIC"`` is another schema. A table in ``public`` literally
+#: named ``a.b`` reads like table ``b`` in schema ``a``, because
+#: :meth:`Table.qualified_name` leaves a ``public`` table's name unquoted.
 TableName = Tuple[str, ...]
 
 #: One ``rr:parentTriplesMap`` reference: ``(child table, parent table, the set of
@@ -77,12 +84,16 @@ class R2RMLReference:
     path: str
     #: SHA-256 of the file's bytes, lowercase hex.
     sha256: str
-    #: Per table, the columns its TriplesMaps give as property values (object maps
-    #: that are not references), over all of the table's TriplesMaps.
+    #: Per table, the columns its TriplesMaps give as property values (``rr:column``
+    #: object maps), over all of the table's TriplesMaps.
     property_columns: Dict[TableName, FrozenSet[str]]
-    #: Per table, the column set of each subject map (one per TriplesMap).
-    subject_columns: Dict[TableName, FrozenSet[FrozenSet[str]]]
+    #: Per table, the columns of each TriplesMap's subject, in template order; ``()``
+    #: for a constant subject.
+    subject_columns: Dict[TableName, FrozenSet[Tuple[str, ...]]]
     references: FrozenSet[Reference]
+    #: Per table, object maps a copy cannot hold: built from an ``rr:template`` or an
+    #: ``rr:constant`` rather than one stored column.
+    computed_objects: Dict[TableName, FrozenSet[str]]
 
 
 @dataclass(frozen=True)
@@ -90,7 +101,7 @@ class Coverage:
     """The result of a passing coverage check, in the mapping's collection names.
 
     Under the LPG layout these are not the physical collections, which every table
-    shares; :func:`hashed_collections` (or its caller) maps them.
+    shares; the caller maps them to physical names before recording a hash.
     """
 
     #: Collections the R2RML covers.
@@ -253,36 +264,52 @@ def read_r2rml(path: Path | str) -> R2RMLReference:
         except ValueError as exc:
             problems.append(f"{where}: rr:tableName {str(name)!r}: {exc}")
 
-    def term_map_columns(node: Node, where: str) -> Set[str]:
-        found: Set[str] = set()
+    def term_map_columns(node: Node, where: str) -> List[str]:
+        """The columns a term map reads, in order (its column, or its template's)."""
+        found: List[str] = []
         col = one(node, rr.column, where)
         if col is not None:
             try:
-                found.add(column_name(str(col)))
+                found.append(column_name(str(col)))
             except ValueError as exc:
                 problems.append(f"{where}: rr:column {str(col)!r}: {exc}")
         tpl = one(node, rr.template, where)
         if tpl is not None:
             try:
-                found.update(template_columns(str(tpl)))
+                found.extend(template_columns(str(tpl)))
             except ValueError as exc:
                 problems.append(f"{where}: {exc}")
         return found
 
     properties: Dict[TableName, Set[str]] = {t: set() for t in table_of.values()}
-    subjects: Dict[TableName, Set[FrozenSet[str]]] = {t: set() for t in table_of.values()}
+    subjects: Dict[TableName, Set[Tuple[str, ...]]] = {t: set() for t in table_of.values()}
+    computed: Dict[TableName, Set[str]] = {t: set() for t in table_of.values()}
     references: Set[Reference] = set()
 
     for mapped, table in table_of.items():
         where = f"TriplesMap {mapped}"
         subject_map = one(mapped, rr.subjectMap, where)
-        if subject_map is not None:
-            subjects[table].add(frozenset(term_map_columns(subject_map, where)))
+        # A constant subject (``rr:subject``, or a subject map with ``rr:constant``)
+        # reads no column: every row gets one IRI.
+        subjects[table].add(
+            tuple(term_map_columns(subject_map, where)) if subject_map is not None else ()
+        )
         for pom in graph.objects(mapped, rr.predicateObjectMap):
+            if any(True for _ in graph.objects(pom, rr.object)):
+                computed[table].add("an rr:object constant")
             for om in graph.objects(pom, rr.objectMap):
                 parent_tm = graph.value(om, rr.parentTriplesMap)
                 if parent_tm is None:
-                    properties[table].update(term_map_columns(om, where))
+                    if graph.value(om, rr.column) is not None:
+                        properties[table].update(term_map_columns(om, where))
+                    else:
+                        tpl = graph.value(om, rr.template)
+                        const = graph.value(om, rr.constant)
+                        computed[table].add(
+                            f"rr:template {str(tpl)!r}" if tpl is not None
+                            else f"rr:constant {str(const)!r}" if const is not None
+                            else "an object map with no column"
+                        )
                     continue
                 parent = table_of.get(parent_tm)
                 if parent is None:
@@ -314,6 +341,7 @@ def read_r2rml(path: Path | str) -> R2RMLReference:
         property_columns={t: frozenset(c) for t, c in properties.items()},
         subject_columns={t: frozenset(s) for t, s in subjects.items()},
         references=frozenset(references),
+        computed_objects={t: frozenset(c) for t, c in computed.items()},
     )
 
 
@@ -345,7 +373,10 @@ def check_coverage(
         collections: the mapping's collection names this run writes, when it writes
             fewer than the whole mapping (a table filter, change capture on some
             objects). ``None`` checks them all. A name the mapping does not have is
-            refused, and so is a bare string.
+            refused, and so is a bare string. A run that writes a table must also
+            name the edge collections sourced from it: a reference the R2RML has from
+            that table to an edge the run does not write is refused, since the copy
+            would answer that relationship empty.
 
     Returns:
         The covered collections and the unchecked ones.
@@ -355,6 +386,7 @@ def check_coverage(
         TypeError: ``collections`` is a string.
     """
     # Imported here: r2g.csi imports heavily, and this module is imported by loaders.
+    from r2g.config import pg_type_to_json_type
     from r2g.csi import is_entity_collection
     from r2g.r2rml import _mapped_columns
 
@@ -424,7 +456,8 @@ def check_coverage(
             prop_of[fe.target]
             for fe in cm.field_expressions
             if fe.target in prop_of
-            and not (fe.is_identity and fe.sources in ([], [prop_of[fe.target]]))
+            # A pass-through with no sources reads the property's own name as a column.
+            and not (fe.is_identity and (fe.sources or [fe.target]) == [prop_of[fe.target]])
         )
         if shadowed:
             found.append(
@@ -432,14 +465,34 @@ def check_coverage(
                 f"computed values (a mask or another field expression), not the column the "
                 f"R2RML maps"
             )
+        columns_by_name = {c.name: c for c in table.columns}
+        converted = sorted(
+            f"{source} ({pg_type_to_json_type(columns_by_name[source].data_type)} -> "
+            f"{config.type_overrides[source]})"
+            for source in loaded
+            if source in config.type_overrides and source in columns_by_name
+            and config.type_overrides[source]
+            != pg_type_to_json_type(columns_by_name[source].data_type)
+        )
+        if converted:
+            found.append(
+                f"{where}: column(s) {', '.join(converted)} of {_display(name)} are converted "
+                f"by type_overrides, so the copy holds values of another type than the "
+                f"column the R2RML maps"
+            )
+        for computed_object in sorted(reference.computed_objects.get(name, ())):
+            found.append(
+                f"{where}: the R2RML gives {_display(name)} a property from {computed_object}, "
+                f"which a copy does not store"
+            )
         pk = keys[cm.source_table]
         if pk:
-            for subject in sorted(reference.subject_columns.get(name, ()), key=sorted):
-                if subject != frozenset(pk):
+            for subject in sorted(reference.subject_columns.get(name, ())):
+                if subject != tuple(pk):
                     found.append(
                         f"{where}: the R2RML builds its subject IRI from "
-                        f"({', '.join(sorted(subject)) or 'no column'}), but the load keys "
-                        f"documents by the primary key ({', '.join(pk)})"
+                        f"({', '.join(subject) or 'no column'}), but the load keys "
+                        f"documents by the primary key ({', '.join(pk)}), in that order"
                     )
         if found:
             problems.extend(found)

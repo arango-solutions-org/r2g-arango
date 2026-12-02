@@ -266,7 +266,7 @@ ex:T rr:logicalTable [ rr:tableName "\\"Sales\\".\\"Order Lines\\"" ] ;
     # Only object-map columns are property values; the subject, graph and predicate
     # maps say where a value goes, not what it is.
     assert ref.property_columns == {table: frozenset({"Amount"})}
-    assert ref.subject_columns == {table: frozenset({frozenset({"Line Id"})})}
+    assert ref.subject_columns == {table: frozenset({("Line Id",)})}
 
 
 # -- the load and the R2RML must agree both ways (review of #146) -------------
@@ -314,9 +314,8 @@ def test_a_column_only_in_the_subject_iri_is_not_a_property(tmp_path):
     ref = read_r2rml(_write(tmp_path, text))
     with pytest.raises(MappingProvenanceError) as exc:
         check_coverage(ref, _users_config(), _schema())
-    assert "id, full_name, secret" not in str(exc.value)  # sorted, named
     assert "column(s) full_name, id, secret of users are loaded but not in the R2RML" in str(exc.value)
-    assert "builds its subject IRI from (full_name, id, secret)" in str(exc.value)
+    assert "builds its subject IRI from (id, full_name, secret)" in str(exc.value)  # template order
 
 
 def test_a_column_only_as_another_tables_join_parent_is_not_a_property(tmp_path):
@@ -451,6 +450,136 @@ def test_two_columns_on_one_object_map_are_refused(tmp_path):
     text = _USERS_ONLY.replace('rr:column "full_name"', 'rr:column "full_name", "secret"')
     with pytest.raises(MappingProvenanceError, match="2 values for column"):
         read_r2rml(_write(tmp_path, text))
+
+
+# -- recheck of #146: more ways a copy could answer differently --------------
+
+
+def test_a_type_override_that_changes_a_loaded_columns_type_is_refused(tmp_path):
+    config = _users_config().model_copy(update={"type_overrides": {"secret": "integer"}})
+    ref = read_r2rml(_users_r2rml(tmp_path))
+    expected = r"column\(s\) secret \(string -> integer\) of users are converted by type_overrides"
+    with pytest.raises(MappingProvenanceError, match=expected):
+        check_coverage(ref, config, _schema())
+
+
+def test_a_type_override_that_changes_nothing_is_accepted(tmp_path):
+    config = _users_config().model_copy(update={"type_overrides": {"secret": "string"}})
+    ref = read_r2rml(_users_r2rml(tmp_path))
+    assert check_coverage(ref, config, _schema()).covered == ("User",)
+
+
+def test_a_sourceless_pass_through_on_a_renamed_property_is_refused(tmp_path):
+    # With no sources the loader reads the property's own name as a column: "name"
+    # is not a column of users, so the copy would hold nulls.
+    config = _users_config(field_mappings={"full_name": "name"},
+                           field_expressions=[FieldExpression(target="name")])
+    ref = read_r2rml(_users_r2rml(tmp_path, field_mappings={"full_name": "name"}))
+    with pytest.raises(MappingProvenanceError, match=r"column\(s\) full_name of users are written as computed values"):
+        check_coverage(ref, config, _schema())
+
+
+def test_a_constant_subject_is_refused(tmp_path):
+    text = PREFIX + 'ex:U rr:logicalTable [ rr:tableName "users" ] ; rr:subject ex:same ;\n' + "".join(
+        f'    rr:predicateObjectMap [ rr:predicate ex:{c} ; rr:objectMap [ rr:column "{c}" ] ] ;\n'
+        for c in ("id", "full_name", "secret")
+    ).rstrip(" ;\n") + " .\n"
+    ref = read_r2rml(_write(tmp_path, text))
+    with pytest.raises(MappingProvenanceError, match=r"subject IRI from \(no column\)"):
+        check_coverage(ref, _users_config(), _schema())
+
+
+def test_a_subject_in_another_key_order_is_refused(tmp_path):
+    schema, config = _composite()
+    text = mapping_to_r2rml(config, schema).replace("/{o}/{p}", "/{p}/{o}")
+    assert "/{p}/{o}" in text
+    ref = read_r2rml(_write(tmp_path, text))
+    with pytest.raises(MappingProvenanceError, match=r"subject IRI from \(p, o\).*\(o, p\), in that order"):
+        check_coverage(ref, config, schema)
+
+
+@pytest.mark.parametrize("object_map", ['rr:template "{id}-{full_name}"', "rr:constant \"x\""])
+def test_an_object_map_a_copy_cannot_store_is_refused(tmp_path, object_map):
+    text = mapping_to_r2rml(_users_config(), _schema()).rstrip().rstrip(".") + (
+        f" ;\n    rr:predicateObjectMap [ rr:predicate <urn:x:label> ; rr:objectMap [ {object_map} ] ] .\n"
+    )
+    ref = read_r2rml(_write(tmp_path, text))
+    with pytest.raises(MappingProvenanceError, match="which a copy does not store"):
+        check_coverage(ref, _users_config(), _schema())
+
+
+# -- r2g's own export of other shapes is accepted ------------------------------
+
+
+def _round_trip(tmp_path, config, schema, **kw):
+    ref = read_r2rml(_write(tmp_path, mapping_to_r2rml(config, schema), "rt.ttl"))
+    return check_coverage(ref, config, schema, **kw)
+
+
+def test_round_trip_of_a_table_without_a_primary_key(tmp_path):
+    schema = Schema(tables={"log": Table(name="log", columns=[
+        Column(name="at", data_type="timestamp"), Column(name="msg", data_type="text"),
+    ])})
+    config = MappingConfig(collections={"log": CollectionMapping(source_table="log", target_collection="Log")})
+    assert _round_trip(tmp_path, config, schema).covered == ("Log",)
+
+
+def test_round_trip_of_include_fields_self_reference_and_two_keys_to_one_parent(tmp_path):
+    from r2g.config import ConfigManager
+    from r2g.types import ForeignKey
+
+    schema = Schema(tables={
+        "airports": Table(name="airports", primary_key=["code"], columns=[
+            Column(name="code", data_type="text", is_primary_key=True),
+            Column(name="name", data_type="text"), Column(name="noise", data_type="text"),
+        ]),
+        "flights": Table(name="flights", primary_key=["id"], columns=[
+            Column(name="id", data_type="integer", is_primary_key=True),
+            Column(name="origin", data_type="text"), Column(name="dest", data_type="text"),
+            Column(name="next_id", data_type="integer"),
+        ], foreign_keys=[
+            ForeignKey(column="origin", foreign_table="airports", foreign_column="code"),
+            ForeignKey(column="dest", foreign_table="airports", foreign_column="code"),
+            ForeignKey(column="next_id", foreign_table="flights", foreign_column="id"),
+        ]),
+    })
+    config = ConfigManager.generate_default_config(schema)
+    for cm in config.collections.values():
+        if cm.source_table == "airports":
+            cm.include_fields = ["code", "name"]
+    coverage = _round_trip(tmp_path, config, schema)
+    assert len([e for e in config.edges if e.from_collection == "flights"]) == 3
+    assert set(coverage.covered) >= {e.edge_collection for e in config.edges}
+
+
+def test_round_trip_of_a_join_table_loaded_as_a_document(tmp_path):
+    from r2g.config import ConfigManager
+    from r2g.types import ForeignKey
+
+    schema = _schema()
+    schema.tables["user_orders"] = Table(name="user_orders", columns=[
+        Column(name="user_id", data_type="integer"), Column(name="order_id", data_type="integer"),
+    ], foreign_keys=[
+        ForeignKey(column="user_id", foreign_table="users", foreign_column="id"),
+        ForeignKey(column="order_id", foreign_table="orders", foreign_column="id"),
+    ])
+    config = ConfigManager.generate_default_config(schema)
+    assert any(cm.source_table == "user_orders" and cm.collection_type == "document"
+               for cm in config.collections.values())
+    coverage = _round_trip(tmp_path, config, schema)
+    assert coverage.unchecked == ()
+
+
+def test_scope_must_name_a_tables_edges_but_not_others(tmp_path):
+    ref = read_r2rml(_exported(tmp_path))
+    # orders alone: its reference to users is an edge this run does not write.
+    with pytest.raises(MappingProvenanceError, match="joins orders to users"):
+        check_coverage(ref, _config(), _schema(), collections={"Order"})
+    # users alone: the reference from orders is not this run's to write.
+    assert check_coverage(ref, _config(), _schema(), collections={"User"}).covered == ("User",)
+    assert check_coverage(ref, _config(), _schema(), collections={"Order", "placed_by"}).covered == (
+        "Order", "placed_by",
+    )
 
 
 # -- identifiers and templates -------------------------------------------------
