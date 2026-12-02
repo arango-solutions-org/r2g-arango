@@ -721,7 +721,8 @@ class TestATargetIsBoundAtCreation:
         monkeypatch.setenv("ARANGO_PASSWORD", "server-env-secret")
         catalog = CatalogManager(tmp_path)
         (tmp_path / "t.csv").write_text("id,name\n1,a\n")
-        catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
+        # The projects exist before this snapshot, so each is pinned to it (P6.12).
+        snap = catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
             Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
             Column(name="name", data_type="text", is_nullable=True)], primary_key=["id"])}))
         catalog.add_target("tgt-a", endpoint="http://arango-a:8529", database="graph_a",
@@ -731,7 +732,7 @@ class TestATargetIsBoundAtCreation:
         for name, tgt in (("customer-360", "tgt-a"), ("someone-elses", "tgt-b")):
             (tmp_path / f"{name}.yaml").write_text(
                 "collections:\n  t:\n    source_table: t\n    target_collection: t\nedges: []\n")
-            catalog.update_project(name, target_name=tgt)
+            catalog.update_project(name, target_name=tgt, schema_snapshot_id=snap.id)
         seen: dict[str, Any] = {}
 
         class Writer:
@@ -888,7 +889,8 @@ class TestTheGateHoldsUnderAControlPlane:
         from r2g.ui import server
 
         catalog = CatalogManager(tmp_path)
-        catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
+        # The project exists before this snapshot, so it is pinned to it (P6.12).
+        snap = catalog.create_snapshot("src", Schema(tables={"t": Table(name="t", columns=[
             Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
             Column(name="name", data_type="text", is_nullable=True),
             Column(name="ssn", data_type="text", is_nullable=True,
@@ -896,7 +898,7 @@ class TestTheGateHoldsUnderAControlPlane:
         ], primary_key=["id"])}))
         catalog.add_target("tgt-a", endpoint="http://arango-a:8529", database="graph_a",
                            username="a", password="pw-a")
-        catalog.update_project("customer-360", target_name="tgt-a")
+        catalog.update_project("customer-360", target_name="tgt-a", schema_snapshot_id=snap.id)
         configs: list[Any] = []
 
         class Writer:
@@ -967,6 +969,10 @@ class TestTheGateHoldsUnderAControlPlane:
         table = snap.schema_data.tables["t"]
         table.primary_key = ["ssn"]
         catalog.create_snapshot("src", snap.schema_data)
+        # The project reads the snapshot it is pinned to (P6.12): rebase it onto this one.
+        r = governed.post("/api/projects/customer-360/rebase-snapshot", headers=bearer(),
+                          json={"apply": True})
+        assert r.status_code == 200, r.text
         loads = len(configs)
         r = governed.post("/api/projects/customer-360/load", headers=bearer(), json={})
         assert r.status_code == 403, r.text
@@ -1026,6 +1032,21 @@ class TestTheGateHoldsUnderAControlPlane:
             primary_key=["id"],
         )
         catalog.create_snapshot("src", snap.schema_data)
+        # The project reads the snapshot it is pinned to (P6.12): rebase it onto this one.
+        r = governed.post("/api/projects/customer-360/rebase-snapshot", headers=bearer(),
+                          json={"apply": True})
+        assert r.status_code == 200, r.text
+        # A rebase invalidates the earlier load (#106), so the project is loaded again,
+        # leaving out t, whose key is now sensitive: a full load would be refused for it.
+        r = governed.post("/api/projects/customer-360/load", headers=bearer(),
+                          json={"exclude_tables": ["t"]})
+        assert r.status_code == 202, r.text
+        for _ in range(50):
+            if CatalogManager(tmp_path).get_project("customer-360").loaded_mapping:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("the load never recorded its mapping")
         (tmp_path / "customer-360.yaml").write_text(
             self.PLAIN.replace(
                 "edges",

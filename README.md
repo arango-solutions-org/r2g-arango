@@ -242,6 +242,7 @@ pipx install 'r2g-arango[mysql,ui]'                 # mapping studio against MyS
 pipx install 'r2g-arango[sqlserver,ui]'             # mapping studio against SQL Server
 pipx install 'r2g-arango[postgres,kafka]'           # batch load + Kafka CDC worker
 pipx install 'r2g-arango[snowflake,ui]'             # Snowflake source via the studio
+pipx install 'r2g-arango[snowflake,ui,ontology]'    # + import a curated ontology (OWL/Turtle)
 pipx install 'r2g-arango[clickhouse,ui]'            # ClickHouse source via the studio
 pipx install 'r2g-arango[postgres,llm]'             # PG + AI ontology suggestions (Phase 10)
 pipx install 'r2g-arango[postgres,ontology]'        # PG + deterministic ontology engine (Phase 10)

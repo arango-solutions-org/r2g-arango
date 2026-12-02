@@ -15,7 +15,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key and relationship against one snapshot, and creates a project from it, bound to that snapshot
   and a non-`_system` target. `POST /api/projects/{name}/rebase-snapshot` moves a project to its
   source's newest snapshot, with a preview, and reruns the check. A source can include Snowflake
-  views through its `include_views` parameter. Not yet: the approval package (P6.14).
+  views through its `include_views` parameter. The `ontology` extra now installs what the import
+  needs (`relational-schema-analyzer[owl]`): `pip install 'r2g-arango[ui,ontology]'`. Not yet: the
+  approval package (P6.14).
 
 ### Changed
 

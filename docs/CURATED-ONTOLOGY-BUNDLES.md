@@ -4,8 +4,11 @@ This workflow turns a reviewed physical ontology and one exact relational-schema
 snapshot into an inspectable, secret-free package for an ArangoDB operator. It
 does not give r2g permission to run the package on the operator's behalf.
 
-**Status (2026-11-20).** Steps 1–7 work today: import, reconciliation against a
+**Status (2026-12-02).** Steps 1–7 work today: import, reconciliation against a
 pinned snapshot, project creation and explicit rebase (PRD P6.11–P6.13, P6.15).
+Import needs relational-schema-analyzer 0.17 with its `owl` extra, which
+`pip install 'r2g-arango[ui,ontology]'` installs; without it, import is refused
+with a message naming the missing package.
 The package itself — the ZIP, its content root, checksums, approval record,
 extraction plan and guarded import (P6.14) — is **not built yet**. Today step 8
 opens the existing `arangoimport` script preview for the saved mapping; there
@@ -14,6 +17,8 @@ is no download, and steps 9 onward and the sections *Approval boundary* and
 
 ## What must be ready
 
+- r2g installed with its `ontology` extra (relational-schema-analyzer 0.17
+  with `owl`), for example `pip install 'r2g-arango[snowflake,ui,ontology]'`.
 - A registered Snowflake source. Enable **Include views** before taking the
   snapshot when the ontology maps views or materialized views.
 - A reviewed RSA key overlay when Snowflake does not declare every primary,
