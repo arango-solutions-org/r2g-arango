@@ -401,6 +401,14 @@ class TestValidateConfig:
             source_table="users", target_collection="user_links", collection_type="edge")
         assert not any("more than one" in i for i in validate_config(schema, config))
 
+    def test_edge_to_columns_other_than_the_target_key_are_refused(self, schema):
+        """The target is keyed by its primary key, so an edge built from another column
+        (a unique natural key such as a name or an email) points at no document."""
+        config = ConfigManager.generate_default_config(schema)
+        config.edges[0].to_fields = ["name"]
+        issues = validate_config(schema, config)
+        assert any("are not the key of table 'users'" in i for i in issues), issues
+
     def test_bad_exclude_field(self, schema):
         config = MappingConfig(
             collections={

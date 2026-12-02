@@ -51,6 +51,24 @@ class TestFKEdge:
         assert result["_label"] == "orders_to_users"
 
 
+class TestEndpointMatchesTheTargetKey:
+    def test_a_padded_key_is_not_trimmed_on_one_side_only(self):
+        """The target's _key keeps a padded fixed-width value (``"US "``); the edge
+        trimmed it, so every edge pointed at ``US``, a document that does not exist."""
+        from r2g.keys import row_key
+
+        countries = Table(
+            name="users",
+            columns=[Column(name="id", data_type="character(3)", is_primary_key=True)],
+            primary_key=["id"],
+        )
+        edge = EdgeTransformer(_edge_def(), _orders_table()).transform_row(
+            {"id": "10", "user_id": "US ", "total": None}
+        )
+        assert edge is not None
+        assert edge["_to"] == "users/" + row_key(countries, {"id": "US "}, "_")
+
+
 class TestEndpointResolution:
     def test_from_to_name_override_target_collections(self):
         """When collections are renamed, _from/_to use the resolved target names."""

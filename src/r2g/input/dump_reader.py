@@ -6,6 +6,7 @@ from typing import Any, Dict, Generator, Iterator, Mapping, Optional, Sequence
 import polars as pl
 
 from r2g.log import get_logger
+from r2g.types import Table
 
 logger = get_logger(__name__)
 
@@ -40,10 +41,20 @@ class DumpReader:
         delimiter: str = ",",
         has_header: bool = True,
         null_values: Optional[Sequence[str]] = None,
+        table: Optional[Table] = None,
     ):
         self.file_path = Path(file_path)
         self.delimiter = delimiter
         self.has_header = has_header
+        # The source's text columns are read as text: inferred, a text zip ``00789`` became
+        # the number 789 and a text key ``007`` the key ``7``, unlike a live read of the same row.
+        self.text_columns: dict[str, Any] = {}
+        if table is not None:
+            from r2g.config import pg_type_to_json_type
+
+            self.text_columns = text_overrides(
+                [c.name for c in table.columns if pg_type_to_json_type(c.data_type) == "string"]
+            )
         # Text that reads as null besides an unquoted empty field, which Polars
         # already reads as null. None or empty adds nothing.
         self.null_values = tuple(null_values or ())
@@ -63,7 +74,13 @@ class DumpReader:
         }
         if self.null_values:
             kwargs["null_values"] = list(self.null_values)
+        if self.text_columns:
+            kwargs["schema_overrides"] = self.text_columns
         return kwargs
+
+    def _with_text(self, kwargs: dict[str, Any], columns: Sequence[str]) -> dict[str, Any]:
+        overrides = {**kwargs.get("schema_overrides", {}), **text_overrides(columns)}
+        return {**kwargs, "schema_overrides": overrides}
 
     def read_dataframe(self) -> pl.DataFrame:
         if not self.file_path.exists():
@@ -81,7 +98,7 @@ class DumpReader:
                     raise
             if wide:
                 # Rare, so the second read is paid only by a file that needs it.
-                frame = pl.read_csv(path, schema_overrides=text_overrides(wide), **kwargs)
+                frame = pl.read_csv(path, **self._with_text(kwargs, wide))
             return frame
         except Exception as e:
             logger.error("error_reading_dump", path=str(self.file_path), error=str(e))
@@ -107,7 +124,7 @@ class DumpReader:
             lf = pl.scan_csv(path, **kwargs)
             wide = wide_integer_columns(lf.collect_schema())
             if wide:
-                lf = pl.scan_csv(path, schema_overrides=text_overrides(wide), **kwargs)
+                lf = pl.scan_csv(path, **self._with_text(kwargs, wide))
             yield from lf.collect_batches(chunk_size=chunk_size)
         except Exception as e:
             logger.error("error_reading_chunks", path=str(self.file_path), error=str(e))

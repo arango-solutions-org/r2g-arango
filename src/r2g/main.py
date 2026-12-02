@@ -259,7 +259,7 @@ def transform_edges(
                 f"No edge definitions with from_collection='{table_name}' in mapping config."
             )
 
-        reader = DumpReader(dump_file)
+        reader = DumpReader(dump_file, table=table_def)
         out_path = Path(output_file)
         target_by_source = ConfigManager.target_by_source_table(mapping)
         transformers = [
@@ -397,7 +397,7 @@ def transform_all(
                     key_separator=mapping.key_separator,
                     type_overrides=mapping.type_overrides,
                 )
-                reader = DumpReader(str(dump_path))
+                reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
                 with out_file.open("w", encoding="utf-8") as f_out:
                     for row in reader.read_rows():
@@ -418,7 +418,7 @@ def transform_all(
                     from_name=target_by_source.get(edge.from_collection),
                     to_name=target_by_source.get(edge.to_collection),
                 )
-                reader = DumpReader(str(dump_path))
+                reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
                 with out_file.open("w", encoding="utf-8") as f_out:
                     for row in reader.read_rows():
@@ -892,7 +892,7 @@ def transform_nodes(
             key_separator=key_sep,
             type_overrides=type_ovr,
         )
-        reader = DumpReader(dump_file)
+        reader = DumpReader(dump_file, table=table_def)
 
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 

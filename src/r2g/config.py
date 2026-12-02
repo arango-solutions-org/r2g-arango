@@ -350,6 +350,16 @@ def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
                         f"Edge '{label}': to_field '{tf}' "
                         f"is not a column in table '{edge.to_collection}'"
                     )
+            target = schema.tables[edge.to_collection]
+            # An edge's _to is built from to_fields; the target's _key from its primary key
+            # (every column when it has none). Any other columns give edges to no document.
+            key_cols = target.primary_key or [c.name for c in target.columns]
+            if list(edge.to_fields) != list(key_cols):
+                issues.append(
+                    f"Edge '{label}': to_fields {list(edge.to_fields)} are not the key of "
+                    f"table '{edge.to_collection}' ({', '.join(key_cols)}, in that order), "
+                    f"so every edge would point at no document"
+                )
 
     issues.extend(unreachable_edges(schema, config))
     return issues
