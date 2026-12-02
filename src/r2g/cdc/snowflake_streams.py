@@ -104,6 +104,7 @@ from r2g.connectors.snowflake import (
 from r2g.log import get_logger
 from r2g.mapping_provenance import (
     Coverage,
+    MappingProvenanceError,
     R2RMLReference,
     check_coverage,
     hashed_collections,
@@ -399,10 +400,11 @@ class FreshnessRecorder:
         self.not_granted = frozenset(self.hashed - kept)
         self.cleared = frozenset(d["_key"] for d in stale)
         self._settled = True
-        logger.info(
-            "snowflake_cdc_mapping_hashes_settled", kept=sorted(self.kept),
-            not_granted=sorted(self.not_granted), cleared=sorted(self.cleared),
-        )
+        if self.kept or self.not_granted or self.cleared:  # nothing to say otherwise
+            logger.info(
+                "snowflake_cdc_mapping_hashes_settled", kept=sorted(self.kept),
+                not_granted=sorted(self.not_granted), cleared=sorted(self.cleared),
+            )
         return self.kept
 
     def _ensure(self, name: str) -> Any:
@@ -427,6 +429,7 @@ class FreshnessRecorder:
         current only as far as its least current source.
         """
         self.settle_mapping_hashes()  # idempotent; the listener settles before reading
+        self._recheck_kept()
         now = _iso_utc(datetime.now(timezone.utc))
         stream_docs = []
         for t in targets:
@@ -491,6 +494,34 @@ class FreshnessRecorder:
             doc["mapping_sha256"] = self.mapping_sha256
         return doc
 
+    def _recheck_kept(self) -> None:
+        """Stop keeping the hash on a record another writer replaced without it.
+
+        ``kept`` is decided at the first poll; a long-running listener re-reads each
+        kept record before it rewrites it, so a reload that dropped the hash (an
+        unchecked ``r2g stream``, another run) is not overwritten with it again,
+        which would grant it. A writer that replaces the record between this read
+        and the write below can still lose its change; that window is one cycle's
+        stamp write.
+        """
+        if not self.kept:
+            return
+        if not self.db.has_collection(FRESHNESS_COLLECTION):
+            lost = set(self.kept)
+        else:
+            coll = self.db.collection(FRESHNESS_COLLECTION)
+            lost = {
+                name for name in self.kept
+                if (coll.get(name) or {}).get("mapping_sha256") != self.mapping_sha256
+            }
+        if lost:
+            self.kept = frozenset(self.kept - lost)
+            self.not_granted = frozenset(self.not_granted | lost)
+            logger.warning(
+                "snowflake_cdc_mapping_hash_dropped", collections=sorted(lost),
+                reason="the record no longer carries this fingerprint; another writer replaced it",
+            )
+
     def mark_resync_pending(self, target: StreamTarget, reason: str) -> None:
         """Record that *target* must be resynced before its stream is read again.
 
@@ -543,6 +574,25 @@ def _state_key(stream_name: str) -> str:
 
 
 # ── Listener ────────────────────────────────────────────────────────────────
+
+
+def clear_mapping_fingerprints(db: Any, schema: Schema, mapping: MappingConfig) -> frozenset[str]:
+    """Remove ``mapping_sha256`` from the record of every collection ``mapping`` writes.
+
+    For writers that do not check a load against an R2RML (PostgreSQL change
+    capture, ``kafka-start``, ``selective-reload``): they write into collections a
+    checked load may have fingerprinted, so the fingerprint goes first, before they
+    write (r2g-arango#144). Clears the whole mapping's collections, which is never
+    less than a run writes. Returns the collections cleared.
+    """
+    transformer = DeltaTransformer(schema, mapping)
+    writes = {
+        cm.source_table: transformer.collections_for_table(cm.source_table)
+        for cm in mapping.collections.values()
+    }
+    recorder = FreshnessRecorder(db, writes)
+    recorder.settle_mapping_hashes()
+    return recorder.cleared
 
 
 def plan_r2rml(
@@ -637,6 +687,11 @@ class SnowflakeStreamListener:
         self.coverage: Coverage | None = None
         self.hashed: frozenset[str] = frozenset()
         if r2rml is not None:
+            if getattr(handler, "temporal", False):
+                raise MappingProvenanceError(
+                    "an R2RML cannot be checked against a temporal copy: its versioned "
+                    "documents and proxy edges are not the rows the R2RML describes"
+                )
             self.coverage, self.hashed, _ = plan_r2rml(schema, mapping, r2rml)
         self.recorder = recorder or FreshnessRecorder(
             handler.writer.db, collections_by_object,

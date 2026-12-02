@@ -1823,10 +1823,11 @@ def cdc_start(
     ),
     r2rml_file: Optional[str] = typer.Option(
         None, "--r2rml",
-        help="Snowflake: the R2RML a consumer federates this copy through. Checked "
-        "before any stream is read: every table, column and foreign-key join this run "
-        "writes must be in it, or the run stops naming each one. Its SHA-256 is "
-        "recorded as mapping_sha256 on each collection's _cdf_ingest stamp",
+        help="Snowflake: the R2RML a consumer federates this copy through. Checked, "
+        "both ways, before ArangoDB is touched; the run stops naming each difference. "
+        "A collection whose _cdf_ingest record already carries this file's SHA-256 "
+        "(from a checked bulk load, `r2g stream --r2rml`) keeps it as mapping_sha256; "
+        "change capture never grants it. Not with --temporal",
     ),
 ) -> None:
     """Start the CDC listener (continuous polling for source changes).
@@ -1978,6 +1979,17 @@ def cdc_start(
             _print_cdc_session(handler, policy)
             writer.close()
             return
+
+        # Not checked against an R2RML: a fingerprint a checked load left on these
+        # collections must not vouch for what this run writes (#144).
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
+        if cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(sorted(cleared))}"
+            )
 
         listener = PGReplicationListener(
             pg_conn_string=source_conn,
@@ -2154,6 +2166,17 @@ def kafka_start(
                 + (f", smart_field={smart_field}" if smart_field else "") + ")"
             )
 
+        # Not checked against an R2RML: a fingerprint a checked load left on these
+        # collections must not vouch for what this run writes (#144).
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
+        if cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(sorted(cleared))}"
+            )
+
         topic_list = [t.strip() for t in topics.split(",") if t.strip()]
         if not topic_list:
             console.print("[red]No topics specified.[/red]")
@@ -2312,6 +2335,21 @@ def selective_reload_cmd(
             batch_size=batch_size,
             on_duplicate=on_duplicate,
         )
+        if not dry_run:
+            # A reload is not checked against an R2RML: remove any fingerprint from the
+            # records of collections either mapping writes, before writing (#144).
+            from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+            writer.ensure_database()
+            db = writer.connect()
+            cleared = clear_mapping_fingerprints(db, schema, new) | clear_mapping_fingerprints(
+                db, schema, old,
+            )
+            if cleared:
+                console.print(
+                    f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                    f"{', '.join(sorted(cleared))}"
+                )
         report = reloader.execute(dry_run=dry_run)
 
         report_table = RichTable(title="Reload Report" + (" (dry run)" if dry_run else ""))

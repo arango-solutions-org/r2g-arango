@@ -369,7 +369,10 @@ class TestCdcStartFromCatalogSource:
         import hashlib
 
         path = self._exported(tmp_path, schema_file, config_file)
-        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+        # r2g.cdc.snowflake_streams.logger: plan_r2rml logs, and a structlog proxy
+        # first used inside CliRunner keeps its (then closed) stream for later tests.
+        with patch("r2g.cdc.snowflake_streams.logger"), \
+             patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
              patch("r2g.main._run_snowflake_cdc") as run_sf:
             handler_cls.return_value.stats.as_dict.return_value = {}
@@ -463,6 +466,58 @@ class TestCdcStartFromCatalogSource:
         kwargs = pg_cls.call_args.kwargs
         assert kwargs["pg_conn_string"] == "postgresql://u:p@pg/db"
         assert kwargs["poll_interval"] == 1.0
+
+
+class TestUncheckedWritersClearFingerprints:
+    """Writers not checked against an R2RML remove mapping fingerprints first (#144)."""
+
+    @pytest.fixture
+    def catalog(self, tmp_path, monkeypatch):
+        from r2g.catalog import CatalogManager
+
+        mgr = CatalogManager(str(tmp_path / "catalog"))
+        mgr.add_source("pg", "postgresql", "postgresql://u:p@pg/db")
+        monkeypatch.setattr("r2g.main._get_catalog", lambda: mgr)
+        return mgr
+
+    def test_postgres_change_capture(self, schema_file, config_file, catalog):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls, \
+             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
+            result = runner.invoke(app, ["cdc-start", "--source", "pg", schema_file, config_file])
+        assert result.exit_code == 0, plain_output(result)
+        assert clear.call_args.args[0] is writer_cls.return_value.db
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
+        pg_cls.return_value.run.assert_called_once()
+
+    def test_kafka(self, schema_file, config_file):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
+             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
+            result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", "cdc.users"])
+        assert result.exit_code == 0, plain_output(result)
+        assert clear.call_args.args[0] is writer_cls.return_value.db
+
+    def test_selective_reload_clears_unless_dry_run(self, schema_file, config_file, tmp_path):
+        from r2g.config import ConfigManager
+
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        first = next(iter(cfg.collections.values()))
+        first.exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        args = ["selective-reload", config_file, str(new_config),
+                "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"]
+        for dry_run, expect_calls in ((True, 0), (False, 2)):
+            with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+                 patch("r2g.selective_reload.SelectiveReloader") as reloader_cls, \
+                 patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
+                from r2g.selective_reload import ReloadReport
+
+                reloader_cls.return_value.execute.return_value = ReloadReport()
+                result = runner.invoke(app, args + (["--dry-run"] if dry_run else []))
+            assert result.exit_code == 0, plain_output(result)
+            assert clear.call_count == expect_calls  # both mappings' collections
 
 
 class TestKafkaStart:

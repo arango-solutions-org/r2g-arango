@@ -747,8 +747,12 @@ collection keeps `mapping_sha256` only if the file covers every write into it **
 a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
 other record of a collection the run writes has the fingerprint removed first, with or without
 `--r2rml`: the run may write into the collection before its record is next rewritten (a batch that
-fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. So
-load the copy with `r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
+fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
+long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
+fingerprint on one another writer replaced without it. Writers that are never checked against an
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, `selective-reload`) remove the fingerprint from
+every collection their mapping writes before they write. So load the copy with
+`r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
 
 An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
 out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
