@@ -506,6 +506,26 @@ Options:
 - `--exclude-tables audit_log` -- skip specified tables
 - `--drop-collections` -- drop and recreate target collections before import
 - `--skip-existing` -- skip collections that already have data (for resuming partial runs)
+- `--r2rml mapping.r2rml.ttl` -- record which mapping loaded the copy, for a consumer that answers
+  from it (see below)
+
+**Recording which mapping loaded the copy (`--r2rml`).** A consumer such as the contextual data
+fabric answers from this copy only if it was loaded through the R2RML its live queries use. Give that
+file and r2g:
+
+1. checks, before writing anything, that every table, loaded column and foreign-key edge of this run
+   is in the file, and stops naming each one that is not;
+2. deletes the `_cdf_ingest` record of every collection it is about to load, so a reload in progress,
+   or one that fails, is never read as current;
+3. after the load, writes a new record for each collection that loaded without errors:
+   `ingested_at` (when loading began, in UTC: rows read later can only be newer) and, where the file
+   covers every write into the collection, `mapping_sha256`, the file's SHA-256.
+
+A collection that was skipped (`--skip-existing`) or had errors gets no record. A record is always
+replaced whole, so a later writer that does not know about `mapping_sha256` drops it rather than
+leaving it beside data it did not check. `--r2rml` cannot be combined with `--since`, which does not
+apply deletes; keep a copy current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check
+runs and nothing is cleared or written.
 
 Add `--dry-run` to preview row counts and sample documents without writing to ArangoDB:
 

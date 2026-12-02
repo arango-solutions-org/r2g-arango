@@ -15,6 +15,7 @@ import datetime
 import decimal
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 from r2g.connectors.arango_writer import ArangoWriter, ImportBatchError
@@ -55,6 +56,17 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (bytes, bytearray)):
         return value.decode("utf-8", "replace")
     return str(value)
+
+
+@dataclass(frozen=True)
+class PlannedWrite:
+    """One job a stream run executes: a source table into a collection."""
+
+    table: str
+    #: The collection's name in the mapping (``target_collection`` / ``edge_collection``).
+    collection: str
+    #: Where the documents land: the same name, or the shared LPG collection.
+    physical: str
 
 
 class DelegationError(ValueError):
@@ -556,9 +568,9 @@ class StreamingPipeline:
 
     # ── Phase orchestration ────────────────────────────────────────
 
-    def _iter_document_jobs(self) -> list[tuple[str, Any]]:
+    def _iter_document_jobs(self, *, log: bool = True) -> list[tuple[str, Any]]:
         ordered, cycles = topological_sort_tables(self.schema)
-        if cycles:
+        if cycles and log:
             for cycle in cycles:
                 logger.warning(
                     "circular_fk_dependency",
@@ -572,25 +584,60 @@ class StreamingPipeline:
             if cm is None or cm.collection_type != "document":
                 continue
             if cm.source_table not in self.schema.tables:
-                logger.warning("stream_skip_unknown_table", table=cm.source_table)
+                if log:
+                    logger.warning("stream_skip_unknown_table", table=cm.source_table)
                 continue
             if not self._should_include_table(cm.source_table):
-                logger.info("stream_skip_filtered_table", table=cm.source_table)
+                if log:
+                    logger.info("stream_skip_filtered_table", table=cm.source_table)
                 continue
             jobs.append((cm.source_table, cm))
         return jobs
 
-    def _iter_edge_jobs(self) -> list[tuple[Any]]:
+    def _iter_edge_jobs(self, *, log: bool = True) -> list[tuple[Any]]:
         jobs: list[tuple[Any]] = []
         for edge_def in self.config.edges:
             if edge_def.from_collection not in self.schema.tables:
-                logger.warning("stream_edge_skip_unknown_table", table=edge_def.from_collection)
+                if log:
+                    logger.warning(
+                        "stream_edge_skip_unknown_table", table=edge_def.from_collection,
+                    )
                 continue
             if not self._should_include_table(edge_def.from_collection):
-                logger.info("stream_edge_skip_filtered_table", table=edge_def.from_collection)
+                if log:
+                    logger.info(
+                        "stream_edge_skip_filtered_table", table=edge_def.from_collection,
+                    )
                 continue
             jobs.append((edge_def,))
         return jobs
+
+    def planned_writes(self) -> list[PlannedWrite]:
+        """What a run of this pipeline writes: one entry per document or edge job.
+
+        The same jobs :meth:`run` executes, in the mapping's names and the
+        physical collections (one shared node and one edge collection under LPG).
+        ``stream --r2rml`` checks these against the R2RML before loading and
+        stamps them after (r2g-arango#144).
+        """
+        lpg = self._lpg
+        planned = [
+            PlannedWrite(
+                table=table_name,
+                collection=cm.target_collection,
+                physical=lpg.node_collection if lpg is not None else cm.target_collection,
+            )
+            for table_name, cm in self._iter_document_jobs(log=False)
+        ]
+        planned.extend(
+            PlannedWrite(
+                table=edge_def.from_collection,
+                collection=edge_def.edge_collection,
+                physical=lpg.edge_collection if lpg is not None else edge_def.edge_collection,
+            )
+            for (edge_def,) in self._iter_edge_jobs(log=False)
+        )
+        return planned
 
     def _stream_documents(self, session: SourceSession) -> list[tuple[str, int]]:
         return [

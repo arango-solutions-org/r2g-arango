@@ -6,12 +6,14 @@ These complement tests/test_cli.py, which covers the file-based commands.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import click
 import pytest
 from typer.testing import CliRunner
 
+from r2g.config import ConfigManager
 from r2g.main import app
 from r2g.types import Column, ForeignKey, Schema, Table
 
@@ -267,6 +269,159 @@ class TestCdcStart:
             result = runner.invoke(app, CDC_ARGS + [schema_file, config_file])
         assert result.exit_code == 1
         assert "CDC start failed" in plain_output(result)
+
+
+class _StampDB:
+    """The python-arango calls r2g.freshness makes, with their real signatures."""
+
+    def __init__(self, stamps: dict | None = None):
+        self.collections: dict[str, dict] = {"_cdf_ingest": dict(stamps or {})}
+
+    def has_collection(self, name):
+        return name in self.collections
+
+    def create_collection(self, name, system=False):
+        self.collections[name] = {}
+
+    def collection(self, name):
+        docs = self.collections[name]
+
+        class _C:
+            def insert_many(self, documents, overwrite=False, raise_on_document_error=False):
+                for d in documents:
+                    docs[d["_key"]] = dict(d)
+
+            def delete(self, document, ignore_missing=False):
+                return docs.pop(document, None) is not None
+
+        return _C()
+
+
+class TestStreamR2rml:
+    """``stream --r2rml``: check before loading, clear, load, then record (#144)."""
+
+    @staticmethod
+    def _r2rml(tmp_path, schema_file, config_file, drop_table=None) -> str:
+        from r2g.r2rml import mapping_to_r2rml
+
+        schema = Schema.load_from_file(schema_file)
+        config = ConfigManager.load_config(config_file)
+        text = mapping_to_r2rml(config, schema)
+        if drop_table is not None:
+            # Keep only the TriplesMaps that do not read drop_table.
+            blocks = text.split("\n\n")
+            text = "\n\n".join(b for b in blocks if f'rr:tableName "{drop_table}"' not in b)
+        path = tmp_path / "mapping.r2rml.ttl"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def _run(self, args, db, results=None, run_check=None):
+        from r2g.streaming.pipeline import StreamingPipeline
+
+        results = results or {"documents": [], "edges": [], "elapsed_seconds": 0.1}
+
+        def fake_run(self_pipeline, graph_name=None, on_progress=None):
+            if run_check is not None:
+                run_check()
+            return results
+
+        # r2g.freshness.logger: the structlog proxy may hold a stream captured (and
+        # closed) by an earlier CliRunner invocation, as test_stream_pipeline_failure_exits_1 notes.
+        with patch("r2g.freshness.logger"), \
+             patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.connectors.base.create_source_connector"), \
+             patch.object(StreamingPipeline, "run", fake_run):
+            writer_cls.return_value.connect.return_value = db
+            result = runner.invoke(app, STREAM_ARGS + args)
+        return result, writer_cls
+
+    def test_since_is_refused(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        result = runner.invoke(app, STREAM_ARGS + [
+            "--schema", schema_file, "--config", config_file,
+            "--r2rml", r2rml, "--since", "2026-01-01",
+        ])
+        assert result.exit_code == 2
+        assert "--r2rml cannot be used with --since" in plain_output(result)
+
+    def test_unreadable_r2rml_is_refused_before_connecting(self, schema_file, config_file, tmp_path):
+        result, writer_cls = self._run(
+            ["--schema", schema_file, "--config", config_file,
+             "--r2rml", str(tmp_path / "absent.ttl")],
+            _StampDB(),
+        )
+        assert result.exit_code == 1
+        assert "cannot read" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    def test_a_coverage_gap_is_refused_before_anything_is_written(
+        self, schema_file, config_file, tmp_path,
+    ):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file, drop_table="orders")
+        db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})
+        ran = []
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml],
+            db, run_check=lambda: ran.append(True),
+        )
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "Stream refused" in out and "table orders is not in the R2RML" in out
+        assert "Streaming pipeline failed" not in out
+        assert ran == []
+        assert db.collections["_cdf_ingest"]["orders"]["ingested_at"] == "old"
+
+    def test_records_are_cleared_before_loading_and_written_after(
+        self, schema_file, config_file, tmp_path,
+    ):
+        import hashlib
+
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old", "mapping_sha256": "x"}})
+        seen_during_load = []
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml],
+            db, run_check=lambda: seen_during_load.append(dict(db.collections["_cdf_ingest"])),
+        )
+        out = plain_output(result)
+        assert result.exit_code == 0, out
+        assert seen_during_load == [{}]  # nothing trusted while the reload runs
+        stamps = db.collections["_cdf_ingest"]
+        sha = hashlib.sha256(open(r2rml, "rb").read()).hexdigest()
+        config = ConfigManager.load_config(config_file)
+        expected = {cm.target_collection for cm in config.collections.values()} | {
+            e.edge_collection for e in config.edges
+        }
+        assert set(stamps) == expected
+        for name, doc in stamps.items():
+            assert doc["mapping_sha256"] == sha, name
+            assert doc["written_by"] == "r2g stream"
+            assert datetime.fromisoformat(doc["ingested_at"]).tzinfo is not None
+        assert "Recorded freshness" in out
+
+    def test_a_collection_with_errors_gets_no_record(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        config = ConfigManager.load_config(config_file)
+        failed = next(cm.target_collection for cm in config.collections.values())
+        db = _StampDB()
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml], db,
+            results={"documents": [], "edges": [], "elapsed_seconds": 0.1,
+                     "errors": {failed: ["boom"]}},
+        )
+        assert result.exit_code == 0, plain_output(result)
+        assert failed not in db.collections["_cdf_ingest"]
+        assert f"No record for {failed}" in plain_output(result)
+
+    def test_dry_run_checks_but_neither_clears_nor_records(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--dry-run"], db,
+        )
+        assert result.exit_code == 0, plain_output(result)
+        assert "covers this run" in plain_output(result)
+        assert db.collections["_cdf_ingest"] == {"orders": {"_key": "orders", "ingested_at": "old"}}
 
 
 class TestCdcStartFromCatalogSource:

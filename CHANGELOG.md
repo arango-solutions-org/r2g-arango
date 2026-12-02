@@ -21,7 +21,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming each gap, if it does not cover what the run writes. Each cycle's `_cdf_ingest` stamp then
   carries `mapping_sha256`, the file's SHA-256, on every collection whose writes it covers. Without
   `--r2rml` the stamps are unchanged. With a PostgreSQL source `--r2rml` is refused, since that path
-  writes no stamp. `r2g stream --r2rml` follows.
+  writes no stamp.
+- **`r2g stream --r2rml FILE` records which mapping loaded the copy, and when (#144, PRD P6.18).**
+  The run is checked against the R2RML before anything is written. The `_cdf_ingest` record of each
+  collection it will load is deleted first, so a reload in progress or a failed one is never read
+  as current. After the load, each collection that loaded without errors gets a new record:
+  `ingested_at` (when loading began) and, where the file covers every write into it,
+  `mapping_sha256`. Skipped collections and collections with errors get none. Refused with
+  `--since`, which does not apply deletes. Without `--r2rml`, `stream` writes no records, as before.
+- `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
+  `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
+  write.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
 
 ## [0.15.0] — 2026-12-02

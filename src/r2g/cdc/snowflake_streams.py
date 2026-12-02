@@ -100,6 +100,7 @@ from r2g.connectors.snowflake import (
     _load_snowflake_connector,
     _parse_snowflake_url,
 )
+from r2g.freshness import FRESHNESS_COLLECTION, ensure_system_collection
 from r2g.log import get_logger
 from r2g.mapping_provenance import (
     Coverage,
@@ -112,11 +113,10 @@ from r2g.types import MappingConfig, Schema
 
 logger = get_logger(__name__)
 
-#: Per-collection freshness: ``{_key: <collection>, ingested_at: <ISO time>}``.
-#: Read by contextual-data-fabric (``cdf.adapters.arango.INGEST_COLLECTION``).
-#: A system collection, so schema analyzers skip it and it never becomes a
-#: concept in a reverse-engineered CSI.
-FRESHNESS_COLLECTION = "_cdf_ingest"
+#: Per-collection freshness goes to ``FRESHNESS_COLLECTION`` (``r2g.freshness``):
+#: ``{_key: <collection>, ingested_at: <ISO time>}``, read by contextual-data-fabric
+#: (``cdf.adapters.arango.INGEST_COLLECTION``). A system collection, so schema
+#: analyzers skip it and it never becomes a concept in a reverse-engineered CSI.
 
 #: Per-stream watermark and the counts of its last cycle.
 STREAM_STATE_COLLECTION = "_r2g_cdc_streams"
@@ -345,14 +345,7 @@ class FreshnessRecorder:
         self.hashed = frozenset(hashed) if mapping_sha256 is not None else frozenset()
 
     def _ensure(self, name: str) -> Any:
-        if not self.db.has_collection(name):
-            try:
-                self.db.create_collection(name, system=True)
-            except Exception:
-                # Another writer may have created it in between.
-                if not self.db.has_collection(name):
-                    raise
-        return self.db.collection(name)
+        return ensure_system_collection(self.db, name)
 
     def record(
         self,

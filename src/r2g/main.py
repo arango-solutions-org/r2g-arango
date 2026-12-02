@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -14,6 +16,7 @@ from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
 from r2g.config import ConfigManager
+from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
@@ -1051,6 +1054,15 @@ def stream(
         None, "--since-column",
         help="Column to use for --since filtering (default: auto-detect updated_at/created_at)"
     ),
+    r2rml_file: Optional[str] = typer.Option(
+        None, "--r2rml",
+        help="The R2RML a consumer federates this copy through. Checked before anything "
+        "is written: every table, column and foreign-key join this run loads must be in "
+        "it, or the run stops naming each one. The run then replaces each loaded "
+        "collection's _cdf_ingest record: the time loading began, and the file's SHA-256 "
+        "as mapping_sha256 where the file covers every write into the collection. Not "
+        "with --since, which does not apply deletes",
+    ),
 ) -> None:
     """Stream data directly from a relational source to ArangoDB (no intermediate files).
 
@@ -1074,6 +1086,22 @@ def stream(
     if not pg_conn and not source_name:
         console.print("[red]Specify either --source <name> or --pg-conn <url>.[/red]")
         raise typer.Exit(code=2)
+    r2rml_ref = None
+    if r2rml_file is not None:
+        if since is not None:
+            console.print(
+                "[red]--r2rml cannot be used with --since:[/red] an incremental load does "
+                "not apply deletes, so the copy would not be current as of this run. Run a "
+                "full load, or keep the copy current with `r2g cdc-start --r2rml`."
+            )
+            raise typer.Exit(code=2)
+        from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+
+        try:
+            r2rml_ref = read_r2rml(r2rml_file)
+        except MappingProvenanceError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(code=1)
     snapshot_schema: Schema | None = None
     if not schema_file:
         if not source_name:
@@ -1146,6 +1174,11 @@ def stream(
             since_column=since_column,
         )
 
+        provenance = (
+            _stream_provenance(pipeline, mapping, schema, r2rml_ref)
+            if r2rml_ref is not None else None
+        )
+
         mode_label = "[yellow]DRY RUN[/yellow] — " if dry_run else ""
         console.print(
             f"{mode_label}[green]Streaming from source → ArangoDB[/green]\n"
@@ -1190,6 +1223,18 @@ def stream(
             elif event == "done":
                 progress_ctx.update(progress_tasks[name], completed=total or current)
 
+        load_started = datetime.now(timezone.utc)
+        if provenance is not None and not dry_run:
+            # Before any write: a reload in progress, or one that fails, must not keep
+            # the record of the load it replaces.
+            writer.ensure_database()
+            cleared = clear_stamps(writer.connect(), provenance.physical)
+            writer.close()
+            if cleared:
+                console.print(
+                    f"  [dim]Cleared the _cdf_ingest record of {len(cleared)} collection(s) "
+                    f"until this load finishes[/dim]"
+                )
         with progress_ctx:
             results = pipeline.run(graph_name=graph_name, on_progress=on_progress)
 
@@ -1252,11 +1297,81 @@ def stream(
             )
             if graph_name:
                 console.print(f"[green]Named graph '{graph_name}' created.[/green]")
+            if provenance is not None and r2rml_ref is not None:
+                _stamp_stream(writer, provenance, r2rml_ref, results, load_started)
 
+    except typer.Exit:
+        raise
     except Exception as e:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        if isinstance(e, MappingProvenanceError):
+            # A refusal that names what is missing, not a crash: no traceback.
+            console.print(f"[red]Stream refused:[/red] {e}")
+            raise typer.Exit(code=1)
         log.exception("stream_failed")
         console.print(f"[red]Streaming pipeline failed:[/red] {e}")
         raise typer.Exit(code=1)
+
+
+@dataclass(frozen=True)
+class _StreamProvenance:
+    """What ``stream --r2rml`` checked: the physical collections the run writes and
+    those whose every write the R2RML covers."""
+
+    physical: frozenset[str]
+    hashed: frozenset[str]
+
+
+def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> _StreamProvenance:
+    """Check the R2RML covers this run's writes; raise MappingProvenanceError if not."""
+    from r2g.mapping_provenance import check_coverage, hashed_collections
+
+    planned = pipeline.planned_writes()
+    coverage = check_coverage(
+        r2rml, mapping, schema, collections={p.collection for p in planned},
+    )
+    writes: dict[str, set[str]] = {}
+    for p in planned:
+        writes.setdefault(p.table, set()).add(p.physical)
+    physical = frozenset(p.physical for p in planned)
+    hashed = hashed_collections(coverage, mapping, writes)
+    console.print(
+        f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run"
+    )
+    missed = sorted(physical - hashed)
+    if missed:
+        console.print(
+            f"  [yellow]No mapping_sha256 on {', '.join(missed)}:[/yellow] the R2RML does "
+            f"not express every write into them (an edge to or from a non-entity collection)"
+        )
+    return _StreamProvenance(physical=physical, hashed=frozenset(hashed))
+
+
+def _stamp_stream(
+    writer: Any, provenance: _StreamProvenance, r2rml: Any, results: dict, started: datetime,
+) -> None:
+    """Write the _cdf_ingest record of each collection the run loaded without error."""
+    failed = set(results.get("errors") or {}) | set(results.get("skipped") or [])
+    loaded = provenance.physical - failed
+    writer.ensure_database()
+    try:
+        stamps = write_load_stamps(
+            writer.connect(), loaded, ingested_at=started, written_by="r2g stream",
+            mapping_sha256=r2rml.sha256, hashed=provenance.hashed,
+        )
+    finally:
+        writer.close()
+    hashed = sorted(c for c in stamps if c in provenance.hashed)
+    console.print(
+        f"[green]Recorded freshness[/green] for {len(stamps)} collection(s) in _cdf_ingest"
+        f" [dim](mapping_sha256 on {len(hashed)})[/dim]"
+    )
+    if failed & provenance.physical:
+        console.print(
+            f"  [yellow]No record for {', '.join(sorted(failed & provenance.physical))}:[/yellow] "
+            f"they were skipped or had errors in this run"
+        )
 
 
 @app.command("diff-schema")

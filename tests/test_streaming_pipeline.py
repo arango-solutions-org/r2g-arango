@@ -779,3 +779,36 @@ class TestSinceFiltering:
         )
         results = pipeline.run()
         assert results is not None
+
+
+# ── planned_writes (stream --r2rml, r2g-arango#144) ─────────────────
+
+
+class TestPlannedWrites:
+    def test_lists_each_document_and_edge_job(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=simple_config,
+        )
+        planned = {(p.table, p.collection, p.physical) for p in pipeline.planned_writes()}
+        assert planned == {
+            ("users", "users", "users"),
+            ("orders", "orders", "orders"),
+            ("orders", "orders_to_users", "orders_to_users"),
+        }
+
+    def test_follows_the_table_filter(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=simple_config, exclude_tables={"orders"},
+        )
+        assert [p.collection for p in pipeline.planned_writes()] == ["users"]
+
+    def test_lpg_writes_land_in_the_shared_collections(self, simple_schema, simple_config, mock_writer):
+        config = simple_config.model_copy(update={"graph_layout": "lpg"})
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=config,
+        )
+        physical = {p.collection: p.physical for p in pipeline.planned_writes()}
+        assert physical == {"users": "nodes", "orders": "nodes", "orders_to_users": "edges"}
