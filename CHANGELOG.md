@@ -34,6 +34,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
   `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
+
+## [0.16.0] — 2026-12-02
+
+### Added
+
 - **Curated ontology import and reconciliation against a pinned snapshot (#78, PRD P6.11–P6.13,
   P6.15).** The Studio imports a local OWL or Turtle closure (no `owl:imports` URL is fetched) through
   relational-schema-analyzer 0.17's `import_owl_bundle`, checks every mapped table or view, column,
@@ -57,6 +62,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
   existing project is pinned once to its source's newest snapshot, which is what it read before,
   so nothing changes until a new snapshot is taken.
+
+### Fixed
+
+- **A curated-ontology relationship whose edges would point at no document is refused (PRD
+  P6.13).** An edge's `_to` is built from its target columns' values, and the target's documents
+  are keyed by the primary key, or by every column when there is none. A relationship to another
+  UNIQUE key, or into a view identified by its UNIQUE key, compiled as executable with only a
+  warning, so its edges would have pointed at no document. It is now the error
+  `edge-projection-required`: the ontology does not reconcile, and a project is not created or
+  rebased from it, until the relationship targets that key (an edge projection is not built yet).
 
 ## [0.15.0] — 2026-12-02
 
@@ -1658,7 +1673,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
