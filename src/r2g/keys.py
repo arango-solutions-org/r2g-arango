@@ -22,6 +22,13 @@ import hashlib
 from collections.abc import Mapping
 from typing import Any
 
+#: Source types ``r2g source suggest-keys`` can profile, with the schema used when
+#: --schema is absent. Each needs a sampler that implements key profiling AND can be
+#: governed (budget, per-query timeout, query tag, stats) -- relational-schema-analyzer's
+#: sampler contract requires both together. Snowflake's default defers to the schema in
+#: the connection URL, which RSA and r2g both let win over "PUBLIC".
+KEY_PROBE_SOURCES: dict[str, str] = {"snowflake": "PUBLIC", "postgresql": "public"}
+
 # Characters ArangoDB permits in a document key (per the manual). ``%`` is
 # permitted by ArangoDB but is deliberately excluded from the pass-through set
 # because it is our escape character; encoding it keeps the mapping injective.

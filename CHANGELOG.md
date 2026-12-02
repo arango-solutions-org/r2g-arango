@@ -20,6 +20,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refused sensitive key now says what can fix it (#126, PRD P14.18).** Under a control
+  plane, a load or migration that would write a sensitive column into a key is refused, and the
+  refusal advised a reviewed key overlay naming a non-sensitive key. That does not work for a
+  table whose declared primary key is sensitive: an overlay cannot replace a declared primary key,
+  and relational-schema-analyzer ignores it with a warning. The refusal now says, per table, what
+  can: for a table without a primary key, an overlay declaring one, naming its declared unique keys
+  with no sensitive or nullable column, or `r2g source suggest-keys` when there are none (Snowflake
+  and PostgreSQL); for a sensitive declared primary key, leaving the table out or reviewing the
+  classification; for an edge, leaving the edge out. `r2g entitlements report` prints the same.
+
 - **CSI export honors `include_fields` and `exclude_fields` on renamed columns (related to #91, PRD
   P12.1).** A rename whose source column was filtered out was still exported as a property. It is
   now omitted, with or without a schema, unless a field expression also targets it. A curated label

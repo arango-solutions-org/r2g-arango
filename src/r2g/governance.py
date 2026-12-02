@@ -35,6 +35,7 @@ from r2g.classification import (
     tier_of,
 )
 from r2g.expressions import extract_bind_references
+from r2g.keys import KEY_PROBE_SOURCES
 from r2g.masking import is_masking_expression, mask_kind_of
 from r2g.types import Classification, MappingConfig, Schema
 
@@ -64,8 +65,7 @@ class KeyExposure(BaseModel):
     The gate removes properties, not keys: ``_key``, ``_from`` and ``_to`` are built
     from the row's values, so a sensitive primary key, any column of a table without
     one, or a sensitive foreign key that an edge follows reaches the graph whatever the
-    gate excludes. The remedy is a reviewed key overlay naming a key that is not
-    sensitive, or leaving the table or edge out.
+    gate excludes. :func:`key_remedies` says what can keep each one out.
     """
 
     collection: str  # the collection or edge collection whose keys carry it
@@ -290,6 +290,89 @@ def key_exposures(
                 levels.append(level_of(edge.to_collection, pointed))
             note(edge.edge_collection, start, col, max_sensitivity(levels))
     return out
+
+
+def key_remedies(
+    exposures: list[KeyExposure],
+    schema: Schema,
+    *,
+    threshold: str = DEFAULT_THRESHOLD,
+    tag_levels: Optional[dict[str, str]] = None,
+    source_name: Optional[str] = None,
+    source_type: Optional[str] = None,
+) -> list[str]:
+    """What can keep each exposed key out of the graph: one line per table whose own key
+    holds a sensitive column, then one per edge that follows one (P14.18, r2g-arango#126).
+
+    A key overlay helps only a table without a primary key, which is keyed by every
+    column: an overlay that declares a primary key gives it one. It cannot replace a
+    declared primary key (relational-schema-analyzer's overlay keeps the catalog's and
+    warns ``overlay_primary_key_ignored``), and a mapping cannot choose a table's key,
+    so a sensitive declared primary key leaves only leaving the table out, or reviewing
+    the column's classification. For a table without one, the declared unique keys
+    with no sensitive or nullable column are named (a null key value cannot be keyed);
+    when there are none, ``r2g source suggest-keys`` is named for a source type it can
+    profile, since it is how keys are inferred from data.
+    """
+    from r2g.connectors.base import normalize_source_type
+
+    def sensitive(table_name: str, column: str) -> bool:
+        table = schema.tables.get(table_name)
+        col = next((c for c in table.columns if c.name == column), None) if table else None
+        clf = (col.classification if col is not None else None) or Classification()
+        return exceeds_threshold(tier_of(clf, tag_levels=tag_levels), threshold)
+
+    own: set[str] = set()
+    followed: set[tuple[str, str, str]] = set()
+    for e in exposures:
+        table = schema.tables.get(e.source_table)
+        if table is None:
+            continue
+        key = list(table.primary_key) or [c.name for c in table.columns]
+        if e.column in key:
+            own.add(e.source_table)
+        else:
+            followed.add((e.source_table, e.column, e.collection))
+
+    lines: list[str] = []
+    for name in sorted(own):
+        table = schema.tables[name]
+        if table.primary_key:
+            held = [c for c in table.primary_key if sensitive(name, c)]
+            lines.append(
+                f"{name}: its declared primary key ({', '.join(table.primary_key)}) holds "
+                f"{', '.join(held)}, and a key overlay cannot replace a declared primary key; "
+                "leave the table out, or review the classification.")
+            continue
+        nullable = {c.name for c in table.columns if c.is_nullable}
+        candidates: list[list[str]] = []
+        for key in [list(u) for u in table.unique_constraints] + [
+                [c.name] for c in table.columns if c.is_unique]:
+            if (key and key not in candidates and not nullable.intersection(key)
+                    and not any(sensitive(name, c) for c in key)):
+                candidates.append(key)
+        if candidates:
+            named = ", ".join(f"({', '.join(k)})" for k in candidates)
+            lines.append(
+                f"{name}: it has no primary key, so every column is in its keys; a reviewed "
+                "key overlay declaring one of its unique keys with no sensitive or nullable "
+                f"column as the primary key keeps them out: {named} "
+                "(r2g source set-key-overlay).")
+        else:
+            infer = (f"`r2g source suggest-keys {source_name}` can look for one in the data"
+                     if source_name and source_type
+                     and normalize_source_type(source_type) in KEY_PROBE_SOURCES
+                     else "a reviewed key overlay can declare one if you know one")
+            lines.append(
+                f"{name}: it has no primary key, so every column is in its keys, and no "
+                f"declared unique key is free of sensitive and nullable columns; {infer}, "
+                "or leave the table out.")
+    for table_name, column, collection in sorted(followed):
+        lines.append(
+            f"{table_name}.{column}: edge collection {collection} follows it, so it or the "
+            "key it points at is written into _to; leave the edge out, or review the "
+            "classification.")
+    return lines
 
 
 def apply_sensitivity_gate(
