@@ -970,7 +970,10 @@ class TestTheGateHoldsUnderAControlPlane:
         loads = len(configs)
         r = governed.post("/api/projects/customer-360/load", headers=bearer(), json={})
         assert r.status_code == 403, r.text
-        assert "t.ssn" in r.json()["detail"] and "key overlay" in r.json()["detail"]
+        assert "t.ssn" in r.json()["detail"]
+        # A declared primary key: no overlay can replace it, so none is suggested (#126).
+        assert "cannot replace a declared primary key" in r.json()["detail"]
+        assert "set-key-overlay" not in r.json()["detail"]
         assert len(configs) == loads
         # An empty include list is every table to the pipeline, so it is to the check.
         r = governed.post("/api/projects/customer-360/load", headers=bearer(),
@@ -993,7 +996,10 @@ class TestTheGateHoldsUnderAControlPlane:
         # Applying that migration reloads t, so it would write the sensitive key.
         r = governed.post("/api/projects/customer-360/migrate", headers=bearer(), json={})
         assert r.status_code == 403, r.text
-        assert "t.ssn" in r.json()["detail"] and "key overlay" in r.json()["detail"]
+        assert "t.ssn" in r.json()["detail"]
+        # A declared primary key: no overlay can replace it, so none is suggested (#126).
+        assert "cannot replace a declared primary key" in r.json()["detail"]
+        assert "set-key-overlay" not in r.json()["detail"]
 
     def test_an_unrelated_migration_is_not_blocked_by_a_sensitive_key(
         self, governed, setup

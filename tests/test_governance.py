@@ -10,6 +10,7 @@ from r2g.governance import (
     build_entitlement_report,
     classification_manifest,
     key_exposures,
+    key_remedies,
     lineage_manifest,
     policy_rego,
     suggested_rbac,
@@ -510,3 +511,83 @@ class TestSensitiveKeys:
     def test_the_report_carries_them(self):
         report = build_entitlement_report(self._config(), self._schema())
         assert {e.column for e in report.key_exposures} == {"ssn", "person_ssn"}
+
+
+class TestKeyRemedies:
+    """A refused sensitive key says what can keep it out of the graph (r2g-arango#126):
+    a key overlay only where it can work, the keys it could declare, and otherwise
+    where keys are inferred from data."""
+
+    @staticmethod
+    def _remedies(table, *, source_type="postgresql"):
+        schema = Schema(tables={table.name: table})
+        config = MappingConfig(collections={table.name: CollectionMapping(
+            source_table=table.name, target_collection=table.name)})
+        return key_remedies(key_exposures(config, schema), schema,
+                            source_name="crm", source_type=source_type)
+
+    def test_an_overlay_cannot_replace_a_declared_primary_key(self):
+        """relational-schema-analyzer keeps the catalog's primary key, so advising an
+        overlay would send the user to a fix that is ignored. Checked against RSA itself:
+        if its overlay ever replaces a declared key, this test and the advice change."""
+        from relational_schema_analyzer import apply_key_overlay
+        from relational_schema_analyzer.types import Column as RsaColumn
+        from relational_schema_analyzer.types import PhysicalSchema
+        from relational_schema_analyzer.types import Table as RsaTable
+
+        rsa = PhysicalSchema(tables={"person": RsaTable(
+            name="person", primary_key=["ssn"],
+            columns=[RsaColumn(name="ssn", data_type="text"),
+                     RsaColumn(name="pid", data_type="int", is_unique=True)])})
+        overlaid = apply_key_overlay(rsa, {"tables": {"person": {"primaryKey": ["pid"]}}})
+        assert overlaid.tables["person"].primary_key == ["ssn"]
+
+        [line] = self._remedies(Table(name="person", primary_key=["ssn"], columns=[
+            _col("ssn", _pii(), pk=True), Column(name="pid", data_type="int", is_unique=True)]))
+        assert "declared primary key (ssn)" in line and "cannot replace" in line
+        assert "set-key-overlay" not in line and "suggest-keys" not in line
+
+    def test_a_table_without_a_primary_key_is_told_which_declared_keys_would_do(self):
+        """Declared unique keys with no sensitive or nullable column are named: a null
+        cannot be keyed, and a sensitive one would be the same exposure again."""
+        [line] = self._remedies(Table(
+            name="event", primary_key=[],
+            unique_constraints=[["event_no"], ["email"], ["batch", "seq"], ["maybe"]],
+            columns=[_col("email", _pii()), _col("event_no"), _col("batch"), _col("seq"),
+                     Column(name="maybe", data_type="text", is_nullable=True),
+                     Column(name="ref", data_type="text", is_unique=True)]))
+        assert "no primary key" in line and "set-key-overlay" in line
+        assert "(event_no), (batch, seq), (ref)" in line
+        assert "(email)" not in line and "(maybe)" not in line
+
+    def test_without_a_declared_key_a_profiled_source_is_pointed_at_suggest_keys(self):
+        table = Table(name="event", primary_key=[],
+                      columns=[_col("email", _pii()), _col("at")])
+        [line] = self._remedies(table)
+        assert "`r2g source suggest-keys crm` can look for one in the data" in line
+        [pg] = self._remedies(table, source_type="postgres")  # an alias of postgresql
+        assert "suggest-keys" in pg
+        [other] = self._remedies(table, source_type="mysql")  # suggest-keys cannot profile it
+        assert "suggest-keys" not in other and "a reviewed key overlay can declare one" in other
+
+    def test_an_edge_following_a_sensitive_key_is_told_to_leave_the_edge_out(self):
+        from r2g.types import ForeignKey
+
+        schema = Schema(tables={
+            "person": Table(name="person", columns=[_col("ssn", _pii(), pk=True)],
+                            primary_key=["ssn"]),
+            "claim": Table(name="claim", columns=[_col("id", pk=True), _col("person_ssn")],
+                           primary_key=["id"], foreign_keys=[ForeignKey(
+                               column="person_ssn", foreign_table="person",
+                               foreign_column="ssn")]),
+        })
+        config = MappingConfig(
+            collections={"claim": CollectionMapping(source_table="claim",
+                                                    target_collection="Claim")},
+            edges=[EdgeDefinition(edge_collection="filed_by", from_collection="claim",
+                                  to_collection="person", from_fields=["person_ssn"],
+                                  to_fields=["ssn"])])
+        assert key_remedies(key_exposures(config, schema), schema) == [
+            "claim.person_ssn: edge collection filed_by follows it, so it or the key it "
+            "points at is written into _to; leave the edge out, or review the classification."]
+

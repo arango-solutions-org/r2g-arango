@@ -134,3 +134,26 @@ class TestEntitlementsEmit:
         result = runner.invoke(app, ["entitlements", "emit", "nope"])
         assert result.exit_code == 1
         assert "not found" in result.output.lower()
+
+    def test_a_key_exposure_says_what_can_keep_it_out(self, tmp_path, monkeypatch):
+        """A table without a primary key is keyed by every column, so a sensitive one
+        reaches its keys; with no declared key to use instead, the report points at
+        suggest-keys, which profiles a PostgreSQL source (r2g-arango#126)."""
+        catalog_dir = tmp_path / "catalog"
+        mgr = CatalogManager(str(catalog_dir))
+        mgr.add_source("shop", "postgresql", "postgresql://localhost/shop")
+        schema = Schema(tables={"event": Table(name="event", primary_key=[], columns=[
+            Column(name="email", data_type="text",
+                   classification=Classification(tags=["PII.Sensitive"])),
+            Column(name="at", data_type="text"),
+        ])})
+        mgr.create_snapshot("shop", schema, pg_schema="public")
+        mapping_path = tmp_path / "mapping.yaml"
+        ConfigManager.save_config(ConfigManager.generate_default_config(schema), str(mapping_path))
+        mgr.create_project("proj", "shop", str(mapping_path))
+        monkeypatch.setattr("r2g.main._get_catalog", lambda: CatalogManager(str(catalog_dir)))
+        result = runner.invoke(app, ["entitlements", "report", "proj"])
+        assert result.exit_code == 0, result.output
+        flat = " ".join(result.output.split())
+        assert "event.email (restricted) is written into the keys" in flat
+        assert "`r2g source suggest-keys shop` can look for one in the data" in flat

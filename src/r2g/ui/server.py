@@ -499,18 +499,21 @@ def create_app(
         """Under a control plane, refuse a load or migration that would write a sensitive
         column into a document or edge key (P14.18): keys are built from the row's
         values, so the gate, which removes properties, cannot keep them out."""
-        from r2g.governance import key_exposures
+        from r2g.governance import key_exposures, key_remedies
 
         found = key_exposures(config, snap.schema_data, threshold=threshold,
                               include=include, exclude=exclude)
         if found:
             named = ", ".join(sorted({f"{e.source_table}.{e.column} ({e.level}, in the keys "
                                       f"of {e.collection})" for e in found}))
+            source = catalog.get_source(snap.source_name)
+            remedies = key_remedies(found, snap.schema_data, threshold=threshold,
+                                    source_name=snap.source_name,
+                                    source_type=source.source_type if source else None)
             raise HTTPException(status_code=403, detail=(
                 "Not available under the control plane: these sensitive columns would be "
                 f"written into document or edge keys, which the gate cannot remove: {named}. "
-                "Register a reviewed key overlay that names a key that is not sensitive "
-                "(r2g source set-key-overlay), or leave the table or edge out."))
+                + " ".join(remedies)))
 
     def _gated_for_migration(config: MappingConfig, snap: Any, name: str,
                              allow_sensitive: bool, threshold: str) -> MappingConfig:

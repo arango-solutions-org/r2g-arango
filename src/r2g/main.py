@@ -2714,16 +2714,8 @@ def source_dump(
         session.close()
 
 
-#: Source types suggest-keys can profile, with the schema used when --schema is
-#: absent. Each needs a sampler that implements key profiling AND can be governed
-#: (budget, per-query timeout, query tag, stats) -- relational-schema-analyzer's
-#: sampler contract requires both together. Snowflake's default defers to the
-#: schema in the connection URL, which RSA and r2g both let win over "PUBLIC".
-_KEY_PROBE_SOURCES: dict[str, str] = {"snowflake": "PUBLIC", "postgresql": "public"}
-
-
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
-    """A governed key-profiling sampler for ``kind`` (one of ``_KEY_PROBE_SOURCES``)."""
+    """A governed key-profiling sampler for ``kind`` (one of ``r2g.keys.KEY_PROBE_SOURCES``)."""
     from r2g.connectors.base import expand_env_vars
 
     url = expand_env_vars(connection_string)
@@ -2769,6 +2761,7 @@ def source_suggest_keys(
     database cancels any single query past --timeout.
     """
     from r2g.connectors.base import create_source_connector, normalize_source_type
+    from r2g.keys import KEY_PROBE_SOURCES
 
     mgr = _get_catalog()
     source = mgr.get_source(name)
@@ -2776,13 +2769,13 @@ def source_suggest_keys(
         console.print(f"[red]Source '{name}' not found.[/red]")
         raise typer.Exit(code=1)
     kind = normalize_source_type(source.source_type)
-    if kind not in _KEY_PROBE_SOURCES:
+    if kind not in KEY_PROBE_SOURCES:
         console.print(
             f"[red]suggest-keys supports Snowflake and PostgreSQL sources; '{name}' is "
             f"{source.source_type}.[/red] Use `source infer-fks` for references between declared keys."
         )
         raise typer.Exit(code=2)
-    profiled_schema = schema_name or _KEY_PROBE_SOURCES[kind]
+    profiled_schema = schema_name or KEY_PROBE_SOURCES[kind]
     out_path = Path(output or f"{name}.keys.draft.json").expanduser()
     if out_path.exists() and not force:
         console.print(f"[red]{out_path} exists.[/red] Pass --force to overwrite it.")
@@ -3815,7 +3808,7 @@ def entitlements_report(
     not enforce access at query time.
     """
     from r2g.classification import SENSITIVITY_ORDER
-    from r2g.governance import build_entitlement_report
+    from r2g.governance import build_entitlement_report, key_remedies
 
     threshold = threshold.strip().lower()
     if threshold not in SENSITIVITY_ORDER:
@@ -3901,9 +3894,14 @@ def entitlements_report(
             f"[yellow]Warning:[/yellow] {escape(exposure.source_table)}."
             f"{escape(exposure.column)} ({exposure.level}) is written into the keys of "
             f"{escape(exposure.collection)}; the gate "
-            "cannot exclude a key. A reviewed key overlay naming a key that is not "
-            "sensitive keeps it out (under a control plane such a load is refused)."
+            "cannot exclude a key (under a control plane such a load is refused)."
         )
+    if report.key_exposures:
+        source = mgr.get_source(proj.source_name)
+        for remedy in key_remedies(report.key_exposures, snap.schema_data, threshold=threshold,
+                                   source_name=proj.source_name,
+                                   source_type=source.source_type if source else None):
+            console.print(f"  [dim]{escape(remedy)}[/dim]")
 
 
 @entitlements_app.command("emit")
