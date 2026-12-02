@@ -1671,16 +1671,34 @@ def _run_snowflake_cdc(
         fetch_size=batch_size, recover_streams=recover_streams,
         r2rml=r2rml,
     )
+    # Before any stream is read: which stamps keep the mapping fingerprint, and
+    # which have it removed (change capture keeps one, never grants one; #144).
+    kept = listener.recorder.settle_mapping_hashes()
+    if listener.recorder.cleared:
+        console.print(
+            f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+            f"{', '.join(sorted(listener.recorder.cleared))}: this run writes into them "
+            f"and does not keep that fingerprint"
+        )
     if r2rml is not None and listener.coverage is not None:
         console.print(
             f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run; "
-            f"its hash goes on {len(listener.hashed)} collection(s)"
+            f"the fingerprint is kept on {len(kept)} collection(s)"
         )
-        missed = sorted(set().union(*listener.recorder.collections_by_object.values()) - listener.hashed)
-        if missed:
+        writes = set().union(*listener.recorder.collections_by_object.values())
+        uncovered = sorted(writes - listener.hashed)
+        if uncovered:
             console.print(
-                f"  [yellow]No hash on {', '.join(missed)}:[/yellow] the R2RML does not "
-                f"express every write into them (an edge to or from a non-entity collection)"
+                f"  [yellow]No fingerprint on {', '.join(uncovered)}:[/yellow] the R2RML does "
+                f"not cover every write into them (unchecked: "
+                f"{', '.join(listener.coverage.unchecked) or 'a table that shares them'})"
+            )
+        not_granted = sorted(listener.recorder.not_granted)
+        if not_granted:
+            console.print(
+                f"  [yellow]No fingerprint on {', '.join(not_granted)}:[/yellow] their records do "
+                f"not already carry it, and change capture never grants one. Load them with "
+                f"`r2g stream --r2rml` first."
             )
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
@@ -1894,6 +1912,12 @@ def cdc_start(
                 "capture writes no _cdf_ingest stamp to record the hash on."
             )
             raise typer.Exit(code=1)
+        if temporal:
+            console.print(
+                "[red]--r2rml cannot be used with --temporal:[/red] a temporal copy holds "
+                "versioned documents and proxy edges, not the rows the R2RML describes."
+            )
+            raise typer.Exit(code=1)
         from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
 
         try:
@@ -1915,6 +1939,12 @@ def cdc_start(
             govern=govern, allow_sensitive=allow_sensitive,
             threshold=sensitivity_threshold,
         )
+
+        if r2rml_ref is not None:
+            # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
+            from r2g.cdc.snowflake_streams import plan_r2rml
+
+            plan_r2rml(schema, mapping, r2rml_ref)
 
         writer = ArangoWriter(
             endpoint=endpoint,

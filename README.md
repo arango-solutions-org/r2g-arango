@@ -735,17 +735,26 @@ to know it was loaded through the R2RML its live query uses. Give that file:
 r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
 ```
 
-Before reading any stream, r2g checks that every table and loaded column of each mapped object, and
-every foreign-key edge between mapped entities, appears in the file (`rr:tableName`; `rr:column`,
-`rr:template` placeholders, and the columns of an `rr:joinCondition`). If anything is missing, the
-run stops and names each table, column and join. A file with an `rr:sqlQuery` logical table is refused, since
-its columns cannot be checked. Each cycle then writes the file's SHA-256 (of its bytes, as the
-consumer hashes it) as `mapping_sha256` on the stamp of every collection whose writes the file
-covers. An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml`
-leaves it out too), so its collection is loaded but gets no hash. Under the LPG layout, where tables
-share one node and one edge collection, a shared collection gets the hash only when every table
-writing to it is covered. `--r2rml` needs a Snowflake source: PostgreSQL change capture writes no
-stamp.
+Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
+object's table is in the file, the columns loaded as properties are exactly the ones the file maps,
+no mapped property is replaced by a computed value or converted by `type_overrides`, the subject IRI
+is built from the primary key, and each foreign-key edge matches one reference in the file with
+exactly its join columns. If they disagree, the run stops and names each difference.
+
+**Change capture keeps the fingerprint; it never grants it.** Before the first stream is read, a
+collection keeps `mapping_sha256` only if the file covers every write into it **and** its
+`_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
+a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
+other record of a collection the run writes has the fingerprint removed first, with or without
+`--r2rml`: the run may write into the collection before its record is next rewritten (a batch that
+fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. So
+load the copy with `r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
+
+An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
+out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
+and one edge collection, a shared collection keeps it only when every table writing to it is
+covered. `--r2rml` needs a Snowflake source, since PostgreSQL change capture writes no record, and it
+cannot be combined with `--temporal`, whose versioned documents are not the rows the file describes.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every

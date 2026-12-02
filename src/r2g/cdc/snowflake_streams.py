@@ -94,6 +94,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, cast
 
 from r2g.cdc.conflict import ConflictPolicy
+from r2g.cdc.delta_transformer import DeltaTransformer
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ArangoDelta, ArangoOperation, ChangeEvent, ChangeOperation
 from r2g.connectors.snowflake import (
@@ -343,6 +344,66 @@ class FreshnessRecorder:
         #: every writer the R2RML covers (r2g-arango#144). ``None``: no hash recorded.
         self.mapping_sha256 = mapping_sha256
         self.hashed = frozenset(hashed) if mapping_sha256 is not None else frozenset()
+        #: Set by :meth:`settle_mapping_hashes`: the collections whose stamps keep the
+        #: hash, the covered ones whose stamps did not already carry it, and the stamps
+        #: the hash was removed from.
+        self.kept: frozenset[str] = frozenset()
+        self.not_granted: frozenset[str] = frozenset()
+        self.cleared: frozenset[str] = frozenset()
+        self._settled = False
+
+    def settle_mapping_hashes(self) -> frozenset[str]:
+        """Decide, before any stream is read, which stamps may carry the hash.
+
+        Change capture keeps a hash; it never grants one (decided 2026-12-02,
+        r2g-arango#144). A collection keeps ``mapping_sha256`` only when this run was
+        checked against an R2RML that covers every write into it **and** its stamp
+        already carries that same hash, which ``r2g stream --r2rml`` writes after a
+        load it checked. Every other stamp of a collection this run writes has the
+        hash removed now, with or without ``--r2rml``: the run may write into the
+        collection before its stamp is next rewritten (a batch that fails part-way,
+        a resync left pending), and the old hash must not vouch for that content.
+        Returns the collections that keep it. Idempotent.
+        """
+        if self._settled:
+            return self.kept
+        writes = sorted(set().union(*self.collections_by_object.values()))
+        existing: dict[str, dict[str, Any]] = {}
+        if writes and self.db.has_collection(FRESHNESS_COLLECTION):
+            coll = self.db.collection(FRESHNESS_COLLECTION)
+            for name in writes:
+                doc = coll.get(name)
+                if doc is not None:
+                    existing[name] = doc
+        kept = {
+            name for name in self.hashed
+            if existing.get(name, {}).get("mapping_sha256") == self.mapping_sha256
+        }
+        def without_hash(doc: dict[str, Any]) -> dict[str, Any]:
+            # Replaced whole: keep _key and the stamp's own fields; drop the hash and
+            # the server's _id / _rev.
+            return {
+                k: v for k, v in doc.items()
+                if k == "_key" or (k != "mapping_sha256" and not k.startswith("_"))
+            }
+
+        stale = [
+            without_hash(doc) for name, doc in sorted(existing.items())
+            if "mapping_sha256" in doc and name not in kept
+        ]
+        if stale:
+            self._ensure(FRESHNESS_COLLECTION).insert_many(
+                stale, overwrite=True, raise_on_document_error=True,
+            )
+        self.kept = frozenset(kept)
+        self.not_granted = frozenset(self.hashed - kept)
+        self.cleared = frozenset(d["_key"] for d in stale)
+        self._settled = True
+        logger.info(
+            "snowflake_cdc_mapping_hashes_settled", kept=sorted(self.kept),
+            not_granted=sorted(self.not_granted), cleared=sorted(self.cleared),
+        )
+        return self.kept
 
     def _ensure(self, name: str) -> Any:
         if not self.db.has_collection(name):
@@ -365,6 +426,7 @@ class FreshnessRecorder:
         watermark this cycle, and with the oldest of them: the collection is
         current only as far as its least current source.
         """
+        self.settle_mapping_hashes()  # idempotent; the listener settles before reading
         now = _iso_utc(datetime.now(timezone.utc))
         stream_docs = []
         for t in targets:
@@ -425,7 +487,7 @@ class FreshnessRecorder:
             "streams": sorted(t.stream_name for t in feeders),
             "updated_at": now,
         }
-        if coll in self.hashed:
+        if self._settled and coll in self.kept:
             doc["mapping_sha256"] = self.mapping_sha256
         return doc
 
@@ -481,6 +543,36 @@ def _state_key(stream_name: str) -> str:
 
 
 # ── Listener ────────────────────────────────────────────────────────────────
+
+
+def plan_r2rml(
+    schema: Schema, mapping: MappingConfig, r2rml: R2RMLReference,
+) -> tuple[Coverage, frozenset[str], dict[str, set[str]]]:
+    """Check ``r2rml`` against what change capture of ``mapping`` writes.
+
+    Pure: no database or Snowflake connection, so ``cdc-start`` runs it before it
+    touches ArangoDB. Returns the coverage, the physical collections whose every
+    writer the R2RML covers, and per mapped object present in ``schema`` the
+    physical collections it writes (the transformer change capture uses).
+
+    Raises:
+        MappingProvenanceError: the R2RML does not match the load.
+    """
+    transformer = DeltaTransformer(schema, mapping)
+    objects = sorted({
+        cm.source_table for cm in mapping.collections.values() if cm.source_table in schema.tables
+    })
+    writes = {obj: transformer.collections_for_table(obj) for obj in objects}
+    in_run = {
+        cm.target_collection for cm in mapping.collections.values() if cm.source_table in objects
+    } | {e.edge_collection for e in mapping.edges if e.from_collection in objects}
+    coverage = check_coverage(r2rml, mapping, schema, collections=in_run)
+    hashed = hashed_collections(coverage, mapping, writes)
+    logger.info(
+        "snowflake_cdc_mapping_checked", r2rml=r2rml.path, sha256=r2rml.sha256,
+        hashed=sorted(hashed), unchecked=list(coverage.unchecked),
+    )
+    return coverage, frozenset(hashed), writes
 
 
 class SnowflakeStreamListener:
@@ -540,20 +632,12 @@ class SnowflakeStreamListener:
             obj: handler.transformer.collections_for_table(obj) for obj in self.objects
         }
         #: With ``r2rml``: what it covers, checked here before any stream is read, and
-        #: the physical collections whose stamps carry its hash (r2g-arango#144).
+        #: the physical collections whose every writer it covers (r2g-arango#144).
+        #: Which of those keep the hash is settled at the first poll.
         self.coverage: Coverage | None = None
         self.hashed: frozenset[str] = frozenset()
         if r2rml is not None:
-            in_run = {
-                cm.target_collection for cm in mapping.collections.values()
-                if cm.source_table in self.objects
-            } | {e.edge_collection for e in mapping.edges if e.from_collection in self.objects}
-            self.coverage = check_coverage(r2rml, mapping, schema, collections=in_run)
-            self.hashed = hashed_collections(self.coverage, mapping, collections_by_object)
-            logger.info(
-                "snowflake_cdc_mapping_checked", r2rml=r2rml.path, sha256=r2rml.sha256,
-                hashed=sorted(self.hashed), unchecked=list(self.coverage.unchecked),
-            )
+            self.coverage, self.hashed, _ = plan_r2rml(schema, mapping, r2rml)
         self.recorder = recorder or FreshnessRecorder(
             handler.writer.db, collections_by_object,
             mapping_sha256=r2rml.sha256 if r2rml is not None else None,
@@ -1023,6 +1107,7 @@ class SnowflakeStreamListener:
         cycle or run is resumed before the stream is read again.
         """
         targets = self.targets or self.discover()
+        self.recorder.settle_mapping_hashes()  # before any stream is read
         if self._pending is None:
             self._pending = self.recorder.pending_resyncs(targets)
         result = CycleResult()

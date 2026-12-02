@@ -368,8 +368,7 @@ class TestCdcStartFromCatalogSource:
     ):
         import hashlib
 
-        path = tmp_path / "m.ttl"
-        path.write_text(self._R2RML, encoding="utf-8")
+        path = self._exported(tmp_path, schema_file, config_file)
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
              patch("r2g.main._run_snowflake_cdc") as run_sf:
@@ -383,23 +382,68 @@ class TestCdcStartFromCatalogSource:
         ref = run_sf.call_args.kwargs["r2rml"]
         assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def test_a_coverage_gap_is_a_clean_refusal(self, schema_file, config_file, catalog, tmp_path):
-        from r2g.mapping_provenance import MappingProvenanceError
+    @staticmethod
+    def _exported(tmp_path, schema_file, config_file):
+        from r2g.config import ConfigManager
+        from r2g.r2rml import mapping_to_r2rml
 
+        path = tmp_path / "exported.ttl"
+        path.write_text(mapping_to_r2rml(
+            ConfigManager.load_config(config_file), Schema.load_from_file(schema_file),
+        ), encoding="utf-8")
+        return path
+
+    def test_a_coverage_gap_is_refused_before_arangodb_is_touched(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
         path = tmp_path / "m.ttl"
-        path.write_text(self._R2RML, encoding="utf-8")
-        gap = MappingProvenanceError("R2RML m.ttl does not cover this load:\n  - collection Case: ...")
-        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
-             patch("r2g.cdc.handler.CDCHandler"), \
-             patch("r2g.main._run_snowflake_cdc", side_effect=gap):
+        path.write_text(self._R2RML, encoding="utf-8")  # maps neither users nor orders
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
             result = runner.invoke(app, [
                 "cdc-start", "--source", "sf", schema_file, config_file, "--once",
                 "--r2rml", str(path),
             ])
         out = plain_output(result)
         assert result.exit_code == 1
-        assert "CDC start refused" in out and "collection Case" in out
+        assert "CDC start refused" in out and "table users is not in the R2RML" in out
         assert "CDC start failed" not in out
+        writer_cls.assert_not_called()
+        run_sf.assert_not_called()
+
+    def test_r2rml_with_temporal_is_refused(self, schema_file, config_file, catalog, tmp_path):
+        path = self._exported(tmp_path, schema_file, config_file)
+        result = runner.invoke(app, [
+            "cdc-start", "--source", "sf", schema_file, config_file, "--temporal",
+            "--r2rml", str(path),
+        ])
+        assert result.exit_code == 1
+        assert "--r2rml cannot be used with --temporal" in plain_output(result)
+
+    def test_the_listener_receives_the_r2rml(self, tmp_path, schema_file, config_file):
+        # The last hop: _run_snowflake_cdc must hand --r2rml to the listener, or the
+        # option silently does nothing.
+        from r2g.main import _run_snowflake_cdc
+        from r2g.mapping_provenance import read_r2rml
+
+        ref = read_r2rml(self._exported(tmp_path, schema_file, config_file))
+        with patch("r2g.cdc.snowflake_streams.SnowflakeStreamListener") as listener_cls:
+            listener = listener_cls.return_value
+            listener.recorder.settle_mapping_hashes.return_value = frozenset()
+            listener.recorder.cleared = frozenset()
+            listener.recorder.not_granted = frozenset()
+            listener.recorder.collections_by_object = {}
+            listener.coverage.unchecked = ()
+            listener.hashed = frozenset()
+            listener.discover.return_value = []
+            listener.setup.return_value = {}
+            _run_snowflake_cdc(
+                "snowflake://svc:pw@acct/CRM/CORE?warehouse=WH", MagicMock(), MagicMock(), MagicMock(),
+                namespace=None, stream_schema=None, stream_prefix="R2G_", create_streams=True,
+                poll_interval=60.0, batch_size=100, once=True, r2rml=ref,
+            )
+        assert listener_cls.call_args.kwargs["r2rml"] is ref
+        listener.recorder.settle_mapping_hashes.assert_called_once()
 
     def test_source_wins_over_pg_conn_from_the_environment(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \

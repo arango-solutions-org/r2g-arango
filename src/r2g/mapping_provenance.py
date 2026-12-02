@@ -601,7 +601,9 @@ def hashed_collections(
                 node = lpg.node_collection if lpg is not None else cm.target_collection
                 attributed[node] = attributed.get(node, True) and cm.target_collection in covered
             else:
-                rows = lpg.edge_collection if lpg is not None else cm.target_collection
+                # The change-capture transformer writes a non-entity table's rows to
+                # its node collection (``DeltaTransformer._node_collection``).
+                rows = lpg.node_collection if lpg is not None else cm.target_collection
                 attributed[rows] = False
         for edge in edges_by_table.get(table, []):
             name = lpg.edge_collection if lpg is not None else edge.edge_collection
