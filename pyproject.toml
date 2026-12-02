@@ -91,6 +91,10 @@ dependencies = [
     # 0.15, an empty column is "not measured" rather than 0.0, and JSON-LD ids are full
     # IRIs. Raised 2026-12-01.
     "relational-schema-analyzer>=0.17.0,<0.18.0",
+    # Reads the R2RML a loader is given with --r2rml, to check it covers the load and
+    # record its SHA-256 on each collection (src/r2g/mapping_provenance.py,
+    # r2g-arango#144). Same band as the [test] extra, which already parsed R2RML.
+    "rdflib>=7.0,<8.0",
 ]
 
 # Optional extras let users install only what they need:
