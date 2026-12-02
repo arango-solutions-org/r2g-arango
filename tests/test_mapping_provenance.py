@@ -285,7 +285,8 @@ def _users_r2rml(tmp_path, **users_kw) -> Path:
 def test_a_mapped_column_the_load_leaves_out_is_refused(tmp_path):
     # The sensitivity gate excludes columns the same way, after the R2RML was exported.
     ref = read_r2rml(_users_r2rml(tmp_path))
-    with pytest.raises(MappingProvenanceError, match=r"maps column\(s\) secret of users, which this load does not write"):
+    expected = r"maps column\(s\) secret of users, which this load does not write"
+    with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, _users_config(exclude_fields=["secret"]), _schema())
 
 
@@ -328,14 +329,16 @@ ex:X rr:logicalTable [ rr:tableName "x" ] ; rr:subjectMap [ rr:template "http://
         rr:joinCondition [ rr:child "b" ; rr:parent "secret" ] ] ] .
 """
     ref = read_r2rml(_write(tmp_path, text))
-    with pytest.raises(MappingProvenanceError, match=r"column\(s\) full_name, secret of users are loaded but not in the R2RML"):
+    expected = r"column\(s\) full_name, secret of users are loaded but not in the R2RML"
+    with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, _users_config(), _schema())
 
 
 def test_a_subject_iri_not_built_from_the_primary_key_is_refused(tmp_path):
     text = mapping_to_r2rml(_users_config(), _schema()).replace("/{id}", "/{full_name}")
     ref = read_r2rml(_write(tmp_path, text))
-    with pytest.raises(MappingProvenanceError, match=r"subject IRI from \(full_name\), but the load keys documents by the primary key \(id\)"):
+    expected = r"subject IRI from \(full_name\), but the load keys documents by the primary key \(id\)"
+    with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, _users_config(), _schema())
 
 
@@ -377,7 +380,8 @@ def test_a_composite_key_must_match_one_reference(tmp_path):
     )
     assert split != exported
     ref = read_r2rml(_write(tmp_path, split, "split.ttl"))
-    with pytest.raises(MappingProvenanceError, match=r"line_op: no R2RML reference joins lines to op on exactly \(o = o, p = p\)"):
+    expected = r"line_op: no R2RML reference joins lines to op on exactly \(o = o, p = p\)"
+    with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, config, schema)
 
 
@@ -399,14 +403,16 @@ def test_an_edge_not_pointing_at_the_parents_primary_key_is_refused(tmp_path):
     ref = read_r2rml(_write(tmp_path, mapping_to_r2rml(config, schema)))
     swapped = config.edges[0].model_copy(update={"from_fields": ["p", "o"], "to_fields": ["p", "o"]})
     config = config.model_copy(update={"edges": [swapped]})
-    with pytest.raises(MappingProvenanceError, match=r"points at \(p, o\) of op, but the loader points an edge at the parent's primary key \(o, p\)"):
+    expected = r"points at \(p, o\) of op, but the loader points an edge at the parent's primary key \(o, p\)"
+    with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, config, schema)
 
 
 def test_a_join_the_load_does_not_write_is_refused(tmp_path):
     schema, config = _composite()
     ref = read_r2rml(_write(tmp_path, mapping_to_r2rml(config, schema)))
-    with pytest.raises(MappingProvenanceError, match=r"joins lines to op on \(o = o, p = p\), which this load does not write as an edge"):
+    expected = r"joins lines to op on \(o = o, p = p\), which this load does not write as an edge"
+    with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, config.model_copy(update={"edges": []}), schema)
 
 
