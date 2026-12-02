@@ -192,12 +192,16 @@ class OpenMetadataProvider:
         """Every entity of a list endpoint, following ``paging.after`` past the first page."""
         out: list[dict[str, Any]] = []
         page = {**params, "limit": _PAGE_LIMIT}
+        seen: set[str] = set()
         while True:
             data = self._get(path, page)
             out.extend(data.get("data", []))
             after = (data.get("paging") or {}).get("after")
             if not after:
                 return out
+            if after in seen:  # a cursor that repeats would never end; fail, don't truncate
+                raise RuntimeError(f"OpenMetadata {path} repeated page cursor {after!r}")
+            seen.add(after)
             page = {**page, "after": after}
 
     def close(self) -> None:

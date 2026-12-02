@@ -6,6 +6,8 @@ mocked-driver approach used for the database connectors.
 """
 from __future__ import annotations
 
+import pytest
+
 from r2g.catalogs.base import create_catalog_provider
 from r2g.catalogs.openmetadata import OpenMetadataProvider, _api_base, _split_host_port
 
@@ -287,6 +289,13 @@ class TestClassificationCapture:
 
         p._get = _paged  # type: ignore[method-assign]
         assert set(p.resolve_source(asset).column_classifications) == {"a", "b"}
+
+    def test_a_repeated_page_cursor_fails_instead_of_looping(self):
+        p = _provider()
+        p._get = lambda path, params=None: {  # type: ignore[method-assign]
+            "data": [{"name": "t"}], "paging": {"after": "same"}}
+        with pytest.raises(RuntimeError, match="repeated page cursor"):
+            p._get_all("/tables", {})
 
     def test_same_table_name_in_two_schemas_keeps_both_tables_tags(self):
         """Database-level capture keys by bare table name, so one schema's table replaced
