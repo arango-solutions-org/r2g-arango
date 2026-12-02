@@ -712,13 +712,32 @@ feed, how far the copy is current:
 
 | Collection | Document | Field |
 | :--- | :--- | :--- |
-| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through |
+| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through; `mapping_sha256` with `--r2rml` (below) |
 | `_r2g_cdc_streams` (system) | `_key` = the stream's name when that is a legal ArangoDB key; otherwise a readable form of it ending in a digest (`R2G_Order_Items.<16 hex digits>`) | `stream` (the name as Snowflake has it), `applied_through`, `basis`, and the last cycle's counts |
 
 `ingested_at` is the **oldest** watermark among the streams that write to that collection, and a
 lower bound: the Snowflake clock read before the stream was read, or a dynamic table's
 `data_timestamp` when older. contextual-data-fabric reads `_cdf_ingest` to cite how fresh an answer
 is.
+
+**Which mapping loaded the copy (`--r2rml`).** A consumer that serves a concept from this copy needs
+to know it was loaded through the R2RML its live query uses. Give that file:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+```
+
+Before reading any stream, r2g checks that every table and loaded column of each mapped object, and
+every foreign-key edge between mapped entities, appears in the file (`rr:tableName`; `rr:column`,
+`rr:template` placeholders, and the columns of an `rr:joinCondition`). If anything is missing, the
+run stops and names each table, column and join. A file with an `rr:sqlQuery` logical table is refused, since
+its columns cannot be checked. Each cycle then writes the file's SHA-256 (of its bytes, as the
+consumer hashes it) as `mapping_sha256` on the stamp of every collection whose writes the file
+covers. An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml`
+leaves it out too), so its collection is loaded but gets no hash. Under the LPG layout, where tables
+share one node and one edge collection, a shared collection gets the hash only when every table
+writing to it is covered. `--r2rml` needs a Snowflake source: PostgreSQL change capture writes no
+stamp.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every

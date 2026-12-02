@@ -337,6 +337,70 @@ class TestCdcStartFromCatalogSource:
         assert result.exit_code == 0, plain_output(result)
         assert run_sf.call_args.kwargs["recover_streams"] is False
 
+    _R2RML = (
+        "@prefix rr: <http://www.w3.org/ns/r2rml#> .\n"
+        '<#A> rr:logicalTable [ rr:tableName "ACCOUNT" ] ; rr:subjectMap [ rr:template "http://r/{ID}" ] .\n'
+    )
+
+    def test_r2rml_needs_a_snowflake_source(self, schema_file, config_file, catalog, tmp_path):
+        path = tmp_path / "m.ttl"
+        path.write_text(self._R2RML, encoding="utf-8")
+        result = runner.invoke(app, [
+            "cdc-start", "--source", "pg", schema_file, config_file, "--r2rml", str(path),
+        ])
+        assert result.exit_code == 1
+        assert "--r2rml needs a Snowflake --source" in plain_output(result)
+
+    def test_unreadable_r2rml_is_refused_before_connecting(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file,
+                "--r2rml", str(tmp_path / "absent.ttl"),
+            ])
+        assert result.exit_code == 1
+        assert "cannot read" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    def test_r2rml_reaches_the_listener_with_its_hash(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        import hashlib
+
+        path = tmp_path / "m.ttl"
+        path.write_text(self._R2RML, encoding="utf-8")
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            handler_cls.return_value.stats.as_dict.return_value = {}
+            handler_cls.return_value.resolver.log.summary.return_value = {"total_conflicts": 0}
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--r2rml", str(path),
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        ref = run_sf.call_args.kwargs["r2rml"]
+        assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_a_coverage_gap_is_a_clean_refusal(self, schema_file, config_file, catalog, tmp_path):
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        path = tmp_path / "m.ttl"
+        path.write_text(self._R2RML, encoding="utf-8")
+        gap = MappingProvenanceError("R2RML m.ttl does not cover this load:\n  - collection Case: ...")
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler"), \
+             patch("r2g.main._run_snowflake_cdc", side_effect=gap):
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--r2rml", str(path),
+            ])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "CDC start refused" in out and "collection Case" in out
+        assert "CDC start failed" not in out
+
     def test_source_wins_over_pg_conn_from_the_environment(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls:

@@ -88,6 +88,7 @@ import hashlib
 import re
 import signal
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, cast
@@ -100,6 +101,12 @@ from r2g.connectors.snowflake import (
     _parse_snowflake_url,
 )
 from r2g.log import get_logger
+from r2g.mapping_provenance import (
+    Coverage,
+    R2RMLReference,
+    check_coverage,
+    hashed_collections,
+)
 from r2g.security import connection_error, secrets_in
 from r2g.types import MappingConfig, Schema
 
@@ -321,9 +328,21 @@ def _iso_utc(ts: datetime) -> str:
 class FreshnessRecorder:
     """Writes per-stream watermarks and per-collection freshness to ArangoDB."""
 
-    def __init__(self, db: Any, collections_by_object: dict[str, set[str]]) -> None:
+    def __init__(
+        self,
+        db: Any,
+        collections_by_object: dict[str, set[str]],
+        *,
+        mapping_sha256: str | None = None,
+        hashed: AbstractSet[str] = frozenset(),
+    ) -> None:
         self.db = db
         self.collections_by_object = collections_by_object
+        #: SHA-256 of the R2RML the run was checked against (``--r2rml``), written as
+        #: ``mapping_sha256`` on the stamp of each collection in ``hashed``: those whose
+        #: every writer the R2RML covers (r2g-arango#144). ``None``: no hash recorded.
+        self.mapping_sha256 = mapping_sha256
+        self.hashed = frozenset(hashed) if mapping_sha256 is not None else frozenset()
 
     def _ensure(self, name: str) -> Any:
         if not self.db.has_collection(name):
@@ -389,20 +408,26 @@ class FreshnessRecorder:
             stamps[coll] = _iso_utc(oldest.applied_through)  # type: ignore[union-attr]
         if stamps:
             self._ensure(FRESHNESS_COLLECTION).insert_many(
-                [
-                    {
-                        "_key": coll,
-                        "ingested_at": stamp,
-                        "written_by": "r2g cdc-start (Snowflake streams)",
-                        "streams": sorted(t.stream_name for t in feeders[coll]),
-                        "updated_at": now,
-                    }
-                    for coll, stamp in stamps.items()
-                ],
+                [self._stamp_document(coll, stamp, feeders[coll], now)
+                 for coll, stamp in stamps.items()],
                 overwrite=True,
                 raise_on_document_error=True,
             )
         return stamps
+
+    def _stamp_document(
+        self, coll: str, stamp: str, feeders: list[StreamTarget], now: str,
+    ) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "_key": coll,
+            "ingested_at": stamp,
+            "written_by": "r2g cdc-start (Snowflake streams)",
+            "streams": sorted(t.stream_name for t in feeders),
+            "updated_at": now,
+        }
+        if coll in self.hashed:
+            doc["mapping_sha256"] = self.mapping_sha256
+        return doc
 
     def mark_resync_pending(self, target: StreamTarget, reason: str) -> None:
         """Record that *target* must be resynced before its stream is read again.
@@ -483,6 +508,7 @@ class SnowflakeStreamListener:
         recorder: FreshnessRecorder | None = None,
         connect: Callable[..., Any] | None = None,
         recover_streams: bool = True,
+        r2rml: R2RMLReference | None = None,
     ) -> None:
         params = _parse_snowflake_url(connection_string)
         url_schema = params.pop("_url_schema", None)
@@ -513,7 +539,26 @@ class SnowflakeStreamListener:
         collections_by_object = {
             obj: handler.transformer.collections_for_table(obj) for obj in self.objects
         }
-        self.recorder = recorder or FreshnessRecorder(handler.writer.db, collections_by_object)
+        #: With ``r2rml``: what it covers, checked here before any stream is read, and
+        #: the physical collections whose stamps carry its hash (r2g-arango#144).
+        self.coverage: Coverage | None = None
+        self.hashed: frozenset[str] = frozenset()
+        if r2rml is not None:
+            in_run = {
+                cm.target_collection for cm in mapping.collections.values()
+                if cm.source_table in self.objects
+            } | {e.edge_collection for e in mapping.edges if e.from_collection in self.objects}
+            self.coverage = check_coverage(r2rml, mapping, schema, collections=in_run)
+            self.hashed = hashed_collections(self.coverage, mapping, collections_by_object)
+            logger.info(
+                "snowflake_cdc_mapping_checked", r2rml=r2rml.path, sha256=r2rml.sha256,
+                hashed=sorted(self.hashed), unchecked=list(self.coverage.unchecked),
+            )
+        self.recorder = recorder or FreshnessRecorder(
+            handler.writer.db, collections_by_object,
+            mapping_sha256=r2rml.sha256 if r2rml is not None else None,
+            hashed=self.hashed,
+        )
 
         self.targets: list[StreamTarget] = []
         self._conn: Any = None

@@ -720,6 +720,77 @@ class TestFreshness:
         assert datetime.fromisoformat(stamp).tzinfo is not None
 
 
+class TestMappingProvenance:
+    """``--r2rml``: the run is checked against it, and its hash goes on the stamps (#144)."""
+
+    @staticmethod
+    def _reference(tmp_path, text: str):
+        from r2g.mapping_provenance import read_r2rml
+
+        path = tmp_path / "mapping.ttl"
+        path.write_text(text, encoding="utf-8")
+        return read_r2rml(path)
+
+    def test_each_covered_collection_stamp_carries_the_hash(self, schema, mapping, writer, tmp_path):
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB()
+        lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref)
+        assert lst.hashed == {"Account", "Case", "caseOf"}
+        lst.poll_once()
+        for coll in ("Account", "Case", "caseOf"):
+            assert db.docs[FRESHNESS_COLLECTION][coll]["mapping_sha256"] == ref.sha256
+
+    def test_without_an_r2rml_stamps_carry_no_hash(self, schema, mapping, writer):
+        db = FakeDB()
+        _listener(schema, mapping, writer, _tables_conn(), db=db).poll_once()
+        assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
+
+    def test_an_r2rml_missing_a_table_stops_the_run_before_any_stream(
+        self, schema, mapping, writer, tmp_path,
+    ):
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        ref = self._reference(tmp_path, (
+            "@prefix rr: <http://www.w3.org/ns/r2rml#> .\n"
+            '<#A> rr:logicalTable [ rr:tableName "ACCOUNT" ] ;\n'
+            '    rr:subjectMap [ rr:template "http://r/A/{ID}" ] ;\n'
+            '    rr:predicateObjectMap [ rr:predicate <urn:p:name> ; rr:objectMap [ rr:column "NAME" ] ] .\n'
+        ))
+        conn = _tables_conn()
+        with pytest.raises(MappingProvenanceError) as exc:
+            _listener(schema, mapping, writer, conn, r2rml=ref)
+        assert "collection Case: table CASES is not in the R2RML" in str(exc.value)
+        assert "edge collection caseOf" in str(exc.value)
+        assert conn.log == []  # refused before any SQL reached Snowflake
+
+    def test_recorder_writes_the_hash_only_on_hashed_collections(self):
+        db = FakeDB()
+        rec = FreshnessRecorder(
+            db, {"ACCOUNT": {"Account"}, "CASES": {"Case", "caseOf"}},
+            mapping_sha256="ab" * 32, hashed={"Account", "Case"},
+        )
+        targets = [StreamTarget("ACCOUNT", KIND_TABLE, "R2G_ACCOUNT"),
+                   StreamTarget("CASES", KIND_TABLE, "R2G_CASES")]
+        rec.record(targets, {
+            "R2G_ACCOUNT": StreamWatermark(T0, BASIS_SERVER_TIME),
+            "R2G_CASES": StreamWatermark(T0, BASIS_SERVER_TIME),
+        })
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        assert stamps["Account"]["mapping_sha256"] == "ab" * 32
+        assert stamps["Case"]["mapping_sha256"] == "ab" * 32
+        assert "mapping_sha256" not in stamps["caseOf"]
+        assert stamps["caseOf"]["ingested_at"] == "2026-11-14T12:00:00+00:00"
+
+    def test_hashed_without_a_hash_writes_nothing(self):
+        db = FakeDB()
+        rec = FreshnessRecorder(db, {"ACCOUNT": {"Account"}}, hashed={"Account"})
+        rec.record([StreamTarget("ACCOUNT", KIND_TABLE, "R2G_ACCOUNT")],
+                   {"R2G_ACCOUNT": StreamWatermark(T0, BASIS_SERVER_TIME)})
+        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
+
+
 class TestStreamStateKey:
     """A stream is named after its object, and a quoted Snowflake identifier
     may hold characters an ArangoDB key may not."""

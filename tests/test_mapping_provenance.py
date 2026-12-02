@@ -11,6 +11,7 @@ from r2g.mapping_provenance import (
     MappingProvenanceError,
     check_coverage,
     column_name,
+    hashed_collections,
     read_r2rml,
     table_name,
     template_columns,
@@ -302,3 +303,50 @@ def test_template_columns(template, expected):
 def test_template_columns_refuses_malformed_templates(template):
     with pytest.raises(ValueError):
         template_columns(template)
+
+
+# -- which physical collections get the hash -----------------------------------
+
+
+def _coverage(covered, unchecked=()):
+    from r2g.mapping_provenance import Coverage
+
+    return Coverage(covered=tuple(covered), unchecked=tuple(unchecked))
+
+
+def test_pg_layout_hashes_each_covered_collection():
+    writes = {"users": {"User"}, "orders": {"Order", "placed_by", "ordered_via"}}
+    hashed = hashed_collections(
+        _coverage(["Order", "User", "placed_by"], ["ordered_via"]), _config(), writes
+    )
+    assert hashed == {"User", "Order", "placed_by"}
+
+
+def test_lpg_shared_collection_needs_every_writer_covered():
+    config = _config().model_copy(update={"graph_layout": "lpg"})
+    writes = {"users": {"nodes"}, "orders": {"nodes", "edges"}}
+    hashed = hashed_collections(
+        _coverage(["Order", "User", "placed_by"], ["ordered_via"]), config, writes
+    )
+    # Both node writers are covered; one edge writer (ordered_via) is not.
+    assert hashed == {"nodes"}
+
+
+def test_a_join_table_collection_never_gets_the_hash():
+    writes = {"user_orders": {"placed"}}
+    assert hashed_collections(_coverage([], ["placed"]), _config(), writes) == frozenset()
+
+
+def test_an_unattributed_write_is_not_covered():
+    writes = {"users": {"User", "something_else"}}
+    assert hashed_collections(_coverage(["User"]), _config(), writes) == {"User"}
+    writes = {"unmapped_table": {"User"}}
+    assert hashed_collections(_coverage(["User"]), _config(), writes) == frozenset()
+
+
+def test_lpg_shared_node_collection_with_one_uncovered_table_gets_no_hash():
+    config = _config().model_copy(update={"graph_layout": "lpg"})
+    writes = {"users": {"nodes"}, "orders": {"nodes", "edges"}}
+    # Order is covered and User is not: the shared `nodes` holds rows from both.
+    hashed = hashed_collections(_coverage(["Order", "placed_by"]), config, writes)
+    assert "nodes" not in hashed

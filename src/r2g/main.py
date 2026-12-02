@@ -1659,7 +1659,7 @@ def _print_cdc_session(handler, policy) -> None:
 def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
 ) -> None:
     """Drive the Snowflake stream listener for ``cdc-start --source``."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
@@ -1669,7 +1669,19 @@ def _run_snowflake_cdc(
         source_schema=namespace, stream_schema=stream_schema,
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
+        r2rml=r2rml,
     )
+    if r2rml is not None and listener.coverage is not None:
+        console.print(
+            f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run; "
+            f"its hash goes on {len(listener.hashed)} collection(s)"
+        )
+        missed = sorted(set().union(*listener.recorder.collections_by_object.values()) - listener.hashed)
+        if missed:
+            console.print(
+                f"  [yellow]No hash on {', '.join(missed)}:[/yellow] the R2RML does not "
+                f"express every write into them (an edge to or from a non-entity collection)"
+            )
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
@@ -1791,6 +1803,13 @@ def cdc_start(
         False, "--once",
         help="Snowflake: run one cycle and exit (for scheduled batches)",
     ),
+    r2rml_file: Optional[str] = typer.Option(
+        None, "--r2rml",
+        help="Snowflake: the R2RML a consumer federates this copy through. Checked "
+        "before any stream is read: every table, column and foreign-key join this run "
+        "writes must be in it, or the run stops naming each one. Its SHA-256 is "
+        "recorded as mapping_sha256 on each collection's _cdf_ingest stamp",
+    ),
 ) -> None:
     """Start the CDC listener (continuous polling for source changes).
 
@@ -1867,6 +1886,21 @@ def cdc_start(
         raise typer.Exit(code=1)
     if poll_interval is None:
         poll_interval = 60.0 if is_snowflake else 1.0
+    r2rml_ref = None
+    if r2rml_file is not None:
+        if not is_snowflake:
+            console.print(
+                "[red]--r2rml needs a Snowflake --source:[/red] PostgreSQL change "
+                "capture writes no _cdf_ingest stamp to record the hash on."
+            )
+            raise typer.Exit(code=1)
+        from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+
+        try:
+            r2rml_ref = read_r2rml(r2rml_file)
+        except MappingProvenanceError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(code=1)
 
     temporal_config = (
         TemporalConfig(ttl_retain_seconds=ttl_seconds, smart_field=smart_field or None)
@@ -1909,6 +1943,7 @@ def cdc_start(
                 stream_prefix=stream_prefix, create_streams=create_streams,
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
+                r2rml=r2rml_ref,
             )
             _print_cdc_session(handler, policy)
             writer.close()
@@ -1941,6 +1976,12 @@ def cdc_start(
     except typer.Exit:
         raise
     except Exception as e:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        if isinstance(e, MappingProvenanceError):
+            # A refusal that names what is missing, not a crash: no traceback.
+            console.print(f"[red]CDC start refused:[/red] {e}")
+            raise typer.Exit(code=1)
         log.exception("cdc_start_failed")
         console.print(f"[red]CDC start failed:[/red] {e}")
         raise typer.Exit(code=1)

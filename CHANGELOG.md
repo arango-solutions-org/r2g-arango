@@ -15,8 +15,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check_coverage` checks that every entity collection's table and loaded columns, and every
   foreign-key edge between entity collections, appear in it, and refuses naming each one that does
   not. An `rr:sqlQuery` logical table is refused, since its columns cannot be checked. Edges the
-  R2RML cannot express (to or from a non-entity collection) are reported as unchecked. The loaders
-  do not use it yet; `cdc-start` and `stream` gain `--r2rml` next.
+  R2RML cannot express (to or from a non-entity collection) are reported as unchecked.
+- **`r2g cdc-start --r2rml FILE` records which mapping loaded the copy (#144, PRD P6.18).** With a
+  Snowflake source, the run is checked against the R2RML before any stream is read and refused,
+  naming each gap, if it does not cover what the run writes. Each cycle's `_cdf_ingest` stamp then
+  carries `mapping_sha256`, the file's SHA-256, on every collection whose writes it covers. Without
+  `--r2rml` the stamps are unchanged. With a PostgreSQL source `--r2rml` is refused, since that path
+  writes no stamp. `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
 
 ## [0.15.0] — 2026-12-02
