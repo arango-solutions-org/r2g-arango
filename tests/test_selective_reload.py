@@ -450,6 +450,20 @@ class TestReloadClearsFingerprints:
         assert report.fingerprints_cleared == []
         assert db.docs["_cdf_ingest"]["old_coll"]["mapping_sha256"] == "ab" * 32
 
+    def test_a_refused_plan_clears_nothing(self):
+        """A plan refused for want of a source says nothing was changed, so no fingerprint
+        may go first."""
+        db = self._db()
+        writer = _mock_writer()
+        writer.db = db
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="reload_collection", collection="old_coll", reason="r"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan).execute()
+        assert "nothing was changed" in report.errors[0]["error"]
+        assert report.fingerprints_cleared == []
+        assert db.docs["_cdf_ingest"]["old_coll"]["mapping_sha256"] == "ab" * 32
+
     def test_the_new_mappings_collections_are_cleared(self):
         from r2g.types import CollectionMapping, Column, MappingConfig, Schema, Table
 
