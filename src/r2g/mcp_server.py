@@ -681,9 +681,10 @@ def start_load(
     if source is None:
         return {"error": f"Source '{project.source_name}' not found"}
 
-    snap = mgr.get_latest_snapshot(project.source_name)
+    snap = mgr.get_project_snapshot(project)
     if snap is None:
-        return {"error": f"No schema snapshot for source '{project.source_name}'"}
+        return {"error": f"Project '{project_name}' is not pinned to a snapshot of source "
+                         f"'{project.source_name}'; rebase it to the latest snapshot"}
 
     from r2g.config import ConfigManager
     from r2g.connectors.arango_writer import ArangoWriter

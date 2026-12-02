@@ -3865,11 +3865,11 @@ def entitlements_report(
         console.print(f"[red]Project '{project}' not found.[/red]")
         raise typer.Exit(code=1)
 
-    snap = mgr.get_latest_snapshot(proj.source_name)
+    snap = mgr.get_project_snapshot(proj)
     if snap is None:
         console.print(
-            f"[red]No schema snapshot for source '{proj.source_name}'.[/red] "
-            "Run `r2g source snapshot` first."
+            f"[red]Project '{proj.name}' is not pinned to a snapshot of source "
+            f"'{proj.source_name}'.[/red] Rebase it to the latest snapshot in the Studio."
         )
         raise typer.Exit(code=1)
 
@@ -3988,11 +3988,11 @@ def entitlements_emit(
         console.print(f"[red]Project '{project}' not found.[/red]")
         raise typer.Exit(code=1)
 
-    snap = mgr.get_latest_snapshot(proj.source_name)
+    snap = mgr.get_project_snapshot(proj)
     if snap is None:
         console.print(
-            f"[red]No schema snapshot for source '{proj.source_name}'.[/red] "
-            "Run `r2g source snapshot` first."
+            f"[red]Project '{proj.name}' is not pinned to a snapshot of source "
+            f"'{proj.source_name}'.[/red] Rebase it to the latest snapshot in the Studio."
         )
         raise typer.Exit(code=1)
 
@@ -4122,11 +4122,11 @@ def ontology_suggest(
         console.print(f"[red]Project '{project}' not found.[/red]")
         raise typer.Exit(code=1)
 
-    snap = mgr.get_latest_snapshot(proj.source_name)
+    snap = mgr.get_project_snapshot(proj)
     if snap is None:
         console.print(
-            f"[red]No schema snapshot for source '{proj.source_name}'.[/red] "
-            "Run `r2g source snapshot` first."
+            f"[red]Project '{proj.name}' is not pinned to a snapshot of source "
+            f"'{proj.source_name}'.[/red] Rebase it to the latest snapshot in the Studio."
         )
         raise typer.Exit(code=1)
     schema = snap.schema_data
