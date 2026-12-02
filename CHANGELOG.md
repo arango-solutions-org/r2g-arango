@@ -7,6 +7,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`export-csi` refuses an export in which two sources share one entity name or relationship type
+  (#137, PRD P12.17).** This is a behaviour change. Since 0.14.0 such an export was written with a
+  warning, although the document keeps only one of the sources (for example, tables `customer` and
+  `customers` both become `Customer`). It now exits 1 without writing, naming every source behind
+  each shared name. Rename one of them (a curated label, or a different target collection), or pass
+  the new `--allow-collapsed-names` to write it as before, with the warning. A publisher export
+  (`--publisher-uri`) refuses as before, and the flag does not change that. `mapping_to_csi` in
+  the library still warns rather than refuses.
+
 ### Fixed
 
 - **CSI export honors `include_fields` and `exclude_fields` on renamed columns (related to #91, PRD

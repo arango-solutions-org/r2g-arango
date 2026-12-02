@@ -43,7 +43,8 @@ class CsiIdentityError(ValueError):
 class CollapsedMappingWarning(UserWarning):
     """Distinct physical sources share one conceptual name, so a CSI export without a
     publisher URI keeps only one of them (r2g-arango#137). The document is unchanged;
-    :func:`refuse_collapsed_mappings` refuses the same thing when ids are minted."""
+    :func:`refuse_collapsed_mappings` refuses the same thing when ids are minted, and the
+    ``export-csi`` command refuses on this warning unless ``--allow-collapsed-names``."""
 
 
 def normalize_publisher_uri(value: Any, *, field: str = "publisher_uri") -> str:

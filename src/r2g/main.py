@@ -605,6 +605,15 @@ def export_csi(
             "changes them. Refused when two physical sources would share one conceptual name."
         ),
     ),
+    allow_collapsed_names: bool = typer.Option(
+        False,
+        "--allow-collapsed-names",
+        help=(
+            "Write the CSI even when two physical sources share one conceptual entity name or "
+            "relationship type, which keeps only one of them, as earlier releases did. Without "
+            "--publisher-uri only; a publisher export always refuses."
+        ),
+    ),
 ) -> None:
     """Emit a forward CSI v1 interchange document from an r2g mapping.
 
@@ -623,6 +632,10 @@ def export_csi(
     ``--publisher-uri`` gives every mapping entry a publisher-scoped id
     (r2g-arango#91). ``--no-validate`` skips the JSON Schema only: mapping-id
     integrity is checked whenever the document carries ids.
+
+    Two physical sources sharing one conceptual name (``customer`` and ``customers``
+    both ``Customer``) leave all but one of them out of the document, so the export is
+    refused, naming them; ``--allow-collapsed-names`` writes it anyway (r2g-arango#137).
     """
     from datetime import datetime, timezone
 
@@ -659,8 +672,9 @@ def export_csi(
         # Forward the bitemporal stamps RSA >= 0.8.0 records on the physical schema
         # (DESIGN-ADDENDUM-bitemporal): r2g neither mints nor reshapes them.
         valid_from = getattr(schema, "valid_from", None) if schema is not None else None
-        # A collapsed conceptual name is warned about, not refused, without a publisher
-        # URI (r2g-arango#137); it is caught here to be printed, and nothing else is.
+        # Without a publisher URI the library warns about a collapsed conceptual name, and
+        # the command refuses it unless --allow-collapsed-names (r2g-arango#137): it is
+        # caught here for that, and nothing else is.
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", CollapsedMappingWarning)
             doc = mapping_to_csi(
@@ -683,6 +697,14 @@ def export_csi(
         for w in caught:
             if not issubclass(w.category, CollapsedMappingWarning):
                 warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        if collapsed and not allow_collapsed_names:
+            console.print(
+                f"[red]Not written: {len(collapsed)} conceptual name(s) would each keep only "
+                f"one of their physical sources (--allow-collapsed-names to write anyway):[/red]"
+            )
+            for message in collapsed:
+                console.print(f"  {escape(message)}")
+            raise typer.Exit(code=1)
         if validate:
             validate_csi(doc)
         elif publisher_uri is not None or carries_identity(doc):

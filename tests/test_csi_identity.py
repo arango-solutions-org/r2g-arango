@@ -778,7 +778,7 @@ def test_a_mapping_without_collapsed_names_is_not_warned_about():
         }), generated_at=TS)
 
 
-def test_cli_warns_about_a_collapsed_name_and_still_writes(tmp_path):
+def _write_collapsed_cli_config(tmp_path):
     config = tmp_path / "mapping.yaml"
     config.write_text(
         "collections:\n"
@@ -786,8 +786,43 @@ def test_cli_warns_about_a_collapsed_name_and_still_writes(tmp_path):
         "  customers:\n    source_table: customers\n    target_collection: customers\n",
         encoding="utf-8",
     )
+    return config
+
+
+def test_cli_refuses_a_collapsed_name_by_default(tmp_path):
+    """The document would keep one of the two sources, so nothing is written (#137)."""
     out = tmp_path / "out.csi.json"
-    result = _run_cli("--config", str(config), "-o", str(out))
+    result = _run_cli("--config", str(_write_collapsed_cli_config(tmp_path)), "-o", str(out))
+    assert result.exit_code == 1, result.output
+    assert "Not written" in result.output and "--allow-collapsed-names" in result.output
+    assert "'customer'" in result.output and "'customers'" in result.output
+    assert not out.exists()
+
+
+def test_cli_writes_a_collapsed_name_with_allow_collapsed_names(tmp_path):
+    """The opt-out writes exactly what the library produces, and still warns, naming both."""
+    import warnings
+
+    from r2g.config import ConfigManager
+    from r2g.csi_identities import CollapsedMappingWarning
+
+    config = _write_collapsed_cli_config(tmp_path)
+    out = tmp_path / "out.csi.json"
+    result = _run_cli("--config", str(config), "-o", str(out), "--allow-collapsed-names")
     assert result.exit_code == 0, result.output
-    assert "Warning:" in result.output and "customers" in result.output
-    assert out.exists()
+    assert "Warning:" in result.output and "'customers'" in result.output
+    written = json.loads(out.read_text(encoding="utf-8"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", CollapsedMappingWarning)
+        expected = mapping_to_csi(ConfigManager.load_config(str(config)), None,
+                                  generated_at=written["provenance"]["generatedAt"])
+    assert written == expected
+
+
+def test_cli_allow_collapsed_names_does_not_loosen_a_publisher_export(tmp_path):
+    out = tmp_path / "out.csi.json"
+    result = _run_cli("--config", str(_write_collapsed_cli_config(tmp_path)), "-o", str(out),
+                      "--publisher-uri", BASE, "--allow-collapsed-names")
+    assert result.exit_code == 1, result.output
+    assert "refusing to mint mapping ids" in result.output
+    assert not out.exists()
