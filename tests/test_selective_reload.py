@@ -303,6 +303,90 @@ class TestSelectiveReloader:
         assert report.rows_reloaded == 0
 
 
+class _StampDB:
+    """The python-arango calls the fingerprint clearing makes, with their signatures."""
+
+    def __init__(self, stamps):
+        self.docs = {"_cdf_ingest": {k: dict(v) for k, v in stamps.items()}}
+
+    def has_collection(self, name):
+        return name in self.docs
+
+    def create_collection(self, name, system=False):
+        self.docs[name] = {}
+
+    def collection(self, name):
+        docs = self.docs[name]
+
+        class _C:
+            def get(self, key):
+                return docs.get(key)
+
+            def insert_many(self, documents, overwrite=False, raise_on_document_error=False):
+                assert overwrite and raise_on_document_error
+                for d in documents:
+                    docs[d["_key"]] = dict(d)
+
+        return _C()
+
+
+class TestReloadClearsFingerprints:
+    """A reload is not checked against an R2RML: it removes fingerprints first (#144)."""
+
+    @staticmethod
+    def _db():
+        return _StampDB({
+            name: {"_key": name, "ingested_at": "2026-12-01T00:00:00+00:00", "mapping_sha256": "ab" * 32}
+            for name in ("old_coll", "renamed_to", "untouched")
+        })
+
+    def test_fingerprints_go_before_the_first_action_writes(self):
+        db = self._db()
+        writer = _mock_writer()
+        writer.db = db
+        seen = []
+        writer.drop_collection.side_effect = lambda name: seen.append(
+            "mapping_sha256" in db.docs["_cdf_ingest"][name]
+        ) or True
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="old_coll", reason="removed"),
+            ReloadAction(action_type="rename_collection", collection="x", reason="r",
+                         params={"old_name": "x", "new_name": "renamed_to"}),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan).execute()
+        assert seen == [False]  # already gone when the drop ran
+        assert report.fingerprints_cleared == ["old_coll", "renamed_to"]
+        assert db.docs["_cdf_ingest"]["untouched"]["mapping_sha256"] == "ab" * 32
+
+    def test_a_dry_run_clears_nothing(self):
+        db = self._db()
+        writer = _mock_writer()
+        writer.db = db
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="old_coll", reason="removed"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan).execute(dry_run=True)
+        assert report.fingerprints_cleared == []
+        assert db.docs["_cdf_ingest"]["old_coll"]["mapping_sha256"] == "ab" * 32
+
+    def test_the_new_mappings_collections_are_cleared(self):
+        from r2g.types import CollectionMapping, Column, MappingConfig, Schema, Table
+
+        db = self._db()
+        db.docs["_cdf_ingest"]["Users"] = {"_key": "Users", "mapping_sha256": "ab" * 32}
+        writer = _mock_writer()
+        writer.db = db
+        schema = Schema(tables={"users": Table(name="users", primary_key=["id"], columns=[
+            Column(name="id", data_type="integer", is_primary_key=True)])})
+        config = MappingConfig(collections={"users": CollectionMapping(
+            source_table="users", target_collection="Users")})
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="old_coll", reason="removed"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, schema=schema, config=config).execute()
+        assert report.fingerprints_cleared == ["Users", "old_coll"]
+
+
 class TestMappingDiffCLI:
     def test_mapping_diff_help(self):
         result = runner.invoke(app, ["mapping-diff", "--help"])
