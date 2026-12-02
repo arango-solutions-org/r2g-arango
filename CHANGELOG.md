@@ -7,6 +7,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **r2g requires relational-schema-analyzer 0.17 (#150).** The pin moves from
+  `>=0.16.0,<0.17.0` to `>=0.17.0,<0.18.0`, for 0.17.0's `import_owl_bundle`, which the
+  curated-ontology import (#106) calls. Nothing r2g produces changes: relational-schema-analyzer
+  0.17.0 leaves its analysis output, and so every schema fingerprint, as it was. Its other
+  changes are to its own OWL export, which r2g does not call.
+
 ## [0.15.0] — 2026-12-02
 
 ### Changed
