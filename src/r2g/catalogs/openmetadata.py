@@ -86,6 +86,9 @@ def _owners_of(entity: dict[str, Any]) -> list[str]:
     return out
 
 
+# Page size of list calls; every page is read (``paging.after``).
+_PAGE_LIMIT = 1000
+
 def _column_classifications(entity: dict[str, Any]) -> dict[str, Classification]:
     """Per-column classifications from a table entity's ``columns`` field."""
     out: dict[str, Classification] = {}
@@ -185,6 +188,18 @@ class OpenMetadataProvider:
         resp.raise_for_status()
         return resp.json()
 
+    def _get_all(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every entity of a list endpoint, following ``paging.after`` past the first page."""
+        out: list[dict[str, Any]] = []
+        page = {**params, "limit": _PAGE_LIMIT}
+        while True:
+            data = self._get(path, page)
+            out.extend(data.get("data", []))
+            after = (data.get("paging") or {}).get("after")
+            if not after:
+                return out
+            page = {**page, "after": after}
+
     def close(self) -> None:
         if self._client is not None:
             try:
@@ -253,43 +268,33 @@ class OpenMetadataProvider:
 
     def list_data_sources(self) -> list[CatalogAsset]:
         assets: list[CatalogAsset] = []
-        db = self._get(
-            "/services/databaseServices", {"fields": "connection", "limit": 1000}
-        )
-        for e in db.get("data", []):
+        for e in self._get_all("/services/databaseServices", {"fields": "connection"}):
             assets.append(self._service_asset(e, messaging=False))
-        msg = self._get(
-            "/services/messagingServices", {"fields": "connection", "limit": 1000}
-        )
-        for e in msg.get("data", []):
+        for e in self._get_all("/services/messagingServices", {"fields": "connection"}):
             assets.append(self._service_asset(e, messaging=True))
         return assets
 
     def list_children(self, asset: CatalogAsset) -> list[CatalogAsset]:
         out: list[CatalogAsset] = []
         if asset.kind == ASSET_SERVICE and asset.source_type == "kafka":
-            data = self._get("/topics", {"service": asset.fqn, "limit": 1000})
-            for e in data.get("data", []):
+            for e in self._get_all("/topics", {"service": asset.fqn}):
                 out.append(self._child_asset(e, ASSET_TOPIC, asset))
         elif asset.kind == ASSET_SERVICE:
-            data = self._get("/databases", {"service": asset.fqn, "limit": 1000})
-            for e in data.get("data", []):
+            for e in self._get_all("/databases", {"service": asset.fqn}):
                 out.append(
                     self._child_asset(
                         e, ASSET_DATABASE, asset, hint_updates={"database": e.get("name", "")}
                     )
                 )
         elif asset.kind == ASSET_DATABASE:
-            data = self._get("/databaseSchemas", {"database": asset.fqn, "limit": 1000})
-            for e in data.get("data", []):
+            for e in self._get_all("/databaseSchemas", {"database": asset.fqn}):
                 out.append(
                     self._child_asset(
                         e, ASSET_SCHEMA, asset, hint_updates={"schema": e.get("name", "")}
                     )
                 )
         elif asset.kind == ASSET_SCHEMA:
-            data = self._get("/tables", {"databaseSchema": asset.fqn, "limit": 1000})
-            for e in data.get("data", []):
+            for e in self._get_all("/tables", {"databaseSchema": asset.fqn}):
                 out.append(self._child_asset(e, ASSET_TABLE, asset))
         return out
 
@@ -358,7 +363,14 @@ class OpenMetadataProvider:
             "Credentials are not read from the catalog; set $R2G_DB_USER / "
             "$R2G_DB_PASSWORD (or edit the connection string / use r2g secrets)."
         )
-        classifications = self._capture_relational_classifications(asset)
+        complete = True
+        try:
+            classifications = self._capture_relational_classifications(asset)
+        except Exception as err:  # noqa: BLE001 — a limited governance API never blocks import
+            logger.warning(
+                "openmetadata_capture_classifications_failed", fqn=asset.fqn, error=str(err)
+            )
+            classifications, complete = {}, False
 
         if r2g_type == "snowflake":
             account = config.get("account") or config.get("hostPort") or ""
@@ -369,6 +381,7 @@ class OpenMetadataProvider:
                 schema_name=schema,
                 notes=notes,
                 column_classifications=classifications,
+                classifications_complete=complete,
                 owners=asset.owners,
                 tier=asset.tier,
             )
@@ -385,6 +398,7 @@ class OpenMetadataProvider:
             schema_name=schema,
             notes=notes,
             column_classifications=classifications,
+            classifications_complete=complete,
             owners=asset.owners,
             tier=asset.tier,
         )
@@ -396,42 +410,41 @@ class OpenMetadataProvider:
 
         For a table asset this is just that table's columns; for a schema or
         database asset we list its tables (one paginated call) requesting column
-        tags. Capture is best-effort: any failure logs and yields ``{}`` so a
-        missing/limited governance API never blocks ``catalog import-source``.
+        tags. A failure raises; the caller records the capture as incomplete.
         """
-        try:
-            if asset.kind == ASSET_TABLE:
-                if asset.column_classifications:
-                    return {asset.name: dict(asset.column_classifications)}
-                fetched = self.get_asset(asset.fqn)
-                if fetched and fetched.column_classifications:
-                    return {asset.name: dict(fetched.column_classifications)}
-                return {}
-            params: dict[str, Any]
-            if asset.kind == ASSET_SCHEMA:
-                params = {"databaseSchema": asset.fqn}
-            elif asset.kind == ASSET_DATABASE:
-                params = {"database": asset.fqn}
-            else:
-                return {}
-            params.update({"fields": _TABLE_GOVERNANCE_FIELDS, "limit": 1000})
-            data = self._get("/tables", params)
-            out: dict[str, dict[str, Classification]] = {}
-            for entity in data.get("data", []):
-                name = entity.get("name")
-                if not name:
-                    continue
-                cols = _column_classifications(entity)
-                if cols:
-                    out[str(name)] = cols
-            return out
-        except Exception as err:  # noqa: BLE001
-            logger.warning(
-                "openmetadata_capture_classifications_failed",
-                fqn=asset.fqn,
-                error=str(err),
-            )
+        if asset.kind == ASSET_TABLE:
+            if asset.column_classifications:
+                return {asset.name: dict(asset.column_classifications)}
+            fetched = self.get_asset(asset.fqn)
+            if fetched and fetched.column_classifications:
+                return {asset.name: dict(fetched.column_classifications)}
             return {}
+        params: dict[str, Any]
+        if asset.kind == ASSET_SCHEMA:
+            params = {"databaseSchema": asset.fqn}
+        elif asset.kind == ASSET_DATABASE:
+            params = {"database": asset.fqn}
+        else:
+            return {}
+        params["fields"] = _TABLE_GOVERNANCE_FIELDS
+        out: dict[str, dict[str, Classification]] = {}
+        for entity in self._get_all("/tables", params):
+            name = entity.get("name")
+            if not name:
+                continue
+            cols = _column_classifications(entity)
+            # Two schemas of one database can hold tables of the same name, and the map is
+            # keyed by bare name: merge their tags so neither table's columns read as public.
+            for col, cls in cols.items():
+                held = out.setdefault(str(name), {}).get(col)
+                out[str(name)][col] = cls if held is None else held.model_copy(update={
+                    "tags": list(dict.fromkeys([*held.tags, *cls.tags])),
+                    "glossary_terms": list(
+                        dict.fromkeys([*held.glossary_terms, *cls.glossary_terms])
+                    ),
+                    "tier": held.tier or cls.tier,
+                })
+        return out
 
     def _resolve_kafka(self, asset: CatalogAsset) -> ResolvedSource:
         config = self._fetch_service_config(self._service_name(asset), messaging=True)

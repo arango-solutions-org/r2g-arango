@@ -103,6 +103,26 @@ class TestResyncClassifications:
         assert email.classification is not None
         assert email.classification.tags == ["PII.Sensitive"]
 
+    def test_unread_classifications_keep_the_stored_ones(self, bound_source, monkeypatch):
+        """A 403 or timeout on the governance fields came back as an empty map, which
+        replaced the stored classifications and made every column read as public."""
+        runner.invoke(app, ["catalog", "resync-classifications", "shop"])
+
+        class _Unreadable(_FakeProvider):
+            def resolve_source(self, asset):
+                return ResolvedSource(
+                    source_type="postgresql",
+                    connection_string="postgresql://localhost/shop",
+                    classifications_complete=False,
+                )
+
+        monkeypatch.setattr("r2g.main._get_catalog_provider", lambda mgr, name: _Unreadable())
+        result = runner.invoke(app, ["catalog", "resync-classifications", "shop"])
+
+        assert result.exit_code == 1, result.output
+        source = CatalogManager(str(bound_source)).get_source("shop")
+        assert source.classifications["customer"]["email"].tags == ["PII.Sensitive"]
+
     def test_unbound_source_exits_1(self, tmp_path, monkeypatch):
         catalog_dir = tmp_path / "catalog"
         mgr = CatalogManager(str(catalog_dir))

@@ -81,6 +81,9 @@ class ResolvedSource(BaseModel):
     # import so it survives without re-querying the catalog. Empty for catalogs /
     # assets that carry no classification.
     column_classifications: dict[str, dict[str, Classification]] = Field(default_factory=dict)
+    # False when the catalog could not be read for classifications: the empty map then
+    # means "unknown", not "nothing is classified", and must not replace a stored one.
+    classifications_complete: bool = True
     owners: list[str] = Field(default_factory=list)
     tier: Optional[str] = None
 

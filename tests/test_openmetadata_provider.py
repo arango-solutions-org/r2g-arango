@@ -260,9 +260,55 @@ class TestClassificationCapture:
 
         p._get = _boom  # type: ignore[method-assign]
         resolved = p.resolve_source(asset)
-        # import still succeeds; classifications simply empty
+        # import still succeeds; classifications empty and marked as not read
         assert resolved.column_classifications == {}
+        assert resolved.classifications_complete is False
         assert resolved.connection_string.endswith("/shop")
+
+    def test_a_successful_capture_is_complete(self):
+        p = _provider()
+        assert p.resolve_source(p.get_asset("pg.shop.public")).classifications_complete
+
+    def test_capture_reads_every_page(self):
+        """Every list call asked for 1,000 and ignored ``paging.after``: tables past the
+        first page imported with no classification."""
+        p = _provider()
+        asset = p.get_asset("pg.shop.public")
+        tagged = {"name": "email", "tags": [{"tagFQN": "PII.Sensitive"}]}
+        pages = {
+            None: {"data": [{"name": "a", "columns": [tagged]}], "paging": {"after": "x"}},
+            "x": {"data": [{"name": "b", "columns": [tagged]}], "paging": {}},
+        }
+
+        def _paged(path, params=None):
+            if path == "/tables":
+                return pages[(params or {}).get("after")]
+            return _fake_get(path, params)
+
+        p._get = _paged  # type: ignore[method-assign]
+        assert set(p.resolve_source(asset).column_classifications) == {"a", "b"}
+
+    def test_same_table_name_in_two_schemas_keeps_both_tables_tags(self):
+        """Database-level capture keys by bare table name, so one schema's table replaced
+        the other's and its sensitive tag vanished."""
+        p = _provider()
+        asset = p.get_asset("pg.shop.public")
+
+        def _two(path, params=None):
+            if path == "/tables":
+                return {"data": [
+                    {"name": "customers",
+                     "columns": [{"name": "ssn", "tags": [{"tagFQN": "PII.Sensitive"}]}]},
+                    {"name": "customers",
+                     "columns": [{"name": "ssn", "tags": [{"tagFQN": "PII.NonSensitive"}]},
+                                 {"name": "email", "tags": [{"tagFQN": "PII.NonSensitive"}]}]},
+                ]}
+            return _fake_get(path, params)
+
+        p._get = _two  # type: ignore[method-assign]
+        cols = p.resolve_source(asset).column_classifications["customers"]
+        assert cols["ssn"].tags == ["PII.Sensitive", "PII.NonSensitive"]
+        assert cols["email"].tags == ["PII.NonSensitive"]
 
     def test_no_credentials_in_resolved_classifications(self):
         p = _provider()

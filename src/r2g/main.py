@@ -3694,6 +3694,11 @@ def catalog_import_source(
             f"  [cyan]Captured classifications for {classified_cols} column(s) "
             f"across {len(resolved.column_classifications)} table(s).[/cyan]"
         )
+    if not resolved.classifications_complete:
+        console.print(
+            "  [yellow]Classifications could not be read from the catalog; columns carry "
+            "none until `r2g catalog resync-classifications` succeeds.[/yellow]"
+        )
     if resolved.tier:
         console.print(f"  Tier: [cyan]{resolved.tier}[/cyan]")
     if resolved.notes:
@@ -3761,6 +3766,13 @@ def catalog_resync_classifications(
     except Exception as e:
         log.exception("catalog_resync_failed")
         console.print(f"[red]Re-sync failed:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if not resolved.classifications_complete:
+        console.print(
+            f"[red]Re-sync failed:[/red] catalog '{source.catalog_name}' did not return "
+            "classifications; the stored ones are kept."
+        )
         raise typer.Exit(code=1)
 
     # Diff against the previously stored classifications before overwriting, so
