@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Curated ontology import and reconciliation against a pinned snapshot (#78, PRD P6.11–P6.13,
+  P6.15).** The Studio imports a local OWL or Turtle closure (no `owl:imports` URL is fetched) through
+  relational-schema-analyzer 0.17's `import_owl_bundle`, checks every mapped table or view, column,
+  key and relationship against one snapshot, and creates a project from it, bound to that snapshot
+  and a non-`_system` target. `POST /api/projects/{name}/rebase-snapshot` moves a project to its
+  source's newest snapshot, with a preview, and reruns the check. A source can include Snowflake
+  views through its `include_views` parameter. The `ontology` extra now installs what the import
+  needs (`relational-schema-analyzer[owl]`): `pip install 'r2g-arango[ui,ontology]'`. Not yet: the
+  approval package (P6.14).
+
 ### Changed
 
 - **r2g requires relational-schema-analyzer 0.17 (#150).** The pin moves from
@@ -14,6 +26,12 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   curated-ontology import (#106) calls. Nothing r2g produces changes: relational-schema-analyzer
   0.17.0 leaves its analysis output, and so every schema fingerprint, as it was. Its other
   changes are to its own OWL export, which r2g does not call.
+
+- **A project reads the snapshot it is pinned to, not its source's newest (#78, PRD P6.12).**
+  The Studio, the CLI's `entitlements` and `ontology suggest` commands and the MCP server's
+  `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
+  existing project is pinned once to its source's newest snapshot, which is what it read before,
+  so nothing changes until a new snapshot is taken.
 
 ## [0.15.0] — 2026-12-02
 

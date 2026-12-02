@@ -107,15 +107,19 @@ sqlserver = ["pymssql>=2.2.0,<3.0"]
 snowflake = ["snowflake-connector-python>=3.12,<4.0"]
 clickhouse = ["clickhouse-connect>=0.7,<1.0"]
 kafka = ["confluent-kafka>=2.3.0,<3.0"]
-ui = ["fastapi>=0.110.0,<1.0", "uvicorn[standard]>=0.27.0,<1.0", "httpx>=0.27.0,<1.0"]
+ui = [
+  "fastapi>=0.110.0,<1.0",
+  "uvicorn[standard]>=0.27.0,<1.0",
+  "httpx>=0.27.0,<1.0",
+  "python-multipart>=0.0.9,<1.0",
+]
 mcp = ["mcp[cli]>=1.20.0,<2.0"]
 openmetadata = ["httpx>=0.27.0,<1.0"]
 llm = ["httpx>=0.27.0,<1.0"]
-# Deterministic conceptual-model / ontology derivation via the shared
-# relational-schema-analyzer library. Kept as an empty back-compat alias: RSA is
-# now a core dependency (see [project].dependencies), so `r2g-arango[ontology]`
-# resolves to the same install. Remove after one release.
-ontology = []
+# Curated-ontology import (PRD P6.11): relational-schema-analyzer's OWL importer
+# needs its `owl` extra (rdflib). RSA itself is a core dependency (see
+# [project].dependencies); this adds only what reading OWL needs.
+ontology = ["relational-schema-analyzer[owl]>=0.17.0,<0.18.0"]
 all = ["r2g-arango[postgres,mysql,sqlserver,snowflake,clickhouse,kafka,ui,mcp,openmetadata,llm,ontology]"]
 # fakesnow (an in-process Snowflake emulator) is here, not only in dev: CI's test
 # job installs [all,test], and tests/test_cli_suggest_keys.py skips without it.
