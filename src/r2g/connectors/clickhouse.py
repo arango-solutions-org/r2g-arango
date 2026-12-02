@@ -64,6 +64,10 @@ def _get_client(connection_string: str) -> Any:
         ) from None
 
 
+# DESCRIBE default kinds whose columns ``SELECT *`` leaves out.
+_NOT_IN_SELECT_STAR = frozenset({"MATERIALIZED", "ALIAS", "EPHEMERAL"})
+
+
 class ClickHouseConnector:
     """ClickHouse source connector (introspection + ETL session)."""
 
@@ -115,7 +119,9 @@ class ClickHouseConnector:
                 Column(
                     name=name,
                     data_type=_clean_type(ch_type),
-                    is_nullable=str(ch_type).startswith("Nullable("),
+                    is_nullable=str(ch_type)
+                    .removeprefix("LowCardinality(")
+                    .startswith("Nullable("),
                     is_primary_key=bool(in_primary_key),
                 )
             )
@@ -189,7 +195,10 @@ class ClickHouseSession:
             sql += f" WHERE {quote_backtick(since_column)} >= {{since:String}}"
             params["since"] = since_value
         client = self._client_or_build()
-        columns = [r[0] for r in client.query(f"DESCRIBE TABLE {qualified}").result_rows]
+        # SELECT * returns stored columns only; naming its values from every DESCRIBE row
+        # shifted each value after a MATERIALIZED or ALIAS column onto the wrong name.
+        described = client.query(f"DESCRIBE TABLE {qualified}").result_rows
+        columns = [r[0] for r in described if r[2] not in _NOT_IN_SELECT_STAR]
         with client.query_row_block_stream(sql, parameters=params) as stream:
             for block in stream:
                 for row in block:
