@@ -167,7 +167,11 @@ def test_compile_mapping_requires_approved_identity():
     assert any(issue.code == "identity-unresolved" for issue in report.issues)
 
 
-def test_compile_mapping_marks_alternate_unique_target_for_projection():
+def test_an_alternate_unique_target_fails_closed():
+    """An edge's ``_to`` is built from its target columns' values, and the target's
+    documents are keyed by their primary key. A relationship to another UNIQUE key would
+    give edges that point at no document, and no edge projection exists, so the mapping
+    is not executable (P6.13)."""
     bundle = _bundle()
     bundle["physicalMapping"]["entities"]["Account"]["primaryKey"] = ["ACCOUNT_ID"]
     bundle["physicalMapping"]["relationships"]["belongsTo"]["toColumns"] = [
@@ -176,11 +180,45 @@ def test_compile_mapping_marks_alternate_unique_target_for_projection():
     schema = _schema()
     schema.tables["ACCOUNTS"].unique_constraints = [["DISPLAY_NAME"]]
 
-    _, report = compile_ontology_mapping(bundle, schema)
+    mapping, report = compile_ontology_mapping(bundle, schema)
 
-    assert report.executable
+    assert not report.executable
     assert report.projected_edges_required == 1
-    assert any(issue.code == "edge-projection-required" for issue in report.issues)
+    [issue] = [i for i in report.issues if i.code == "edge-projection-required"]
+    assert issue.severity == "error" and "(ACCOUNT_ID)" in issue.message
+    assert mapping.edges == []
+
+
+def test_an_edge_into_a_view_keyed_by_a_unique_key_fails_closed():
+    """A view without a primary key is loaded keyed by every column, so an edge that
+    points at it by its UNIQUE identity would not find it either."""
+    bundle = _bundle()
+    bundle["physicalMapping"]["relationships"]["belongsTo"].update(
+        fromTable="ACCOUNTS", fromColumns=["ACCOUNT_ID"],
+        toTable="CONTACTS_VIEW", toColumns=["CONTACT_ID"])
+
+    _, report = compile_ontology_mapping(bundle, _schema())
+
+    assert not report.executable
+    assert any(i.code == "edge-projection-required" and i.severity == "error"
+               for i in report.issues)
+
+
+def test_an_executable_edge_points_at_its_target_document():
+    """Where the mapping compiles, an edge's ``_to`` is its target document's ``_id``."""
+    from r2g.keys import row_key
+    from r2g.transformers.edge_transformer import EdgeTransformer
+
+    schema = _schema()
+    mapping, report = compile_ontology_mapping(_bundle(), schema)
+    assert report.executable
+    [edge] = mapping.edges
+    target = mapping.collections[edge.to_collection].target_collection
+    account = {"ACCOUNT_ID": "A-1", "DISPLAY_NAME": "Acme"}
+    contact = {"CONTACT_ID": "C-9", "ACCOUNT_ID": "A-1"}
+    out = EdgeTransformer(edge, schema.tables[edge.from_collection],
+                          to_name=target).transform_row(contact)
+    assert out["_to"] == f"{target}/{row_key(schema.tables[edge.to_collection], account, '_')}"
 
 
 def test_import_stores_only_safe_server_owned_paths(tmp_path, monkeypatch):
