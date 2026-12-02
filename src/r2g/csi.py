@@ -933,7 +933,8 @@ def mapping_to_csi(
     # The physical mappings below are keyed by conceptual name, so a second source
     # with the same name overwrites the first. A publisher export would mint one id
     # for both, so it is refused; any other export keeps its output and is warned
-    # (r2g-arango#137), since all but one of the sources is left out of it.
+    # (r2g-arango#137), since all but one of the sources is left out of it. The
+    # export-csi command refuses on that warning unless --allow-collapsed-names.
     sources = _mapping_sources(config, generated_names, plan)
     if publisher_uri is not None:
         refuse_collapsed_mappings(*sources)
