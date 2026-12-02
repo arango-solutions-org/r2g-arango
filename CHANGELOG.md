@@ -7,6 +7,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A Delta Lake reader for change capture (#145, PRD P6.19).** `r2g.cdc.delta_lake.DeltaRsReader`
+  (new `delta` extra: `deltalake`, `pyarrow`) describes a Delta table, reads a snapshot at a
+  version in batches, and reads a version range of its change data feed in commit order, deletes
+  first within a commit (an overwrite deletes and re-inserts a key in one commit). It refuses,
+  with `ChangeFeedUnavailable`, a version written while `delta.enableChangeDataFeed` was off
+  (delta-rs would return only its inserts), a range past the latest version, and history removed
+  by `VACUUM`. `DeltaTableReader` is the contract a Databricks SQL backend will implement. No
+  loader uses it yet.
+
 ## [0.15.0] — 2026-12-02
 
 ### Changed
