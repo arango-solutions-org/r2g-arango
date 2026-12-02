@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 import pytest
@@ -137,15 +138,16 @@ def test_export_options_change_the_hash_but_not_the_coverage(tmp_path):
 def test_schema_qualified_table_is_matched(tmp_path):
     schema = _schema(orders_schema="sales")
     ref = read_r2rml(_exported(tmp_path, schema=schema))
-    assert ("sales", "orders") in ref.columns
+    assert ("sales", "orders") in ref.property_columns
     assert check_coverage(ref, _config(), schema).covered == ("Order", "User", "placed_by")
 
 
-def test_excluded_and_computed_columns_are_not_required(tmp_path):
-    # `secret` is excluded and `total_cents` is computed; neither is in the R2RML.
+def test_excluded_and_added_computed_columns_are_not_required(tmp_path):
+    # `secret` is excluded from both; `total_cents` is a new computed property the
+    # R2RML leaves out (it reads `total`, which is loaded and mapped as itself).
     ref = read_r2rml(_exported(tmp_path))
-    assert "secret" not in ref.columns[("users",)]
-    check_coverage(ref, _config(), _schema())
+    assert "secret" not in ref.property_columns[("users",)]
+    assert check_coverage(ref, _config(), _schema()).covered == ("Order", "User", "placed_by")
 
 
 # -- refusals name what is missing ---------------------------------------------
@@ -153,6 +155,7 @@ def test_excluded_and_computed_columns_are_not_required(tmp_path):
 _USERS_ONLY = PREFIX + """
 ex:Users rr:logicalTable [ rr:tableName "users" ] ;
     rr:subjectMap [ rr:template "http://r/User/{id}" ] ;
+    rr:predicateObjectMap [ rr:predicate ex:id ; rr:objectMap [ rr:column "id" ] ] ;
     rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "full_name" ] ] .
 """
 
@@ -170,16 +173,25 @@ def test_missing_table_is_refused_by_name(tmp_path):
 def test_missing_column_is_refused_by_name(tmp_path):
     text = _USERS_ONLY.replace('rr:column "full_name"', 'rr:column "nickname"')
     ref = read_r2rml(_write(tmp_path, text))
-    with pytest.raises(MappingProvenanceError, match=r"column\(s\) full_name of users"):
+    with pytest.raises(MappingProvenanceError) as exc:
         check_coverage(ref, _config(), _schema(), collections={"User"})
+    assert "column(s) full_name of users are loaded but not in the R2RML" in str(exc.value)
+    assert "the R2RML maps column(s) nickname of users, which this load does not write" in str(
+        exc.value
+    )
 
 
 def test_missing_join_is_refused_by_name(tmp_path):
     path = _exported(tmp_path)
     text = path.read_text(encoding="utf-8").replace('rr:child "user_id"', 'rr:child "id"')
     ref = read_r2rml(_write(tmp_path, text, "edited.ttl"))
-    with pytest.raises(MappingProvenanceError, match=r"placed_by: join\(s\) orders.user_id -> users.id"):
+    with pytest.raises(MappingProvenanceError) as exc:
         check_coverage(ref, _config(), _schema())
+    assert "placed_by: no R2RML reference joins orders to users on exactly (user_id = id)" in str(
+        exc.value
+    )
+    # The edited join is now one the load does not write.
+    assert "joins orders to users on (id = id), which this load does not write" in str(exc.value)
 
 
 def test_scope_checks_only_the_collections_written(tmp_path):
@@ -241,7 +253,7 @@ def test_parent_that_is_not_a_triples_map_is_refused(tmp_path):
         read_r2rml(_write(tmp_path, text))
 
 
-def test_columns_are_collected_from_every_term_map(tmp_path):
+def test_subject_and_property_columns_are_kept_apart(tmp_path):
     text = PREFIX + """
 ex:T rr:logicalTable [ rr:tableName "\\"Sales\\".\\"Order Lines\\"" ] ;
     rr:subjectMap [ rr:template "http://r/{\\"Line Id\\"}" ;
@@ -250,7 +262,189 @@ ex:T rr:logicalTable [ rr:tableName "\\"Sales\\".\\"Order Lines\\"" ] ;
                             rr:objectMap [ rr:column "\\"Amount\\"" ] ] .
 """
     ref = read_r2rml(_write(tmp_path, text))
-    assert ref.columns == {("Sales", "Order Lines"): frozenset({"Line Id", "tenant", "kind", "Amount"})}
+    table = ("Sales", "Order Lines")
+    # Only object-map columns are property values; the subject, graph and predicate
+    # maps say where a value goes, not what it is.
+    assert ref.property_columns == {table: frozenset({"Amount"})}
+    assert ref.subject_columns == {table: frozenset({frozenset({"Line Id"})})}
+
+
+# -- the load and the R2RML must agree both ways (review of #146) -------------
+
+
+def _users_config(**users_kw) -> MappingConfig:
+    return MappingConfig(collections={"users": CollectionMapping(
+        source_table="users", target_collection="User", **users_kw,
+    )})
+
+
+def _users_r2rml(tmp_path, **users_kw) -> Path:
+    return _write(tmp_path, mapping_to_r2rml(_users_config(**users_kw), _schema()), "u.ttl")
+
+
+def test_a_mapped_column_the_load_leaves_out_is_refused(tmp_path):
+    # The sensitivity gate excludes columns the same way, after the R2RML was exported.
+    ref = read_r2rml(_users_r2rml(tmp_path))
+    with pytest.raises(MappingProvenanceError, match=r"maps column\(s\) secret of users, which this load does not write"):
+        check_coverage(ref, _users_config(exclude_fields=["secret"]), _schema())
+
+
+@pytest.mark.parametrize("expression", [
+    FieldExpression(target="secret", sources=["secret"], expression="'***'"),  # a mask
+    FieldExpression(target="secret", sources=["full_name"]),  # a rename from another column
+])
+def test_a_mapped_column_replaced_by_a_computed_value_is_refused(tmp_path, expression):
+    config = _users_config(field_expressions=[expression])
+    ref = read_r2rml(_users_r2rml(tmp_path, field_expressions=[expression]))
+    with pytest.raises(MappingProvenanceError, match=r"column\(s\) secret of users are written as computed values"):
+        check_coverage(ref, config, _schema())
+
+
+def test_an_identity_expression_on_its_own_column_is_accepted(tmp_path):
+    expression = FieldExpression(target="secret", sources=["secret"])
+    config = _users_config(field_expressions=[expression])
+    ref = read_r2rml(_users_r2rml(tmp_path, field_expressions=[expression]))
+    assert check_coverage(ref, config, _schema()).covered == ("User",)
+
+
+def test_a_column_only_in_the_subject_iri_is_not_a_property(tmp_path):
+    text = PREFIX + 'ex:U rr:logicalTable [ rr:tableName "users" ] ;\n' \
+        '    rr:subjectMap [ rr:template "http://r/{id}/{full_name}/{secret}" ] .\n'
+    ref = read_r2rml(_write(tmp_path, text))
+    with pytest.raises(MappingProvenanceError) as exc:
+        check_coverage(ref, _users_config(), _schema())
+    assert "id, full_name, secret" not in str(exc.value)  # sorted, named
+    assert "column(s) full_name, id, secret of users are loaded but not in the R2RML" in str(exc.value)
+    assert "builds its subject IRI from (full_name, id, secret)" in str(exc.value)
+
+
+def test_a_column_only_as_another_tables_join_parent_is_not_a_property(tmp_path):
+    text = PREFIX + """
+ex:U rr:logicalTable [ rr:tableName "users" ] ; rr:subjectMap [ rr:template "http://r/U/{id}" ] ;
+    rr:predicateObjectMap [ rr:predicate ex:id ; rr:objectMap [ rr:column "id" ] ] .
+ex:X rr:logicalTable [ rr:tableName "x" ] ; rr:subjectMap [ rr:template "http://r/X/{k}" ] ;
+    rr:predicateObjectMap [ rr:predicate ex:p ; rr:objectMap [ rr:parentTriplesMap ex:U ;
+        rr:joinCondition [ rr:child "a" ; rr:parent "full_name" ] ;
+        rr:joinCondition [ rr:child "b" ; rr:parent "secret" ] ] ] .
+"""
+    ref = read_r2rml(_write(tmp_path, text))
+    with pytest.raises(MappingProvenanceError, match=r"column\(s\) full_name, secret of users are loaded but not in the R2RML"):
+        check_coverage(ref, _users_config(), _schema())
+
+
+def test_a_subject_iri_not_built_from_the_primary_key_is_refused(tmp_path):
+    text = mapping_to_r2rml(_users_config(), _schema()).replace("/{id}", "/{full_name}")
+    ref = read_r2rml(_write(tmp_path, text))
+    with pytest.raises(MappingProvenanceError, match=r"subject IRI from \(full_name\), but the load keys documents by the primary key \(id\)"):
+        check_coverage(ref, _users_config(), _schema())
+
+
+def _composite():
+    schema = Schema(tables={
+        "lines": Table(name="lines", primary_key=["n"], columns=[
+            Column(name="n", data_type="integer", is_primary_key=True),
+            Column(name="o", data_type="integer"), Column(name="p", data_type="integer"),
+        ]),
+        "op": Table(name="op", primary_key=["o", "p"], columns=[
+            Column(name="o", data_type="integer", is_primary_key=True),
+            Column(name="p", data_type="integer", is_primary_key=True),
+        ]),
+    })
+    config = MappingConfig(
+        collections={
+            "lines": CollectionMapping(source_table="lines", target_collection="Line"),
+            "op": CollectionMapping(source_table="op", target_collection="OP"),
+        },
+        edges=[EdgeDefinition(edge_collection="line_op", from_collection="lines",
+                              to_collection="op", from_fields=["o", "p"], to_fields=["o", "p"])],
+    )
+    return schema, config
+
+
+def test_a_composite_key_must_match_one_reference(tmp_path):
+    schema, config = _composite()
+    exported = mapping_to_r2rml(config, schema)
+    assert check_coverage(read_r2rml(_write(tmp_path, exported)), config, schema).covered == (
+        "Line", "OP", "line_op",
+    )
+    # The same two join conditions split over two references: two other relationships.
+    parent = re.search(r"rr:parentTriplesMap (<#\w+>)", exported).group(1)
+    split = exported.replace(
+        'rr:joinCondition [ rr:child "p" ; rr:parent "p" ] ;\n',
+        "] ;\n    ] ;\n    rr:predicateObjectMap [\n        rr:predicate <urn:x:p> ;\n"
+        f"        rr:objectMap [\n            rr:parentTriplesMap {parent} ;\n"
+        '            rr:joinCondition [ rr:child "p" ; rr:parent "p" ] ;\n',
+    )
+    assert split != exported
+    ref = read_r2rml(_write(tmp_path, split, "split.ttl"))
+    with pytest.raises(MappingProvenanceError, match=r"line_op: no R2RML reference joins lines to op on exactly \(o = o, p = p\)"):
+        check_coverage(ref, config, schema)
+
+
+@pytest.mark.parametrize("from_fields, to_fields", [(["o", "p"], []), (["o", "p"], ["o"]), ([], [])])
+def test_an_edge_with_empty_or_unequal_field_lists_is_refused(tmp_path, from_fields, to_fields):
+    schema, config = _composite()
+    ref = read_r2rml(_write(tmp_path, mapping_to_r2rml(config, schema)))
+    bad = EdgeDefinition.model_construct(
+        edge_collection="line_op", from_collection="lines", to_collection="op",
+        from_fields=from_fields, to_fields=to_fields,
+    )
+    config = config.model_copy(update={"edges": [bad]})
+    with pytest.raises(MappingProvenanceError, match="must be non-empty and the same length"):
+        check_coverage(ref, config, schema)
+
+
+def test_an_edge_not_pointing_at_the_parents_primary_key_is_refused(tmp_path):
+    schema, config = _composite()
+    ref = read_r2rml(_write(tmp_path, mapping_to_r2rml(config, schema)))
+    swapped = config.edges[0].model_copy(update={"from_fields": ["p", "o"], "to_fields": ["p", "o"]})
+    config = config.model_copy(update={"edges": [swapped]})
+    with pytest.raises(MappingProvenanceError, match=r"points at \(p, o\) of op, but the loader points an edge at the parent's primary key \(o, p\)"):
+        check_coverage(ref, config, schema)
+
+
+def test_a_join_the_load_does_not_write_is_refused(tmp_path):
+    schema, config = _composite()
+    ref = read_r2rml(_write(tmp_path, mapping_to_r2rml(config, schema)))
+    with pytest.raises(MappingProvenanceError, match=r"joins lines to op on \(o = o, p = p\), which this load does not write as an edge"):
+        check_coverage(ref, config.model_copy(update={"edges": []}), schema)
+
+
+def test_a_shared_edge_collection_with_an_unchecked_writer_is_unchecked(tmp_path):
+    # placed_by (covered) and a second definition into the same collection whose
+    # endpoint is the join table: the name is not covered.
+    config = _config()
+    second = config.edges[1].model_copy(update={"edge_collection": "placed_by"})
+    config = config.model_copy(update={"edges": [config.edges[0], second]})
+    ref = read_r2rml(_exported(tmp_path))
+    coverage = check_coverage(ref, config, _schema())
+    assert "placed_by" not in coverage.covered
+    assert "placed_by" in coverage.unchecked
+
+
+def test_collections_must_be_names_of_this_mapping(tmp_path):
+    ref = read_r2rml(_exported(tmp_path))
+    with pytest.raises(TypeError):
+        check_coverage(ref, _config(), _schema(), collections="User")
+    with pytest.raises(MappingProvenanceError, match="not collections of this mapping: users"):
+        check_coverage(ref, _config(), _schema(), collections={"users"})
+
+
+@pytest.mark.parametrize("extra", [
+    '; rr:logicalTable [ rr:tableName "orders" ] ',
+    '; rr:subjectMap [ rr:template "http://r/{full_name}" ] ',
+])
+def test_two_values_where_r2rml_allows_one_are_refused(tmp_path, extra):
+    text = _USERS_ONLY.replace(' ;\n    rr:subjectMap', f' {extra};\n    rr:subjectMap', 1)
+    assert text != _USERS_ONLY
+    with pytest.raises(MappingProvenanceError, match="where R2RML allows one"):
+        read_r2rml(_write(tmp_path, text))
+
+
+def test_two_columns_on_one_object_map_are_refused(tmp_path):
+    text = _USERS_ONLY.replace('rr:column "full_name"', 'rr:column "full_name", "secret"')
+    with pytest.raises(MappingProvenanceError, match="2 values for column"):
+        read_r2rml(_write(tmp_path, text))
 
 
 # -- identifiers and templates -------------------------------------------------
