@@ -33,6 +33,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing project is pinned once to its source's newest snapshot, which is what it read before,
   so nothing changes until a new snapshot is taken.
 
+### Fixed
+
+- **A curated-ontology relationship whose edges would point at no document is refused (PRD
+  P6.13).** An edge's `_to` is built from its target columns' values, and the target's documents
+  are keyed by the primary key, or by every column when there is none. A relationship to another
+  UNIQUE key, or into a view identified by its UNIQUE key, compiled as executable with only a
+  warning, so its edges would have pointed at no document. It is now the error
+  `edge-projection-required`: the ontology does not reconcile, and a project is not created or
+  rebased from it, until the relationship targets that key (an edge projection is not built yet).
+
 ## [0.15.0] — 2026-12-02
 
 ### Changed
