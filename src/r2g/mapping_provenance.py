@@ -45,12 +45,13 @@ picking one.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, FrozenSet, List, Optional, Set, Tuple
 
-from r2g.types import DEFAULT_SQL_SCHEMA, MappingConfig, Schema
+from r2g.types import DEFAULT_SQL_SCHEMA, EdgeDefinition, MappingConfig, Schema
 
 if TYPE_CHECKING:
     from rdflib.term import Node
@@ -557,3 +558,56 @@ def check_coverage(
         covered=tuple(sorted(set(covered) - set(unchecked))),
         unchecked=tuple(sorted(set(unchecked))),
     )
+
+
+def hashed_collections(
+    coverage: Coverage,
+    config: MappingConfig,
+    writes: Mapping[str, AbstractSet[str]],
+) -> FrozenSet[str]:
+    """The physical collections that get the mapping's hash.
+
+    Args:
+        coverage: from :func:`check_coverage`, in the mapping's collection names.
+        config: the mapping; its ``graph_layout`` decides the physical names (under
+            ``lpg`` every table's nodes share one collection and every edge another).
+        writes: per source table this run reads, the physical collections it writes
+            (``ChangeEventTransformer.collections_for_table``).
+
+    A collection gets the hash only when **every** write into it is covered: a
+    shared LPG collection with one unchecked writer gets none, since part of its
+    content was not loaded through the R2RML. A write this function cannot attribute
+    to a covered entity or edge counts as not covered.
+    """
+    lpg = config.lpg if config.graph_layout == "lpg" else None
+    covered = set(coverage.covered)
+    by_table = {cm.source_table: cm for cm in config.collections.values()}
+    edges_by_table: Dict[str, List[EdgeDefinition]] = {}
+    for edge in config.edges:
+        edges_by_table.setdefault(edge.from_collection, []).append(edge)
+
+    ok: Dict[str, bool] = {}
+
+    def note(collection: str, is_covered: bool) -> None:
+        ok[collection] = ok.get(collection, True) and is_covered
+
+    for table, physical in writes.items():
+        attributed: Dict[str, bool] = {}
+        cm = by_table.get(table)
+        if cm is not None:
+            from r2g.csi import is_entity_collection
+
+            if is_entity_collection(cm):
+                node = lpg.node_collection if lpg is not None else cm.target_collection
+                attributed[node] = attributed.get(node, True) and cm.target_collection in covered
+            else:
+                # The change-capture transformer writes a non-entity table's rows to
+                # its node collection (``DeltaTransformer._node_collection``).
+                rows = lpg.node_collection if lpg is not None else cm.target_collection
+                attributed[rows] = False
+        for edge in edges_by_table.get(table, []):
+            name = lpg.edge_collection if lpg is not None else edge.edge_collection
+            attributed[name] = attributed.get(name, True) and edge.edge_collection in covered
+        for collection in physical:
+            note(collection, attributed.get(collection, False))
+    return frozenset(c for c, good in ok.items() if good)

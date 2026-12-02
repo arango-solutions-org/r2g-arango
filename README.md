@@ -720,13 +720,45 @@ feed, how far the copy is current:
 
 | Collection | Document | Field |
 | :--- | :--- | :--- |
-| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through |
+| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through; `mapping_sha256` with `--r2rml` (below) |
 | `_r2g_cdc_streams` (system) | `_key` = the stream's name when that is a legal ArangoDB key; otherwise a readable form of it ending in a digest (`R2G_Order_Items.<16 hex digits>`) | `stream` (the name as Snowflake has it), `applied_through`, `basis`, and the last cycle's counts |
 
 `ingested_at` is the **oldest** watermark among the streams that write to that collection, and a
 lower bound: the Snowflake clock read before the stream was read, or a dynamic table's
 `data_timestamp` when older. contextual-data-fabric reads `_cdf_ingest` to cite how fresh an answer
 is.
+
+**Which mapping loaded the copy (`--r2rml`).** A consumer that serves a concept from this copy needs
+to know it was loaded through the R2RML its live query uses. Give that file:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+```
+
+Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
+object's table is in the file, the columns loaded as properties are exactly the ones the file maps,
+no mapped property is replaced by a computed value or converted by `type_overrides`, the subject IRI
+is built from the primary key, and each foreign-key edge matches one reference in the file with
+exactly its join columns. If they disagree, the run stops and names each difference.
+
+**Change capture keeps the fingerprint; it never grants it.** Before the first stream is read, a
+collection keeps `mapping_sha256` only if the file covers every write into it **and** its
+`_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
+a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
+other record of a collection the run writes has the fingerprint removed first, with or without
+`--r2rml`: the run may write into the collection before its record is next rewritten (a batch that
+fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
+long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
+fingerprint on one another writer replaced without it. Writers that are never checked against an
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
+Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
+`r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
+
+An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
+out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
+and one edge collection, a shared collection keeps it only when every table writing to it is
+covered. `--r2rml` needs a Snowflake source, since PostgreSQL change capture writes no record, and it
+cannot be combined with `--temporal`, whose versioned documents are not the rows the file describes.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every

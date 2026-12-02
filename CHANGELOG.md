@@ -22,7 +22,22 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has from a table in the run is an edge the run writes. It refuses, naming each disagreement. An
   `rr:sqlQuery` logical table, and a map with more than one value where R2RML allows one, are
   refused. Edges the R2RML cannot express (to or from a non-entity collection) are reported as
-  unchecked. The loaders do not use it yet; `cdc-start` and `stream` gain `--r2rml` next.
+  unchecked.
+- **`r2g cdc-start --r2rml FILE` keeps the record of which mapping loaded the copy (#144, PRD
+  P6.18).** With a Snowflake source, the run is checked against the R2RML before ArangoDB is
+  touched and refused, naming each difference, if the two disagree. Change capture keeps the
+  fingerprint and never grants it: a collection whose `_cdf_ingest` record already carries the
+  file's SHA-256 (written by `r2g stream --r2rml`), and whose every write the file covers, keeps
+  `mapping_sha256` on each cycle's record. Before the first stream is read, the fingerprint is
+  removed from the record of every other collection the run writes, with or without `--r2rml`, so
+  content written by a batch that later fails is never vouched for by an older fingerprint. A
+  running listener re-reads each record it keeps before rewriting it, so a record another writer
+  replaced without the fingerprint does not get it back. `cdc-start` from PostgreSQL,
+  `kafka-start` and a selective reload (`SelectiveReloader.execute`, so the CLI and the Studio's
+  migrate alike), which are never checked against an R2RML, remove the fingerprint from every
+  collection they can write before writing.
+  `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
+  `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
 
 ## [0.16.0] — 2026-12-02
