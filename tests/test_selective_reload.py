@@ -478,6 +478,38 @@ class TestMappingDiffCLI:
         assert "old_config" in output.lower()
         assert "new_config" in output.lower()
 
+    def test_selective_reload_exits_1_on_an_error_and_passes_the_graph(self, tmp_path,
+                                                                        monkeypatch):
+        """An error row was printed and the command exited 0; with no graph name every
+        drop of a graph's collection failed and every graph rebuild was skipped."""
+        from r2g.config import ConfigManager
+        from r2g.types import Column, Schema, Table
+
+        schema = Schema(tables={"users": Table(
+            name="users", columns=[Column(name="id", data_type="integer",
+                                          is_primary_key=True)], primary_key=["id"])})
+        schema.save_to_file(str(tmp_path / "s.json"))
+        cfg = ConfigManager.generate_default_config(schema)
+        for n in ("o", "n"):
+            ConfigManager.save_config(cfg, str(tmp_path / f"{n}.yaml"))
+        plan = ReloadPlan(
+            changes=[{"change_type": "collection_removed", "collection": "users"}],
+            actions=[ReloadAction(action_type="drop_collection", collection="users",
+                                  reason="removed")],
+        )
+        writer = _mock_writer()
+        writer.drop_collection.side_effect = RuntimeError("boom")
+        writer.drop_named_graph.return_value = True
+        monkeypatch.setattr("r2g.mapping_diff.diff_mappings", lambda o, n, s: plan)
+        monkeypatch.setattr("r2g.connectors.arango_writer.ArangoWriter", lambda **kw: writer)
+
+        result = runner.invoke(app, [
+            "selective-reload", str(tmp_path / "o.yaml"), str(tmp_path / "n.yaml"),
+            "-s", str(tmp_path / "s.json"), "--graph-name", "g",
+        ])
+        assert result.exit_code == 1, result.output
+        writer.drop_named_graph.assert_called_once_with("g")
+
     def test_selective_reload_help(self):
         result = runner.invoke(app, ["selective-reload", "--help"])
         assert result.exit_code == 0

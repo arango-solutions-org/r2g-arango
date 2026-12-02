@@ -385,6 +385,15 @@ def transform_all(
             MofNCompleteColumn(),
         )
 
+        # Several mappings can share one target collection; the second must append, not
+        # overwrite the first's file.
+        opened: set[Path] = set()
+
+        def _open_out(path: Path) -> Any:
+            mode = "a" if path in opened else "w"
+            opened.add(path)
+            return path.open(mode, encoding="utf-8")
+
         with Progress(*progress_cols, console=console) as progress:
             task_id = progress.add_task("Transforming dataset", total=total_steps)
 
@@ -399,7 +408,7 @@ def transform_all(
                 )
                 reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
-                with out_file.open("w", encoding="utf-8") as f_out:
+                with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
                         doc = transformer.transform_row(row)
                         f_out.write(json.dumps(doc) + "\n")
@@ -420,7 +429,7 @@ def transform_all(
                 )
                 reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
-                with out_file.open("w", encoding="utf-8") as f_out:
+                with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
                         edge_doc = et.transform_row(row)
                         if edge_doc is not None:
@@ -1248,6 +1257,14 @@ def stream(
                         console.print(f"    {json.dumps(doc, default=str)}")
             if graph_name:
                 console.print(f"\n[yellow]Named graph '{graph_name}' would be created.[/yellow]")
+        elif import_errors:
+            failed = sum(len(d) for d in import_errors.values())
+            console.print(
+                f"[red]Stream finished with {failed:,} row error(s):[/red] "
+                f"{total_docs:,} documents and {total_edges:,} edges were read; "
+                "the rows above were not imported."
+            )
+            raise typer.Exit(code=1)
         else:
             console.print(
                 f"[green]Stream complete:[/green] {total_docs:,} documents, "
@@ -1257,6 +1274,8 @@ def stream(
             if graph_name:
                 console.print(f"[green]Named graph '{graph_name}' created.[/green]")
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("stream_failed")
         console.print(f"[red]Streaming pipeline failed:[/red] {e}")
@@ -2302,6 +2321,11 @@ def selective_reload_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing"),
     batch_size: int = typer.Option(10000, "--batch-size", help="Rows per batch for reload"),
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="On duplicate strategy"),
+    graph_name: Optional[str] = typer.Option(
+        None, "--graph-name", "-g",
+        help="Named graph holding these collections (dropped and rebuilt around the reload)",
+    ),
+    pg_schema: str = typer.Option("public", "--pg-schema", help="Source schema to reload from"),
 ) -> None:
     """Compute and execute a selective reload based on mapping changes."""
     from r2g.connectors.arango_writer import ArangoWriter
@@ -2344,6 +2368,8 @@ def selective_reload_cmd(
             config=new,
             batch_size=batch_size,
             on_duplicate=on_duplicate,
+            pg_schema=pg_schema,
+            graph_name=graph_name,
         )
         # execute() removes mapping fingerprints before it writes (#144).
         report = reloader.execute(dry_run=dry_run)
@@ -2383,7 +2409,12 @@ def selective_reload_cmd(
 
         if report.rows_reloaded:
             console.print(f"[green]Rows reloaded:[/green] {report.rows_reloaded:,}")
+        if report.errors:
+            console.print("[red]Selective reload stopped at the first error; see above.[/red]")
+            raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("selective_reload_failed")
         console.print(f"[red]Selective reload failed:[/red] {e}")
@@ -2738,10 +2769,11 @@ def source_dump(
     output_dir: str = typer.Option(
         "./dumps", "--output-dir", "-o", help="Directory to write CSV files"
     ),
-    pg_schema: str = typer.Option(
-        "public",
+    pg_schema: Optional[str] = typer.Option(
+        None,
         "--pg-schema",
-        help="Source namespace/schema to dump (meaning depends on source type)",
+        help="Source namespace/schema to dump (meaning depends on source type; "
+        "default: the latest snapshot's, else public)",
     ),
     tables: Optional[str] = typer.Option(
         None,
@@ -2783,6 +2815,9 @@ def source_dump(
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # The snapshot's tables live in the snapshot's schema; dumping public instead read
+    # nothing, or other tables of the same names.
+    pg_schema = pg_schema or (snap.pg_schema if snap is not None else None) or "public"
 
     try:
         connector = create_source_connector(
@@ -2804,6 +2839,7 @@ def source_dump(
     )
 
     session = connector.open_session()
+    failed: list[str] = []
     try:
         total_rows = 0
         for tbl in table_names:
@@ -2813,15 +2849,21 @@ def source_dump(
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
                 console.print(f"  [red]{tbl}[/red] → failed: {err}")
+                failed.append(tbl)
                 continue
             total_rows += rows
             console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({rows} rows)")
+        written = len(table_names) - len(failed)
         console.print(
-            f"[green]Done. {len(table_names)} CSV files written "
+            f"[green]Done. {written} CSV files written "
             f"({total_rows:,} rows total).[/green]"
         )
     finally:
         session.close()
+    if failed:
+        console.print(f"[red]{len(failed)} of {len(table_names)} tables failed:[/red] "
+                      + ", ".join(failed))
+        raise typer.Exit(code=1)
 
 
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
