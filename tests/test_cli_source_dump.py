@@ -165,7 +165,9 @@ class TestSourceDump:
             def open_session(self):
                 return _Failing()
 
-        with patch("r2g.connectors.base.create_source_connector", lambda *a, **kw: _Conn()):
+        # The failure is logged; a logger cached by an earlier module can hold a closed stream.
+        with patch("r2g.connectors.base.create_source_connector", lambda *a, **kw: _Conn()), \
+                patch("r2g.main.log"):
             result = runner.invoke(
                 app, ["source", "dump", "pg_src", "--output-dir", str(tmp_path / "out")]
             )

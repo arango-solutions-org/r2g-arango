@@ -182,10 +182,12 @@ class TestStream:
                 app, STREAM_ARGS + ["--schema", schema_file, "--config", config_file]
             )
         out = plain_output(result)
-        assert result.exit_code == 0, out
+        # Row errors are a failed load: exit 1, and never "Stream complete".
+        assert result.exit_code == 1, out
         assert "Skipped 1 existing collection(s)" in out
         assert "Import Errors" in out
         assert "unique constraint violated" in out
+        assert "Stream complete" not in out
 
     def test_stream_pipeline_failure_exits_1(self, schema_file, config_file):
         pipeline = MagicMock()
