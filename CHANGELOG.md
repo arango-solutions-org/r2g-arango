@@ -39,6 +39,41 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
   `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
+- `r2g selective-reload --graph-name` names the graph that holds the reloaded collections, so it
+  is dropped (collections kept) before the plan and restored after it; `--pg-schema` names the
+  source schema to reload from.
+
+### Changed
+
+- `stream`, `selective-reload` and `source dump` exit 1 after row, action or table failures, where
+  they printed a success line and exited 0. `source dump` reads from the latest snapshot's schema
+  unless `--pg-schema` is given.
+- A selective reload refuses, before any change, a plan that reloads data when no source
+  connection, schema and mapping are given; it used to drop, skip the reload and report no error.
+  It stops at the first failed action, treats row errors as a failed reload, and refuses a rename
+  when the new name already holds documents.
+- `catalog resync-classifications` exits 1 and keeps the stored classifications when the catalog
+  could not be read for them.
+
+### Fixed
+
+- **Loads no longer lose data while reporting success.**
+  - The generated import script's graph step dropped the graph *with its collections* on every
+    re-run, emptying what it had just loaded. It now drops only the graph definition.
+  - The streaming pipeline drops each target collection once, before any table writes, and only
+    when every table that writes it has a job in the run. A collection shared by two tables, two
+    relationships or every LPG type was emptied by each writer in turn, and a selective reload of
+    one table erased the other tables' rows.
+  - A selective reload drops the named graph before dropping its collections (ArangoDB refused
+    every such drop) and restores it afterwards, including after a failed plan.
+  - `transform-all` appends when two mappings share a target collection instead of overwriting.
+- **Wrong values loaded silently.**
+  - CSV dumps read the table's text columns as text (`00789` stays `00789`, `007` stays `007`).
+  - An edge's endpoint keeps a padded key as the target's `_key` does.
+  - ClickHouse rows keep their values under the right names when a table has a MATERIALIZED or
+    ALIAS column; `LowCardinality(Nullable(…))` columns are nullable.
+- **OpenMetadata classifications.** Every page of a list is read, and two tables of the same name
+  in one database keep both tables' tags and the more restrictive tier.
 
 ### Fixed
 
