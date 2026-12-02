@@ -13,7 +13,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager
+from r2g.config import ConfigManager, refuse_unreachable_edges
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
@@ -252,6 +252,7 @@ def transform_edges(
         table_def = schema.tables[table_name]
 
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         matching: list[EdgeDefinition] = [e for e in mapping.edges if e.from_collection == table_name]
         if not matching:
             raise ValueError(
@@ -332,6 +333,7 @@ def transform_all(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         in_dir = Path(input_dir)
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -510,6 +512,7 @@ def generate_csv_import(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         gen = CsvImportGenerator(
             mapping,
             schema,
@@ -1095,6 +1098,7 @@ def stream(
     try:
         schema = snapshot_schema or Schema.load_from_file(str(schema_file))
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -1599,7 +1603,10 @@ def _govern_cdc_mapping(schema, mapping, *, govern: bool, allow_sensitive: bool,
     subsequent CDC/temporal row changes do not launder newly sensitive columns
     into the graph. No-op (returns ``mapping`` unchanged) when ``govern`` is off
     or the schema carries no classifications. Returns the possibly-gated mapping.
+    Either way, a mapping whose edges would point at no document is refused first
+    (#154), since CDC writes edges as a load does.
     """
+    refuse_unreachable_edges(schema, mapping)  # #154: CDC writes edges as a load does
     if not govern:
         return mapping
     from r2g.classification import SENSITIVITY_ORDER
@@ -2209,6 +2216,7 @@ def selective_reload_cmd(
         old = ConfigManager.load_config(old_config)
         new = ConfigManager.load_config(new_config)
         schema = Schema.load_from_file(schema_file)
+        refuse_unreachable_edges(schema, new)  # #154: no edge to no document
         plan = diff_mappings(old, new, schema)
 
         if not plan.changes:
