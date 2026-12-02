@@ -34,6 +34,13 @@ SERVICE_UNAVAILABLE = "service-token-while-down"
 STATIC = Path(__file__).resolve().parents[1] / "src" / "r2g" / "ui" / "static"
 
 
+
+class _NoFreshnessDB:
+    """ArangoWriter.db as the fingerprint clearing sees it: no _cdf_ingest collection."""
+
+    def has_collection(self, name: str) -> bool:
+        return False
+
 @pytest.fixture(autouse=True)
 def _reset_structlog():
     """Restore structlog to real stderr after a CliRunner invocation.
@@ -736,6 +743,9 @@ class TestATargetIsBoundAtCreation:
         seen: dict[str, Any] = {}
 
         class Writer:
+            # ArangoWriter exposes ``db``; a reload reads _cdf_ingest through it (#144).
+            db = _NoFreshnessDB()
+
             def __init__(self, **kw):
                 seen["writer"] = kw
 
@@ -902,6 +912,9 @@ class TestTheGateHoldsUnderAControlPlane:
         configs: list[Any] = []
 
         class Writer:
+            # ArangoWriter exposes ``db``; a reload reads _cdf_ingest through it (#144).
+            db = _NoFreshnessDB()
+
             def __init__(self, **kw):
                 pass
 

@@ -750,8 +750,8 @@ other record of a collection the run writes has the fingerprint removed first, w
 fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
 long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
 fingerprint on one another writer replaced without it. Writers that are never checked against an
-R2RML (`cdc-start` from PostgreSQL, `kafka-start`, `selective-reload`) remove the fingerprint from
-every collection their mapping writes before they write. So load the copy with
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
+Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
 `r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
 
 An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it

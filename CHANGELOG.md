@@ -33,8 +33,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   content written by a batch that later fails is never vouched for by an older fingerprint. A
   running listener re-reads each record it keeps before rewriting it, so a record another writer
   replaced without the fingerprint does not get it back. `cdc-start` from PostgreSQL,
-  `kafka-start` and `selective-reload`, which are never checked against an R2RML, remove the
-  fingerprint from every collection their mapping writes before writing.
+  `kafka-start` and a selective reload (`SelectiveReloader.execute`, so the CLI and the Studio's
+  migrate alike), which are never checked against an R2RML, remove the fingerprint from every
+  collection they can write before writing.
   `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
   `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.

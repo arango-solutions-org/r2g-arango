@@ -484,6 +484,7 @@ class TestUncheckedWritersClearFingerprints:
         with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
              patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls, \
              patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
+            pg_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
             result = runner.invoke(app, ["cdc-start", "--source", "pg", schema_file, config_file])
         assert result.exit_code == 0, plain_output(result)
         assert clear.call_args.args[0] is writer_cls.return_value.db
@@ -492,32 +493,38 @@ class TestUncheckedWritersClearFingerprints:
 
     def test_kafka(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
-             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer") as consumer_cls, \
              patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
+            consumer_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
             result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", "cdc.users"])
         assert result.exit_code == 0, plain_output(result)
         assert clear.call_args.args[0] is writer_cls.return_value.db
 
-    def test_selective_reload_clears_unless_dry_run(self, schema_file, config_file, tmp_path):
+    def test_selective_reload_reports_what_the_reload_cleared(self, schema_file, config_file, tmp_path):
         from r2g.config import ConfigManager
+        from r2g.selective_reload import ReloadReport
 
         new_config = tmp_path / "new.yaml"
         cfg = ConfigManager.load_config(config_file)
-        first = next(iter(cfg.collections.values()))
-        first.exclude_fields = ["name"]
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
         ConfigManager.save_config(cfg, new_config)
-        args = ["selective-reload", config_file, str(new_config),
-                "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"]
-        for dry_run, expect_calls in ((True, 0), (False, 2)):
-            with patch("r2g.connectors.arango_writer.ArangoWriter"), \
-                 patch("r2g.selective_reload.SelectiveReloader") as reloader_cls, \
-                 patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
-                from r2g.selective_reload import ReloadReport
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.selective_reload.SelectiveReloader") as reloader_cls:
+            reloader_cls.return_value.execute.return_value = ReloadReport(fingerprints_cleared=["users"])
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"])
+        assert result.exit_code == 0, plain_output(result)
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
 
-                reloader_cls.return_value.execute.return_value = ReloadReport()
-                result = runner.invoke(app, args + (["--dry-run"] if dry_run else []))
-            assert result.exit_code == 0, plain_output(result)
-            assert clear.call_count == expect_calls  # both mappings' collections
+    def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
+             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints") as clear:
+            result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", " , "])
+        assert result.exit_code == 1
+        assert "No topics specified" in plain_output(result)
+        assert "Kafka consumer failed" not in plain_output(result)
+        clear.assert_not_called()
 
 
 class TestKafkaStart:

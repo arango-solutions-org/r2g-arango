@@ -803,6 +803,12 @@ class TestMappingProvenance:
         assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
         assert db.docs[FRESHNESS_COLLECTION]["Case"]["mapping_sha256"] == ref.sha256
         assert "Account" in lst.recorder.not_granted
+        # A record another checked load replaced with a different fingerprint is not
+        # overwritten with this one either.
+        db.docs[FRESHNESS_COLLECTION]["Case"] = {"_key": "Case", "mapping_sha256": "cd" * 32}
+        lst.poll_once()
+        assert db.docs[FRESHNESS_COLLECTION]["Case"].get("mapping_sha256") != ref.sha256
+        assert "Case" in lst.recorder.not_granted
 
     def test_this_runs_own_hash_leaves_a_collection_it_does_not_cover(self):
         db = FakeDB(self._stamps("ab" * 32))

@@ -2166,6 +2166,11 @@ def kafka_start(
                 + (f", smart_field={smart_field}" if smart_field else "") + ")"
             )
 
+        topic_list = [t.strip() for t in topics.split(",") if t.strip()]
+        if not topic_list:
+            console.print("[red]No topics specified.[/red]")
+            raise typer.Exit(code=1)
+
         # Not checked against an R2RML: a fingerprint a checked load left on these
         # collections must not vouch for what this run writes (#144).
         from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
@@ -2176,11 +2181,6 @@ def kafka_start(
                 f"  Removed the mapping fingerprint from the _cdf_ingest record of "
                 f"{', '.join(sorted(cleared))}"
             )
-
-        topic_list = [t.strip() for t in topics.split(",") if t.strip()]
-        if not topic_list:
-            console.print("[red]No topics specified.[/red]")
-            raise typer.Exit(code=1)
 
         consumer = KafkaConsumer(
             handler=handler,
@@ -2219,6 +2219,8 @@ def kafka_start(
 
         writer.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("kafka_start_failed")
         console.print(f"[red]Kafka consumer failed:[/red] {e}")
@@ -2335,22 +2337,13 @@ def selective_reload_cmd(
             batch_size=batch_size,
             on_duplicate=on_duplicate,
         )
-        if not dry_run:
-            # A reload is not checked against an R2RML: remove any fingerprint from the
-            # records of collections either mapping writes, before writing (#144).
-            from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
-
-            writer.ensure_database()
-            db = writer.connect()
-            cleared = clear_mapping_fingerprints(db, schema, new) | clear_mapping_fingerprints(
-                db, schema, old,
-            )
-            if cleared:
-                console.print(
-                    f"  Removed the mapping fingerprint from the _cdf_ingest record of "
-                    f"{', '.join(sorted(cleared))}"
-                )
+        # execute() removes mapping fingerprints before it writes (#144).
         report = reloader.execute(dry_run=dry_run)
+        if report.fingerprints_cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(report.fingerprints_cleared)}"
+            )
 
         report_table = RichTable(title="Reload Report" + (" (dry run)" if dry_run else ""))
         report_table.add_column("Action", style="magenta")
