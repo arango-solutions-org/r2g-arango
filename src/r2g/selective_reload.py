@@ -116,7 +116,8 @@ class SelectiveReloader:
         # ArangoDB refuses to drop or rename a collection that is part of a named graph
         # (ERR 1942), so the definition goes first; the collections are kept. Its edge
         # definitions are read first so a failed plan can put it back.
-        graph = self.graph_name if types & _CHANGES_COLLECTIONS else None
+        # A rebuild drops the graph too (create_named_graph), so it is saved for restore.
+        graph = self.graph_name if types & (_CHANGES_COLLECTIONS | {"rebuild_graph"}) else None
         saved = self.writer.named_graph_edge_definitions(graph) if graph else None
         if graph and saved is not None:
             self.writer.drop_named_graph(graph)

@@ -152,6 +152,23 @@ def test_stream_names_values_by_the_columns_select_star_returns():
     assert list(session.stream_rows("m")) == [{"id": 1, "name": "Ann"}]
 
 
+def test_stream_selects_the_stored_columns_by_name():
+    """With asterisk_include_alias_columns on, SELECT * also returns ALIAS values, so names
+    from the stored columns alone shifted them: the SELECT names its columns instead."""
+    cols = {"m": [
+        ("id", "UInt64", 1),
+        ("doubled", "UInt64", 0, "ALIAS"),
+        ("name", "String", 0),
+    ]}
+    client = _FakeClient(["m"], cols, {"m": [(1, "Ann")]})
+    seen: list[str] = []
+    stream = client.query_row_block_stream
+    client.query_row_block_stream = lambda sql, parameters=None: (seen.append(sql), stream(sql))[1]
+    session = ClickHouseSession("clickhouse://u:p@h/db", database="db", client=client)
+    assert list(session.stream_rows("m")) == [{"id": 1, "name": "Ann"}]
+    assert seen[0].startswith("SELECT `id`, `name` FROM")
+
+
 def test_low_cardinality_nullable_is_nullable():
     client = _FakeClient(["t"], {"t": [("id", "UInt64", 1),
                                         ("tag", "LowCardinality(Nullable(String))", 0)]})

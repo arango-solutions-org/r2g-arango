@@ -271,6 +271,24 @@ class TestClassificationCapture:
         p = _provider()
         assert p.resolve_source(p.get_asset("pg.shop.public")).classifications_complete
 
+    def test_a_failed_table_read_is_not_complete(self):
+        """A table asset's capture went through get_asset, which swallows a failed read, so
+        the empty map was reported as complete."""
+        p = _provider()
+        asset = p.get_asset("pg.shop.public.users").model_copy(
+            update={"column_classifications": {}}
+        )
+
+        def _boom(path, params=None):
+            if path.startswith("/tables/name/"):
+                raise RuntimeError("403")
+            return _fake_get(path, params)
+
+        p._get = _boom  # type: ignore[method-assign]
+        resolved = p.resolve_source(asset)
+        assert resolved.column_classifications == {}
+        assert resolved.classifications_complete is False
+
     def test_capture_reads_every_page(self):
         """Every list call asked for 1,000 and ignored ``paging.after``: tables past the
         first page imported with no classification."""

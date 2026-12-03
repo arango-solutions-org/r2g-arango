@@ -429,10 +429,10 @@ class OpenMetadataProvider:
         if asset.kind == ASSET_TABLE:
             if asset.column_classifications:
                 return {asset.name: dict(asset.column_classifications)}
-            fetched = self.get_asset(asset.fqn)
-            if fetched and fetched.column_classifications:
-                return {asset.name: dict(fetched.column_classifications)}
-            return {}
+            # Not get_asset: it swallows a failed read, which would pass for "nothing tagged".
+            entity = self._get(f"/tables/name/{asset.fqn}", {"fields": _TABLE_GOVERNANCE_FIELDS})
+            cols = _column_classifications(entity)
+            return {asset.name: cols} if cols else {}
         params: dict[str, Any]
         if asset.kind == ASSET_SCHEMA:
             params = {"databaseSchema": asset.fqn}

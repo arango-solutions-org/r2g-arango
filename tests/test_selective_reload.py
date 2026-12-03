@@ -370,6 +370,27 @@ class TestSelectiveReloader:
         assert [e["action"] for e in report.errors] == ["rebuild_graph"]
         assert report.actions_executed[-1]["action"] == "restore_graph"
 
+    def test_a_failed_standalone_rebuild_restores_the_graph(self):
+        """A plan with only a rebuild saved nothing, and the rebuild drops the graph before
+        creating it, so a failed rebuild left the graph deleted."""
+        from r2g.types import CollectionMapping, MappingConfig
+
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.create_named_graph.side_effect = [RuntimeError("ERR 1921"), None]
+        config = MappingConfig(
+            collections={"a": CollectionMapping(source_table="a", target_collection="a")}
+        )
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="rebuild_graph", collection="", reason="r"),
+        ])
+        report = SelectiveReloader(
+            writer=writer, plan=plan, config=config, graph_name="g"
+        ).execute()
+
+        assert [e["action"] for e in report.errors] == ["rebuild_graph"]
+        assert report.actions_executed[-1]["action"] == "restore_graph"
+
     def test_reload_with_failed_rows_is_an_error(self, monkeypatch):
         """Row errors were ignored: 9 of 10 failing rows reported 10 rows reloaded."""
         from r2g.types import CollectionMapping, MappingConfig

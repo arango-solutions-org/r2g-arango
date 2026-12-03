@@ -484,6 +484,18 @@ class TestLpgPipelineRouting:
         dropped = sorted(c.args[0] for c in writer.drop_collection.call_args_list)
         assert dropped == ["Account", "Order", "placedBy"]
 
+    def test_an_unreachable_source_drops_nothing(self, writer):
+        """The drops ran before the source session opened, so a source that was down left
+        every target collection empty."""
+        schema, config, connector = _two_table_setup("pg")
+        connector.open_session = MagicMock(side_effect=RuntimeError("source offline"))
+        with pytest.raises(RuntimeError, match="source offline"):
+            StreamingPipeline(
+                source_connector=connector, arango_writer=writer, schema=schema, config=config,
+                drop_collections=True,
+            ).run()
+        writer.drop_collection.assert_not_called()
+
     def test_indexes_are_provisioned_with_the_right_edge_flag(self, writer):
         _run("lpg", writer)
         calls = {c.args[0]: c for c in writer.ensure_indexes.call_args_list}

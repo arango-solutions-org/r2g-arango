@@ -172,7 +172,8 @@ class TestSourceDump:
                 app, ["source", "dump", "pg_src", "--output-dir", str(tmp_path / "out")]
             )
         assert result.exit_code == 1, result.output
-        assert "Done. 1 CSV files written" in result.output
+        assert "Done." not in result.output
+        assert "1 CSV files written" in result.output
         assert "1 of 2 tables failed" in result.output
 
     def test_dumps_from_the_snapshots_schema(self, catalog_with_source, tmp_path):
@@ -361,7 +362,7 @@ class TestStreamSchemaFromSnapshot:
                                          "--config", str(config_path)])
         assert result.exit_code == 1, result.output
         assert "Stream complete" not in result.output
-        assert "1 row error(s)" in result.output
+        assert "row errors in 1 collection(s)" in result.output
 
     def test_the_latest_snapshot_is_the_schema(self, catalog_with_source, tmp_path):
         result, seen = self._run(["--source", "pg_src"], tmp_path)

@@ -1258,9 +1258,10 @@ def stream(
             if graph_name:
                 console.print(f"\n[yellow]Named graph '{graph_name}' would be created.[/yellow]")
         elif import_errors:
-            failed = sum(len(d) for d in import_errors.values())
+            # The details are capped per collection, so they count collections, not rows.
             console.print(
-                f"[red]Stream finished with {failed:,} row error(s):[/red] "
+                f"[red]Stream finished with row errors in {len(import_errors)} "
+                "collection(s):[/red] "
                 f"{total_docs:,} documents and {total_edges:,} edges were read; "
                 "the rows above were not imported."
             )
@@ -2853,16 +2854,19 @@ def source_dump(
                 continue
             total_rows += rows
             console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({rows} rows)")
-        written = len(table_names) - len(failed)
-        console.print(
-            f"[green]Done. {written} CSV files written "
-            f"({total_rows:,} rows total).[/green]"
-        )
+        if not failed:
+            console.print(
+                f"[green]Done. {len(table_names)} CSV files written "
+                f"({total_rows:,} rows total).[/green]"
+            )
     finally:
         session.close()
     if failed:
-        console.print(f"[red]{len(failed)} of {len(table_names)} tables failed:[/red] "
-                      + ", ".join(failed))
+        console.print(
+            f"[red]{len(failed)} of {len(table_names)} tables failed:[/red] "
+            + ", ".join(failed)
+            + f"; {len(table_names) - len(failed)} CSV files written ({total_rows:,} rows)."
+        )
         raise typer.Exit(code=1)
 
 

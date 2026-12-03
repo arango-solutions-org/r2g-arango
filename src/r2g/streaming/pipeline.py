@@ -709,6 +709,8 @@ class StreamingPipeline:
             self.writer.drop_named_graph(graph_name)
 
         if not self.dry_run and self.drop_collections and not self.skip_existing:
+            # Reach the source first: a source that can't be read would leave the targets empty.
+            self.source_connector.open_session().close()
             self._drop_target_collections()
 
         # Hoisted out of the per-table path on purpose — see
