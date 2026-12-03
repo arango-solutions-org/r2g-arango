@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -13,7 +14,15 @@ from typing import Any, List, Literal, Optional, cast
 from urllib.parse import unquote_plus
 
 import yaml
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,7 +32,11 @@ from starlette.concurrency import run_in_threadpool
 
 from r2g import control_plane
 from r2g import governed as governing
-from r2g.catalog import CatalogManager, validate_project_name
+from r2g.catalog import (
+    CatalogManager,
+    OntologyDependencyError,
+    validate_project_name,
+)
 from r2g.config import ConfigManager, validate_config
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.generators.arangoimport import (
@@ -32,6 +45,16 @@ from r2g.generators.arangoimport import (
     ImportCommandSpec,
 )
 from r2g.log import get_logger
+from r2g.ontology_import import (
+    MAX_ONTOLOGY_FILE_BYTES,
+    OntologyImportError,
+    UploadedOntology,
+    compile_ontology_mapping,
+    import_ontology_bundle,
+    load_normalized_ontology,
+    remove_ontology_bundle,
+)
+from r2g.security import LOOPBACK_HOSTS
 from r2g.security import redact_source_dump as _redact_source
 from r2g.security import redact_target_dump as _redact_target
 from r2g.streaming.pipeline import StreamingPipeline
@@ -114,7 +137,29 @@ _STATIC_DIR = Path(__file__).parent / "static"
 _running_loads: dict[str, dict[str, Any]] = {}  # load_id -> {"thread", "queue", "pipeline"}
 
 
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", ""}
+#: Host names a loopback-bound, open Studio answers to (see ``_local_host_only``).
+_LOCAL_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _host_name(header: str) -> str:
+    """The host name in a ``Host`` header, lower-cased and without its port
+    (``[::1]:8501`` gives ``::1``, ``LocalHost:8501`` gives ``localhost``). A header
+    that is not a host and optional port is returned whole, so it names no host."""
+    h = header.strip().lower()
+    if h.startswith("["):
+        name, bracket, rest = h[1:].partition("]")
+        return name if bracket and (rest == "" or re.fullmatch(r":\d+", rest)) else h
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+
+def _origin_parts(origin: str) -> tuple[str, str] | None:
+    """The scheme and the host and port of an ``Origin`` header, lower-cased
+    (``http://LocalHost:8501`` gives ``("http", "localhost:8501")``), or ``None`` for
+    ``null`` or anything that is not an origin."""
+    scheme, sep, rest = origin.strip().partition("://")
+    if not sep or scheme.lower() not in ("http", "https") or not rest or "/" in rest:
+        return None
+    return scheme.lower(), rest.lower()
 
 
 #: A route about one transformation project: ``/api/projects/<name>[/...]``.
@@ -128,6 +173,56 @@ _OPEN_PATHS = frozenset({"", "/", "/api/health", "/api/mode"})
 #: (graph-data, which carries each element's ontology term), and nothing else.
 _SERVICE_READS = re.compile(r"^/api/projects/[^/]+/graph-data$")
 _OPEN_PREFIXES = ("/static/",)
+#: A route about one source, target or catalog: ``/api/<kind>/<name>[/...]``.
+_SHARED_ROUTE = re.compile(r"^/api/(sources|targets|catalogs)/([^/]+)")
+
+
+def _project_target(catalog: CatalogManager, project: Any) -> Any:
+    """The target a project's loads write to: the one it names, else the one at its
+    endpoint and database, else none."""
+    target_name = getattr(project, "target_name", None)
+    if target_name and (target := catalog.get_target(target_name)) is not None:
+        return target
+    for t in catalog.list_targets():
+        if t.endpoint == project.arango_endpoint and t.database == project.arango_database:
+            return t
+    return None
+
+
+def _target_free_for(catalog: CatalogManager, target: Any, name: str) -> bool:
+    """Whether the project ``name`` may be bound to ``target`` under a control plane
+    (P14.18): the target is not registered for another project, and no other project is
+    bound to it."""
+    return target.project in (None, name) and not any(
+        (held := _project_target(catalog, p)) is not None and held.name == target.name
+        for p in catalog.list_projects() if p.name != name)
+
+
+def _what_it_sees(catalog: CatalogManager, opens: str | None) -> dict[str, set[str]]:
+    """Under a control plane, the sources, targets and catalogs the transformation project
+    ``opens`` sees once it exists (P14.16): its source, the target its loads write to, and
+    the catalog its source was imported from. Before it exists the Studio creates it from
+    the tenant's list: every source and catalog, and the targets it could be bound to
+    (P14.18), not another project's. A context that opens no transformation project sees
+    none of them."""
+    if not opens:
+        return {"sources": set(), "targets": set(), "catalogs": set()}
+    project = catalog.get_project(opens)
+    if project is None:
+        return {
+            "sources": {s.name for s in catalog.list_sources()},
+            "targets": {t.name for t in catalog.list_targets()
+                        if _target_free_for(catalog, t, opens)},
+            "catalogs": {c.name for c in catalog.list_catalogs()},
+        }
+    source = catalog.get_source(project.source_name)
+    target = _project_target(catalog, project)
+    return {
+        "sources": {project.source_name},
+        "targets": {target.name} if target is not None else set(),
+        "catalogs": ({source.catalog_name} if source is not None and source.catalog_name
+                     else set()),
+    }
 
 
 def _redact_token_in_query(target: str) -> str:
@@ -157,10 +252,11 @@ class _RedactTokenInQuery(logging.Filter):
 _REDACT_TOKEN_IN_QUERY = _RedactTokenInQuery()
 
 
-def _add_control_plane_auth(app: FastAPI, *, cors: bool) -> None:
+def _add_control_plane_auth(app: FastAPI, *, cors: bool, catalog: CatalogManager) -> None:
     """Under a control plane: a context token on every ``/api`` call (``?token=`` on the
     load-progress stream, which cannot carry a header), from this deployment's tenant,
-    and only the transformation project the control-plane project opens here."""
+    only the transformation project the control-plane project opens here, and once that
+    exists, only the sources, targets and catalogs it sees."""
     tenant = os.environ.get("R2G_TENANT", "").strip()
     if not tenant:
         # Without it every tenant's context would get in, sharing one catalog.
@@ -218,6 +314,15 @@ def _add_control_plane_auth(app: FastAPI, *, cors: bool) -> None:
         if m and m.group(1) != project.opens:  # scope['path'] is already decoded
             # Another project is not visible here, the way a foreign one is not found.
             return JSONResponse({"detail": "Project not found"}, status_code=404)
+        s = _SHARED_ROUTE.match(path)
+        if s:
+            # P14.16: any name the project does not see is not found, whether or not the
+            # tenant has it, so a route added later is limited too; a context that opens
+            # no project sees none.
+            seen = await run_in_threadpool(_what_it_sees, catalog, project.opens)
+            if s.group(2) not in seen[s.group(1)]:
+                kind_name = s.group(1)[:-1].capitalize()
+                return JSONResponse({"detail": f"{kind_name} not found"}, status_code=404)
         kind, why = governing.classify(request.method, path)
         if kind == "refused":  # P14.12: not governed, so not available here
             return JSONResponse({"detail": why}, status_code=403)
@@ -252,20 +357,58 @@ def create_app(
             allow_headers=["*"],
         )
 
+    catalog = CatalogManager(catalog_dir)
+
     # ── Under a control plane, its context token is the only credential. ──
     governed = control_plane.mode()
     app.state.control_plane = governed
     if governed:
-        _add_control_plane_auth(app, cors=bool(cors_origins))
+        _add_control_plane_auth(app, cors=bool(cors_origins), catalog=catalog)
 
     # ── Otherwise, optional Bearer-token auth. ──
     token = (api_token or os.environ.get("R2G_API_TOKEN") or "").strip()
-    loopback = host in _LOOPBACK_HOSTS
+    loopback = host in LOOPBACK_HOSTS
     require_auth = not governed and (bool(token) or not loopback)
     if require_auth and not token:
         token = secrets.token_urlsafe(32)
     app.state.api_token = token
     app.state.api_auth_required = require_auth
+
+    if loopback and not require_auth and not governed:
+        # An open Studio trusts that only this machine can reach it. A web page can
+        # rebind its own host name to 127.0.0.1 and then call the API same-origin, so the
+        # open Studio answers only requests addressed to a local name. A token, or a
+        # control plane's context, already stops such a page, so neither needs this, and
+        # a reverse proxy in front of them keeps working.
+        allowed = _LOCAL_HOST_NAMES | {
+            h.strip().lower()
+            for h in os.environ.get("R2G_ALLOWED_HOSTS", "").split(",") if h.strip()
+        }
+
+        @app.middleware("http")
+        async def _local_host_only(request: Request, call_next):
+            if _host_name(request.headers.get("host", "")) not in allowed:
+                return JSONResponse(
+                    {"detail": "This Studio answers only requests addressed to localhost; "
+                               "set R2G_ALLOWED_HOSTS to add another name"},
+                    status_code=400,
+                )
+            # Nor does a page on another site get to change anything: a browser names the
+            # page a request comes from, and a form or a script elsewhere can still send
+            # a request to localhost without being able to read the answer.
+            # Its own pages are same-origin: the Origin names the scheme, host and port
+            # the request was sent to. Another local app (a dev server, a notebook) is not,
+            # unless R2G_CORS_ORIGINS lets it in.
+            origin = request.headers.get("origin")
+            if (origin is not None and request.method not in ("GET", "HEAD", "OPTIONS")
+                    and _origin_parts(origin) != (request.url.scheme,
+                                                  request.headers.get("host", "").strip().lower())
+                    and origin.strip() not in cors_origins):
+                return JSONResponse(
+                    {"detail": "This Studio accepts changes only from its own pages"},
+                    status_code=403,
+                )
+            return await call_next(request)
 
     if require_auth:
         @app.middleware("http")
@@ -281,7 +424,6 @@ def create_app(
                     return JSONResponse({"detail": "Unauthorized"}, status_code=401)
             return await call_next(request)
 
-    catalog = CatalogManager(catalog_dir)
     # Mapping files for API-created projects are confined here, never to a
     # client-supplied path (prevents path traversal / arbitrary file writes).
     _projects_root = catalog.dir.expanduser() / "projects"
@@ -317,29 +459,119 @@ def create_app(
         entry = _running_loads.get(load_id)
         return entry if entry is not None and entry.get("project") == name else None
 
+    def _target_at(endpoint: str, database: str) -> Any:
+        """The registered target at ``endpoint`` and ``database``, if any."""
+        for _tgt in catalog.list_targets():
+            if (_tgt.endpoint.rstrip("/") == (endpoint or "").rstrip("/")
+                    and _tgt.database == database):
+                return _tgt
+        return None
+
     def _resolve_target(project: Any) -> tuple[str, str, str, str]:
         """Resolve (endpoint, database, username, password) for a project's target.
 
         Prefers an explicitly linked target, then a target matching the project's
-        endpoint+database, falling back to the project fields + env credentials.
+        endpoint+database. Outside a control plane it falls back to the project fields +
+        the server's env credentials, which are the local user's own. Under one it never
+        does: a request does not get to send the server's credentials anywhere, so a
+        project with no registered target cannot write.
         """
-        target = None
-        target_name = getattr(project, "target_name", None)
-        if target_name:
-            target = catalog.get_target(target_name)
-        if target is None:
-            for _tgt in catalog.list_targets():
-                if _tgt.endpoint == project.arango_endpoint and _tgt.database == project.arango_database:
-                    target = _tgt
-                    break
+        target = _project_target(catalog, project)
+        if governed and target is not None and target.project not in (None, project.name):
+            raise HTTPException(status_code=403, detail=(
+                "Not available under the control plane: the target this project writes "
+                "to is registered for another project"))
         if target is not None:
             return target.endpoint, target.database, target.username, target.password
+        if governed:
+            raise HTTPException(status_code=403, detail=(
+                "Not available under the control plane: this project writes to no "
+                "registered target, and the server's own credentials are not used for it"))
         return (
             project.arango_endpoint,
             project.arango_database,
             os.environ.get("ARANGO_USER", "root"),
             os.environ.get("ARANGO_PASSWORD", ""),
         )
+
+    def _snapshot_for_project(project: Any) -> Any:
+        """Return the exact source snapshot a project was reviewed against."""
+        snapshot_id = str(getattr(project, "schema_snapshot_id", "") or "")
+        if not snapshot_id:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Project is not pinned to a source snapshot; rebase it to "
+                    "the latest snapshot before continuing"
+                ),
+            )
+        snapshot = catalog.get_snapshot(snapshot_id)
+        if snapshot is None or snapshot.source_name != project.source_name:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Pinned snapshot '{snapshot_id}' is unavailable or does not "
+                    f"belong to source '{project.source_name}'"
+                ),
+            )
+        return snapshot
+
+    def _refuse_a_target_not_free(target: Any, name: str) -> None:
+        """Under a control plane, a project is not created on a target registered for
+        another project (``r2g target add --project``), nor on one another project is
+        bound to (P14.18)."""
+        if not _target_free_for(catalog, target, name):
+            raise HTTPException(status_code=403, detail=(
+                "Not available under the control plane: that target is not "
+                "available to this project"))
+
+    def _refuse_a_looser_gate(allow_sensitive: bool, threshold: str) -> None:
+        """Under a control plane the sensitive-field gate may be made stricter, never
+        turned off or loosened (P14.18): it is the control plane's, not the request's."""
+        from r2g.classification import sensitivity_rank
+        from r2g.governance import DEFAULT_THRESHOLD
+
+        if allow_sensitive or sensitivity_rank(threshold) > sensitivity_rank(DEFAULT_THRESHOLD):
+            raise HTTPException(status_code=403, detail=(
+                "Not available under the control plane: the sensitive-field gate "
+                f"excludes fields at '{DEFAULT_THRESHOLD}' or above, and a load may "
+                "make it stricter but not looser"))
+
+    def _refuse_sensitive_keys(config: MappingConfig, snap: Any, threshold: str,
+                               include: list[str] | None = None,
+                               exclude: list[str] | None = None) -> None:
+        """Under a control plane, refuse a load or migration that would write a sensitive
+        column into a document or edge key (P14.18): keys are built from the row's
+        values, so the gate, which removes properties, cannot keep them out."""
+        from r2g.governance import key_exposures, key_remedies
+
+        found = key_exposures(config, snap.schema_data, threshold=threshold,
+                              include=include, exclude=exclude)
+        if found:
+            named = ", ".join(sorted({f"{e.source_table}.{e.column} ({e.level}, in the keys "
+                                      f"of {e.collection})" for e in found}))
+            source = catalog.get_source(snap.source_name)
+            remedies = key_remedies(found, snap.schema_data, threshold=threshold,
+                                    source_name=snap.source_name,
+                                    source_type=source.source_type if source else None)
+            raise HTTPException(status_code=403, detail=(
+                "Not available under the control plane: these sensitive columns would be "
+                f"written into document or edge keys, which the gate cannot remove: {named}. "
+                + " ".join(remedies)))
+
+    def _gated_for_migration(config: MappingConfig, snap: Any, name: str,
+                             allow_sensitive: bool, threshold: str) -> MappingConfig:
+        """The saved mapping as a migration writes it: gated as a load is (Phase 9b).
+        A load records its mapping gated, so the two compare only once both are."""
+        from r2g.governance import apply_sensitivity_gate, build_entitlement_report
+
+        gated, _ = apply_sensitivity_gate(
+            config,
+            build_entitlement_report(config, snap.schema_data, threshold=threshold,
+                                     project=name),
+            allow_sensitive=allow_sensitive,
+        )
+        return gated
 
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -567,6 +799,7 @@ def create_app(
                 mapping_config_path=str(mapping_path),
                 arango_endpoint=target.endpoint,
                 arango_database=target.database,
+                arango_username=target.username,
                 mapping_name="Snowflake Customer 360",
                 mapping_description=(
                     "Synthetic account health graph with reviewed, non-enforced Snowflake keys."
@@ -590,6 +823,7 @@ def create_app(
             target_name=target.name,
             arango_endpoint=target.endpoint,
             arango_database=target.database,
+            arango_username=target.username,
         )
         try:
             existing = (
@@ -691,9 +925,15 @@ def create_app(
 
     # ── Source endpoints ──────────────────────────────────────────────
 
+    def _seen(request: Request) -> dict[str, set[str]] | None:
+        """What the open project sees under a control plane (P14.16); ``None`` for all."""
+        return _what_it_sees(catalog, request.state.cp_project.opens) if governed else None
+
     @app.get("/api/sources")
-    async def list_sources():
+    async def list_sources(request: Request):
         sources = catalog.list_sources()
+        if (seen := _seen(request)) is not None:
+            sources = [s for s in sources if s.name in seen["sources"]]
         return [_redact_source(s.model_dump()) for s in sources]
 
     @app.post("/api/sources", status_code=201)
@@ -829,7 +1069,8 @@ def create_app(
         }
 
     @app.post("/api/shared-keys/infer")
-    async def infer_shared_keys_endpoint(body: InferSharedKeysRequest | None = None):
+    async def infer_shared_keys_endpoint(request: Request,
+                                         body: InferSharedKeysRequest | None = None):
         """Propose cross-source shared-key relationships (PRD P6.7).
 
         Unlike ``/api/sources/{name}/infer-fks`` this is *not* source-scoped:
@@ -844,12 +1085,18 @@ def create_app(
         from r2g.xsk import SharedKeyOptions, infer_shared_keys
 
         req = body or InferSharedKeysRequest()
-        wanted = req.sources if req.sources else [s.name for s in catalog.list_sources()]
+        # P14.16: under a control plane, only the sources the open project sees; another
+        # is skipped as one the tenant does not have.
+        seen = _seen(request)
+        everything = ([s.name for s in catalog.list_sources()] if seen is None
+                      else sorted(seen["sources"]))
+        wanted = req.sources if req.sources else everything
 
         schemas: dict[str, Any] = {}
         skipped: list[dict[str, str]] = []
         for source_name in wanted:
-            source = catalog.get_source(source_name)
+            source = (catalog.get_source(source_name)
+                      if seen is None or source_name in seen["sources"] else None)
             if source is None:
                 skipped.append({"source": source_name, "reason": "not found in catalog"})
                 continue
@@ -1030,6 +1277,174 @@ def create_app(
             logger.warning("preview_table_failed", source=name, table=table, error=str(e))
             raise HTTPException(status_code=500, detail="Failed to preview table data")
 
+    @app.put("/api/sources/{name}/key-overlay")
+    async def set_source_key_overlay(name: str, body: KeyOverlayRequest):
+        """Attach an explicitly reviewed RSA key overlay to a source."""
+        source = catalog.get_source(name)
+        if source is None:
+            raise HTTPException(status_code=404, detail=f"Source '{name}' not found")
+        description = str(body.overlay.get("description") or "")
+        if description.lstrip().upper().startswith("DRAFT") and not body.reviewed:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This key overlay is still marked DRAFT. Review it and "
+                    "explicitly confirm the decision before attaching it."
+                ),
+            )
+        snap = catalog.get_latest_snapshot(name)
+        if snap is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Snapshot the source before validating a key overlay",
+            )
+        try:
+            from relational_schema_analyzer import apply_key_overlay, overlay_summary
+
+            overlaid = apply_key_overlay(snap.schema_data, body.overlay)
+            summary = overlay_summary(overlaid)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid key overlay: {_safe_detail(exc)}",
+            )
+        digest = hashlib.sha256(
+            json.dumps(
+                body.overlay,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        catalog.update_source(
+            name,
+            key_overlay=body.overlay,
+            key_overlay_source=f"studio:sha256:{digest}",
+        )
+        return {
+            "source": name,
+            "fingerprint": f"sha256:{digest}",
+            "summary": summary,
+            "next": "Snapshot the source again to apply the reviewed keys",
+        }
+
+    @app.post("/api/sources/{name}/key-overlay-file")
+    async def upload_source_key_overlay(
+        name: str,
+        overlay_file: UploadFile = File(...),
+        reviewed: bool = Form(False),
+    ):
+        raw = await overlay_file.read(5 * 1024 * 1024 + 1)
+        if len(raw) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Key overlay file is too large")
+        try:
+            overlay = yaml.safe_load(raw.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid JSON/YAML: {exc}")
+        if not isinstance(overlay, dict):
+            raise HTTPException(status_code=422, detail="Key overlay must be an object")
+        return await set_source_key_overlay(
+            name,
+            KeyOverlayRequest(overlay=overlay, reviewed=reviewed),
+        )
+
+    # ── Curated ontology endpoints ───────────────────────────────────
+
+    async def _uploaded(upload: UploadFile) -> UploadedOntology:
+        content = await upload.read(MAX_ONTOLOGY_FILE_BYTES + 1)
+        if len(content) > MAX_ONTOLOGY_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Ontology file '{upload.filename}' is too large",
+            )
+        return UploadedOntology(upload.filename or "ontology.rdf", content)
+
+    @app.get("/api/ontologies")
+    async def list_ontologies():
+        return [ontology.model_dump(mode="json") for ontology in catalog.list_ontologies()]
+
+    @app.post("/api/ontologies/import", status_code=201)
+    async def import_ontology(
+        name: str = Form(...),
+        root: UploadFile = File(...),
+        imports: list[UploadFile] = File(default=[]),
+        equivalent_root: UploadFile | None = File(default=None),
+        equivalent_imports: list[UploadFile] = File(default=[]),
+    ):
+        try:
+            imported = await _uploaded(root)
+            local_imports = [await _uploaded(upload) for upload in imports]
+            alternate = (
+                await _uploaded(equivalent_root)
+                if equivalent_root is not None
+                else None
+            )
+            alternate_imports = [
+                await _uploaded(upload) for upload in equivalent_imports
+            ]
+            result = await run_in_threadpool(
+                import_ontology_bundle,
+                catalog,
+                name=name,
+                root=imported,
+                imports=local_imports,
+                equivalent_root=alternate,
+                equivalent_imports=alternate_imports,
+            )
+            return result.record.model_dump(mode="json")
+        except OntologyImportError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.delete("/api/ontologies/{ontology_id}")
+    async def delete_ontology(ontology_id: str):
+        try:
+            removed = remove_ontology_bundle(catalog, ontology_id)
+        except OntologyDependencyError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "projects": exc.projects},
+            )
+        if not removed:
+            raise HTTPException(
+                status_code=404, detail=f"Ontology '{ontology_id}' not found"
+            )
+        return {"removed": True, "id": ontology_id}
+
+    @app.post("/api/ontologies/{ontology_id}/reconcile")
+    async def reconcile_ontology(
+        ontology_id: str,
+        body: OntologyReconcileRequest,
+    ):
+        source = catalog.get_source(body.source_name)
+        if source is None:
+            raise HTTPException(
+                status_code=404, detail=f"Source '{body.source_name}' not found"
+            )
+        snap = (
+            catalog.get_snapshot(body.snapshot_id)
+            if body.snapshot_id
+            else catalog.get_latest_snapshot(body.source_name)
+        )
+        if snap is None or snap.source_name != body.source_name:
+            raise HTTPException(status_code=404, detail="Source snapshot not found")
+        try:
+            bundle = load_normalized_ontology(catalog, ontology_id)
+            mapping, report = compile_ontology_mapping(
+                bundle,
+                snap.schema_data,
+                source_schema=snap.pg_schema,
+                ontology_id=ontology_id,
+                snapshot_id=snap.id,
+            )
+        except OntologyImportError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {
+            "mapping": mapping.model_dump(),
+            "report": report.model_dump(),
+            "executable": report.executable,
+            "snapshot_id": snap.id,
+        }
+
     # ── Project endpoints ─────────────────────────────────────────────
 
     @app.get("/api/projects")
@@ -1047,6 +1462,80 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
         return project.model_dump()
 
+    @app.post("/api/projects/{name}/rebase-snapshot")
+    async def rebase_project_snapshot(
+        name: str,
+        body: ProjectRebaseRequest,
+        request: Request,
+        background: BackgroundTasks,
+    ):
+        """Preview or apply an explicit move to the source's latest snapshot."""
+        project = catalog.get_project(name)
+        if project is None:
+            raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
+        latest = catalog.get_latest_snapshot(project.source_name)
+        if latest is None:
+            raise HTTPException(status_code=409, detail="No source snapshot is available")
+        if project.ontology_id:
+            try:
+                bundle = load_normalized_ontology(catalog, project.ontology_id)
+                _mapping, report = compile_ontology_mapping(
+                    bundle,
+                    latest.schema_data,
+                    source_schema=latest.pg_schema,
+                    ontology_id=project.ontology_id,
+                    snapshot_id=latest.id,
+                )
+            except OntologyImportError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            issues: Any = report.model_dump()
+            valid = report.executable
+        else:
+            try:
+                mapping = ConfigManager.load_config(project.mapping_config_path)
+                validation = validate_config(latest.schema_data, mapping)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=_safe_detail(exc))
+            issues = validation
+            valid = not validation
+        if body.apply:
+            if not valid:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": "The latest snapshot does not reconcile",
+                        "issues": issues,
+                    },
+                )
+            detail = governing.Item("project", (None,), ("schema_snapshot_id",))
+            governed_change = (
+                await _govern(
+                    request,
+                    name,
+                    "transformation.update",
+                    [detail],
+                )
+                if governed
+                else None
+            )
+            project = catalog.update_project(
+                name,
+                schema_snapshot_id=latest.id,
+                loaded_mapping=None,
+                loaded_at=None,
+            )
+            if governed_change is not None:
+                governed_change.record(detail, background=background)
+        return {
+            "project": name,
+            "current_snapshot_id": project.schema_snapshot_id,
+            "latest_snapshot_id": latest.id,
+            "valid": valid,
+            "issues": issues,
+            "applied": body.apply,
+            "approval_invalidated": bool(body.apply),
+        }
+
     @app.post("/api/projects", status_code=201)
     async def create_project(body: ProjectCreateRequest, request: Request,
                              background: BackgroundTasks):
@@ -1055,6 +1544,24 @@ def create_app(
             validate_project_name(body.name)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        # The target the project writes to. Named, it must exist. Under a control plane
+        # it must be registered (an administrator adds targets) and not be another
+        # project's: the target is bound here, at creation, and no request changes it.
+        bound = None
+        if body.target_name:
+            bound = catalog.get_target(body.target_name)
+            if bound is None:
+                raise HTTPException(status_code=400,
+                                    detail=f"Target '{body.target_name}' not found")
+        elif governed:
+            bound = _target_at(body.arango_endpoint, body.arango_database)
+        if governed:
+            if bound is None:
+                raise HTTPException(status_code=403, detail=(
+                    "Not available under the control plane: a project writes only to a "
+                    "target an administrator registered, and none is registered at that "
+                    "endpoint and database"))
+            _refuse_a_target_not_free(bound, body.name)
         # The mapping file is always confined to <catalog>/projects/<name>/.
         # If the client passed a path to an existing, parseable mapping, import
         # its contents into the safe location (read-only); otherwise start empty.
@@ -1081,6 +1588,47 @@ def create_app(
                 seed = ConfigManager.load_config(safe_path)
             except Exception:
                 seed = MappingConfig()
+        reconciliation = None
+        selected_snapshot_id = body.schema_snapshot_id
+        if body.ontology_id:
+            if not body.target_name:
+                raise HTTPException(
+                    status_code=400,
+                    detail="A registered ArangoDB target is required for an ontology project",
+                )
+            snapshot = (
+                catalog.get_snapshot(body.schema_snapshot_id)
+                if body.schema_snapshot_id
+                else catalog.get_latest_snapshot(body.source_name)
+            )
+            if snapshot is None or snapshot.source_name != body.source_name:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A snapshot of the selected source is required",
+                )
+            selected_snapshot_id = snapshot.id
+            try:
+                bundle = load_normalized_ontology(catalog, body.ontology_id)
+                seed, reconciliation = compile_ontology_mapping(
+                    bundle,
+                    snapshot.schema_data,
+                    source_schema=snapshot.pg_schema,
+                    ontology_id=body.ontology_id,
+                    snapshot_id=snapshot.id,
+                )
+            except OntologyImportError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            if not reconciliation.executable:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": (
+                            "The ontology does not reconcile with the selected "
+                            "source snapshot"
+                        ),
+                        "report": reconciliation.model_dump(),
+                    },
+                )
         details = governing.Item("project", (None,), ("added",))
         g = seeded = None
         seed_items: list[Any] = []
@@ -1091,23 +1639,44 @@ def create_app(
             seed_items = save_changes(None, seed)
             if seed_items:
                 seeded = await _govern(request, body.name, "mapping.update", seed_items)
+        if governed and bound is not None:
+            # Again, with no await between it and the binding: another creation may
+            # have bound the target while this one waited for the control plane.
+            _refuse_a_target_not_free(bound, body.name)
         try:
             project = catalog.create_project(
                 name=body.name,
                 source_name=body.source_name,
                 mapping_config_path=str(safe_path),
-                arango_endpoint=body.arango_endpoint,
-                arango_database=body.arango_database,
+                arango_endpoint=bound.endpoint if bound else body.arango_endpoint,
+                arango_database=bound.database if bound else body.arango_database,
                 mapping_name=body.mapping_name,
                 mapping_description=body.mapping_description,
+                target_name=body.target_name,
+                ontology_id=body.ontology_id,
+                schema_snapshot_id=selected_snapshot_id,
             )
+            if bound is not None:
+                project = catalog.update_project(body.name, target_name=bound.name)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        if not safe_path.exists():
+        if body.ontology_id or not safe_path.exists():
             try:
                 ConfigManager.save_config(seed, str(safe_path))
             except Exception as e:
                 raise HTTPException(status_code=500, detail=_safe_detail(e))
+        if reconciliation is not None:
+            report_path = safe_path.parent / "ontology-reconciliation.json"
+            report_path.write_text(
+                json.dumps(
+                    reconciliation.model_dump(),
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
         if g is not None:
             g.record(details, background=background)
         if seeded is not None:
@@ -1126,6 +1695,27 @@ def create_app(
         fields = {k: v for k, v in body.model_dump(exclude_none=True).items()}
         if not fields:
             raise HTTPException(status_code=400, detail="No updatable fields provided")
+        if governed and "target_name" in fields:
+            raise HTTPException(status_code=403, detail=(
+                "Not available under the control plane: a project's target is set when "
+                "the project is created; an administrator changes it"))
+        if "target_name" in fields:
+            target = catalog.get_target(fields["target_name"])
+            if target is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Target '{fields['target_name']}' not found",
+                )
+            if target.database.lower() == "_system":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Projects require a dedicated target database, not '_system'",
+                )
+            fields.update(
+                arango_endpoint=target.endpoint,
+                arango_database=target.database,
+                arango_username=target.username,
+            )
         details = governing.Item("project", (None,), tuple(sorted(fields)))
         g = await _govern(request, name, "transformation.update", [details]) \
             if governed else None
@@ -1241,11 +1831,7 @@ def create_app(
             raise HTTPException(
                 status_code=404, detail=f"Project '{name}' not found"
             )
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(
-                status_code=400, detail="No schema snapshot available"
-            )
+        snap = _snapshot_for_project(project)
         try:
             if body.mapping is None:
                 config = ConfigManager.load_config(
@@ -1361,9 +1947,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             config = ConfigManager.load_config(project.mapping_config_path)
             issues = validate_config(snap.schema_data, config)
@@ -1380,9 +1964,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             draft_config = MappingConfig.model_validate(body)
             issues = validate_config(snap.schema_data, draft_config)
@@ -1397,9 +1979,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             from r2g.mapping_diff import diff_mappings
 
@@ -1411,7 +1991,8 @@ def create_app(
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.get("/api/projects/{name}/migration-plan")
-    async def migration_plan(name: str):
+    async def migration_plan(name: str, allow_sensitive: bool = False,
+                             sensitivity_threshold: str = "confidential"):
         """Diff the *live* database state (last loaded mapping) against the
         current saved mapping, returning the change-management plan.
 
@@ -1421,9 +2002,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
 
         loaded = getattr(project, "loaded_mapping", None)
         if not loaded:
@@ -1431,9 +2010,14 @@ def create_app(
 
         from r2g.mapping_diff import diff_mappings
 
+        if governed:
+            _refuse_a_looser_gate(allow_sensitive, sensitivity_threshold)
         try:
             old_config = MappingConfig.model_validate(loaded)
-            new_config = ConfigManager.load_config(project.mapping_config_path)
+            # Gated as the migration it plans would be, so it plans what that does.
+            new_config = _gated_for_migration(
+                ConfigManager.load_config(project.mapping_config_path), snap, name,
+                allow_sensitive, sensitivity_threshold)
             plan = diff_mappings(old_config, new_config, snap.schema_data)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
@@ -1451,9 +2035,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         loaded = getattr(project, "loaded_mapping", None)
         if not loaded:
             raise HTTPException(
@@ -1464,15 +2046,38 @@ def create_app(
         from r2g.mapping_diff import diff_mappings
         from r2g.selective_reload import SelectiveReloader
 
+        if governed:
+            _resolve_target(project)  # refuses a project bound to no registered target
+            _refuse_a_looser_gate(body.allow_sensitive, body.sensitivity_threshold)
         old_config = MappingConfig.model_validate(loaded)
         new_config = ConfigManager.load_config(project.mapping_config_path)
+        # Checked as a load checks it: an expression that cannot be evaluated here would
+        # otherwise be sent to ArangoDB as AQL, unchecked by the gate or the policy.
+        issues = validate_config(snap.schema_data, new_config)
+        if issues:
+            raise HTTPException(status_code=400, detail={"validation_errors": issues})
+        # The same gate as a load: what was loaded is the gated mapping, so the saved one
+        # is gated before the two are compared. Otherwise every gated field reads as a
+        # change, and the reload would write it.
+        new_config = _gated_for_migration(new_config, snap, name, body.allow_sensitive,
+                                          body.sensitivity_threshold)
         plan = diff_mappings(old_config, new_config, snap.schema_data)
         if not plan.actions:
             return {"migrated": True, "report": {"actions_executed": [], "actions_skipped": [], "errors": []}}
         g, written = None, []
         if governed:  # P14.10: every collection it writes, on what that collection holds
-            from r2g.mapping_changes import migration_items
+            from r2g.mapping_changes import migration_items, migration_reload_tables
 
+            # Renames and property updates do not rebuild keys.  Reloads do, so check
+            # exactly the source tables in the migration's established write set.
+            reload_tables = migration_reload_tables(plan.actions, new_config)
+            if not body.dry_run and reload_tables:
+                _refuse_sensitive_keys(
+                    new_config,
+                    snap,
+                    body.sensitivity_threshold,
+                    include=sorted(reload_tables),
+                )
             written = migration_items(plan.actions, old_config, new_config)
             g = await _govern(request, name, "data.migrate", written)
 
@@ -1536,9 +2141,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot")
+        snap = _snapshot_for_project(project)
         try:
             from r2g.generators.visualizer import MappingVisualizer
 
@@ -1598,9 +2201,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             config = ConfigManager.load_config(project.mapping_config_path)
         except Exception as e:
@@ -1638,9 +2239,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             config = ConfigManager.load_config(project.mapping_config_path)
         except Exception as e:
@@ -1728,9 +2327,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             current = ConfigManager.load_config(project.mapping_config_path)
         except Exception as e:
@@ -1909,9 +2506,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
         try:
             current = ConfigManager.load_config(project.mapping_config_path)
         except Exception as e:
@@ -1945,9 +2540,7 @@ def create_app(
         if source is None:
             raise HTTPException(status_code=400, detail=f"Source '{project.source_name}' not found")
 
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot available")
+        snap = _snapshot_for_project(project)
 
         try:
             config = ConfigManager.load_config(project.mapping_config_path)
@@ -1962,9 +2555,20 @@ def create_app(
         if governed:  # P14.10: every table and relationship it writes, on its class
             from r2g.mapping_changes import graph_items, load_collections, load_items
 
+            _resolve_target(project)  # refuses a project bound to no registered target
+
             if body.emit_governance:
                 raise HTTPException(status_code=403, detail=governing.classify(
                     "POST", f"/api/projects/{name}/governance/emit")[1])
+            _refuse_a_looser_gate(body.allow_sensitive, body.sensitivity_threshold)
+            if not body.dry_run:
+                _refuse_sensitive_keys(
+                    config,
+                    snap,
+                    body.sensitivity_threshold,
+                    body.include_tables,
+                    body.exclude_tables,
+                )
             written = load_items(config, body.include_tables, body.exclude_tables,
                                  drop=body.drop_collections)
             if not body.dry_run:  # it ends by declaring the named graph: checked if it changes
@@ -2217,9 +2821,7 @@ def create_app(
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        snap = catalog.get_latest_snapshot(project.source_name)
-        if snap is None:
-            raise HTTPException(status_code=400, detail="No schema snapshot")
+        snap = _snapshot_for_project(project)
         config = ConfigManager.generate_default_config(snap.schema_data, source_schema=snap.pg_schema)
         return config.model_dump()
 
@@ -2240,22 +2842,25 @@ def create_app(
             config = ConfigManager.load_config(project.mapping_config_path)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
-        snap = catalog.get_latest_snapshot(project.source_name)
+        snap = _snapshot_for_project(project)
         convention = NamingConvention(
             collections=body.collections,
             properties=body.properties,
             edges=body.edges,
         )
         new_config = apply_naming_convention(
-            config, convention, snap.schema_data if snap else None
+            config, convention, snap.schema_data
         )
         return new_config.model_dump()
 
     # ── Target endpoints ───────────────────────────────────────────────
 
     @app.get("/api/targets")
-    async def list_targets():
-        return [_redact_target(t.model_dump()) for t in catalog.list_targets()]
+    async def list_targets(request: Request):
+        targets = catalog.list_targets()
+        if (seen := _seen(request)) is not None:
+            targets = [t for t in targets if t.name in seen["targets"]]
+        return [_redact_target(t.model_dump()) for t in targets]
 
     @app.post("/api/targets", status_code=201)
     async def add_target(body: TargetCreateRequest):
@@ -2319,8 +2924,11 @@ def create_app(
         )
 
     @app.get("/api/catalogs")
-    async def list_catalogs():
-        return [_redact_catalog(c.model_dump()) for c in catalog.list_catalogs()]
+    async def list_catalogs(request: Request):
+        catalogs = catalog.list_catalogs()
+        if (seen := _seen(request)) is not None:
+            catalogs = [c for c in catalogs if c.name in seen["catalogs"]]
+        return [_redact_catalog(c.model_dump()) for c in catalogs]
 
     @app.post("/api/catalogs", status_code=201)
     async def add_catalog(body: CatalogCreateRequest):
@@ -2403,6 +3011,20 @@ class SourceCreateRequest(BaseModel):
     source_params: dict[str, Any] = {}
 
 
+class KeyOverlayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    overlay: dict[str, Any]
+    reviewed: bool = False
+
+
+class OntologyReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_name: str
+    snapshot_id: str | None = None
+
+
 class DemoPresetInstallRequest(BaseModel):
     target_name: str | None = None
 
@@ -2417,6 +3039,14 @@ class ProjectCreateRequest(BaseModel):
     arango_database: str = "_system"
     mapping_name: str = ""
     mapping_description: str = ""
+    #: A registered target to write to; its endpoint and database replace the two above.
+    target_name: str | None = None
+    ontology_id: str | None = None
+    schema_snapshot_id: str | None = None
+
+
+class ProjectRebaseRequest(BaseModel):
+    apply: bool = False
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -2518,6 +3148,10 @@ class MigrateRequest(BaseModel):
     """Parameters for POST /api/projects/{name}/migrate (in-place migration)."""
 
     dry_run: bool = False
+    # The same sensitive-field gate as a load (Phase 9b): what a migration reloads is
+    # gated as a load would be. Under a control plane it may only be made stricter.
+    allow_sensitive: bool = False
+    sensitivity_threshold: str = "confidential"
 
 
 class NamingConventionRequest(BaseModel):

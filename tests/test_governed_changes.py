@@ -31,6 +31,7 @@ from r2g.mapping_changes import (
     load_collections,
     load_items,
     migration_items,
+    migration_reload_tables,
     save_changes,
     written_by,
 )
@@ -130,7 +131,11 @@ SCHEMA = Schema(tables={
 @pytest.fixture
 def studio(cp: Library, tmp_path: Path) -> TestClient:
     catalog = CatalogManager(tmp_path)
-    catalog.add_source("library-csv", "csv", str(tmp_path))
+    # The project's own catalog and target (P14.16), so a refusal below is the refusal,
+    # not "not found".
+    catalog.add_catalog("c", "openmetadata", "http://om.test")
+    catalog.add_source("library-csv", "csv", str(tmp_path), catalog_name="c")
+    catalog.add_target("t", endpoint="http://db.test:8529", database="library")
     catalog.create_snapshot("library-csv", SCHEMA)
     path = tmp_path / "projects" / "library-catalog" / "mapping.yaml"
     path.parent.mkdir(parents=True)
@@ -167,10 +172,12 @@ def test_every_change_route_is_governed_read_or_refused_as_the_prd_lists(cp, tmp
             kind, why = governed.classify(method, path)
             kinds[kind].append(f"{method} {route.path}")
             assert (why is not None) == (kind == "refused")
-    assert [len(kinds[k]) for k in ("governed", "read", "refused")] == [5, 14, 11], kinds
+    assert [len(kinds[k]) for k in ("governed", "read", "refused")] == [6, 15, 15], kinds
     assert sorted(kinds["governed"]) == [
         "PATCH /api/projects/{name}", "POST /api/projects", "POST /api/projects/{name}/load",
-        "POST /api/projects/{name}/migrate", "PUT /api/projects/{name}/mapping"]
+        "POST /api/projects/{name}/migrate",
+        "POST /api/projects/{name}/rebase-snapshot",
+        "PUT /api/projects/{name}/mapping"]
 
 
 def test_the_only_read_refused_is_the_one_returning_a_sources_rows(cp, tmp_path):
@@ -474,6 +481,13 @@ def test_what_a_load_writes():
     assert len(load_items(mapping(), exclude=["loans"])) == 4
 
 
+def test_an_empty_include_list_governs_every_table():
+    """The pipeline reads an empty include list as every table, so the policy is asked
+    about every table; before, it was asked about none while every table was loaded."""
+    assert load_items(mapping(), include=[]) == load_items(mapping())
+    assert load_collections(mapping(), include=[]) == load_collections(mapping())
+
+
 def test_a_load_is_refused_whole_if_one_collection_is(studio, cp, no_database, tmp_path):
     r = studio.post("/api/projects/library-catalog/load", headers=as_(ANALYST),
                     json={"include_tables": ["authors", "books"]})
@@ -513,10 +527,94 @@ def test_a_migration_is_checked_on_what_each_collection_holds():
     actions = [ReloadAction(action_type="rename_collection", collection="books", reason="r"),
                ReloadAction(action_type="reload_edge", collection="wrote", reason="r"),
                ReloadAction(action_type="rebuild_graph", collection="", reason="r")]
+    actions[0].params.update(old_name="books", new_name="volumes")
     assert [(i.where, i.terms, i.what) for i in migration_items(actions, old, new)] == [
         ("graph", (PROJECT_WIDE,), ("rebuild_graph",)),
         ("collections/books", (BOOK,), ("rename_collection",)),
-        ("collections/wrote", (BOOK,), ("reload_edge",))]
+        ("collections/wrote", (BOOK,), ("reload_edge",)),
+        # The rename, checked under the new name too; and the reload of its table, which
+        # writes there (#124).
+        ("collections/volumes", (BOOK,), ("rename_collection", "load")),
+        ("edges/wrote(books.author_id -> authors.id)", (BOOK,), ("load",))]
+
+
+def test_a_rename_is_checked_on_the_class_the_collection_has_afterwards():
+    """A migration may rename a collection and change its class; it used to be checked
+    on the old class alone."""
+    old = mapping()
+    new = mapping(edited(lambda d: d["collections"]["authors"].update(
+        target_collection="writers", term=BOOK)))
+    rename = ReloadAction(action_type="rename_collection", collection="authors", reason="r",
+                          params={"old_name": "authors", "new_name": "writers"})
+    items = {i.where: i.terms for i in migration_items([rename], old, new)}
+    assert items == {"collections/authors": (AUTHOR,), "collections/writers": (BOOK,)}
+
+
+def test_a_migration_may_not_rename_into_a_class_it_may_not_write(studio, cp, tmp_path):
+    """The analyst may write authors (Author), not books (Book): renaming authors and
+    calling them Book is refused, on the new name."""
+    CatalogManager(tmp_path).set_loaded_mapping("library-catalog", mapping().model_dump())
+    (tmp_path / "projects" / "library-catalog" / "mapping.yaml").write_text(yaml.safe_dump(
+        edited(lambda d: d["collections"]["authors"].update(target_collection="writers",
+                                                            term=BOOK))))
+    r = studio.post("/api/projects/library-catalog/migrate", headers=as_(ANALYST),
+                    json={"dry_run": True})
+    assert r.status_code == 403, r.text
+    assert "collections/writers" in [x["where"] for x in r.json()["detail"]["refused"]]
+
+
+def _sharing_wrote() -> MappingConfig:
+    """Authors also write relationships into the ``wrote`` collection the books use."""
+    return mapping(edited(lambda d: d["edges"].append(
+        {"edge_collection": "wrote", "from_collection": "authors", "to_collection": "members",
+         "from_field": "id", "to_field": "id"})))
+
+
+def test_a_reload_is_checked_on_everything_it_rewrites():
+    """#124: a reload runs the load for its tables, so it rewrites more than the plan
+    names. Reloading a collection drops the relationships starting from it, and so empties
+    an edge collection other tables write to as well."""
+    m = _sharing_wrote()
+    items = {i.where: (i.terms, i.what) for i in migration_items(
+        [ReloadAction(action_type="reload_collection", collection="authors", reason="r")],
+        m, m)}
+    assert items["collections/authors"] == ((AUTHOR,), ("reload_collection", "load", "drop"))
+    assert items["collections/wrote"] == ((BOOK, AUTHOR), ("drop",))
+    edge = migration_items(
+        [ReloadAction(action_type="reload_edge", collection="borrowed_by", reason="r")], m, m)
+    assert [i.where for i in edge] == [
+        "collections/borrowed_by", "collections/loans",
+        "edges/borrowed_by(loans.member_id -> members.id)"]
+    assert migration_reload_tables(
+        [ReloadAction(action_type="reload_collection", collection="authors", reason="r")], m
+    ) == {"authors"}
+    assert migration_reload_tables(
+        [ReloadAction(action_type="reload_edge", collection="wrote", reason="r")], m
+    ) == {"authors", "books"}
+
+
+def test_a_reload_that_finds_no_table_adds_nothing():
+    """An empty include list would mean every table; a reload of none writes nothing."""
+    actions = [ReloadAction(action_type="reload_edge", collection="no_such_edge", reason="r")]
+    items = migration_items(actions, mapping(), mapping())
+    assert [i.where for i in items] == ["collections/no_such_edge"]
+    assert migration_reload_tables(actions, mapping()) == set()
+
+
+def test_a_migration_may_not_empty_a_collection_another_class_writes(studio, cp, tmp_path):
+    """The analyst may write authors, not books. Reloading authors drops the shared
+    ``wrote`` collection, books' relationships with it, so the migration is refused; it
+    used to be checked on authors alone."""
+    CatalogManager(tmp_path).set_loaded_mapping("library-catalog",
+                                                _sharing_wrote().model_dump())
+    shared = _sharing_wrote().model_dump(exclude_none=True)
+    shared["collections"]["authors"]["exclude_fields"] = ["id"]
+    (tmp_path / "projects" / "library-catalog" / "mapping.yaml").write_text(
+        yaml.safe_dump(shared))
+    r = studio.post("/api/projects/library-catalog/migrate", headers=as_(ANALYST),
+                    json={"dry_run": True})
+    assert r.status_code == 403, r.text
+    assert "collections/wrote" in [x["where"] for x in r.json()["detail"]["refused"]]
 
 
 def test_in_the_lpg_layout_the_shared_collections_hold_every_class():
@@ -556,6 +654,7 @@ def test_creating_reads_no_mapping_file_outside_the_tenants_folder(cp, tmp_path)
     other.write_text(yaml.safe_dump(library()))
     catalog_dir = tmp_path / "local"
     CatalogManager(catalog_dir).add_source("library-csv", "csv", str(tmp_path))
+    CatalogManager(catalog_dir).add_target("library-db", database="library")
     client = TestClient(create_app(catalog_dir=str(catalog_dir), host="0.0.0.0"))
     body = {"name": "library-catalog", "source_name": "library-csv",
             "mapping_config_path": str(other), "arango_database": "library"}
@@ -575,6 +674,7 @@ def test_creating_reads_no_mapping_file_outside_the_tenants_folder(cp, tmp_path)
 def test_the_mapping_a_project_starts_with_is_checked_as_a_save(cp, tmp_path):
     catalog_dir = tmp_path / "local"
     CatalogManager(catalog_dir).add_source("library-csv", "csv", str(tmp_path))
+    CatalogManager(catalog_dir).add_target("library-db", database="library")
     (catalog_dir / "seed.yaml").write_text(yaml.safe_dump(library()))
     client = TestClient(create_app(catalog_dir=str(catalog_dir), host="0.0.0.0"))
     body = {"name": "library-catalog", "source_name": "library-csv", "arango_database": "library",
@@ -918,6 +1018,7 @@ def test_creating_reads_no_mapping_from_another_projects_folder(cp, tmp_path):
     catalog_dir = tmp_path / "local"
     catalog = CatalogManager(catalog_dir)
     catalog.add_source("library-csv", "csv", str(tmp_path))
+    catalog.add_target("library-db", database="library")
     other = catalog_dir / "projects" / "payroll" / "mapping.yaml"
     other.parent.mkdir(parents=True)
     other.write_text(yaml.safe_dump(library()))
@@ -989,6 +1090,7 @@ def test_a_suggestion_does_not_send_the_sources_values(studio, monkeypatch):
 def test_a_project_starting_from_a_left_over_mapping_is_checked_on_it(cp, tmp_path):
     catalog_dir = tmp_path / "local"
     CatalogManager(catalog_dir).add_source("library-csv", "csv", str(tmp_path))
+    CatalogManager(catalog_dir).add_target("library-db", database="library")
     left = catalog_dir / "projects" / "library-catalog" / "mapping.yaml"
     left.parent.mkdir(parents=True)
     left.write_text(yaml.safe_dump(library()))  # a project deleted outside the Studio

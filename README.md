@@ -149,8 +149,10 @@ to owner-only `0600` and the command warns. If the writer does not own the direc
 refuses instead. This does not guarantee access in every deployment: that still depends on the
 Studio user's group membership and the volume's permissions.
 
-CSI and R2RML can name the same column differently ([#17](https://github.com/arango-solutions-org/r2g-arango/issues/17)),
-and the view shows where they do. A catalog snapshot does not keep CSI's bitemporal stamps, so a
+`export-r2rml --csi`, which makes R2RML name a collided column as the CSI does
+([#17](https://github.com/arango-solutions-org/r2g-arango/issues/17)), is not available with
+`--project`, so a project's two exports can still name the same column differently, and the view
+shows where they do. A catalog snapshot does not keep CSI's bitemporal stamps, so a
 project export reports them as unavailable.
 Two tables mapped to one collection produce R2RML that R2RML itself does not allow, and the view
 reports that export as malformed instead of merging the tables.
@@ -190,7 +192,7 @@ reports that export as malformed instead of merging the tables.
 - **Environment variable support** -- connection parameters (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`) can be set via environment variables or a `.env` file; CLI flags override env vars when both are provided
 - **Skip existing** -- `stream --skip-existing` skips collections that already contain data, enabling resumption of partial streaming runs without re-importing completed collections
 - **Incremental streaming** -- `stream --since 2026-04-01T00:00:00` filters rows by a timestamp column (auto-detects `updated_at`/`created_at` or use `--since-column`); combine with `--on-duplicate=replace` for basic incremental updates
-- **PK-less table safety** -- tables without a primary key are warned during validation and streaming; documents receive auto-generated keys and edges referencing such tables are flagged
+- **PK-less table keys** -- a table without a primary key is warned during validation and streaming, and each row is keyed by every column in schema order (NULL written as `%null`, keys over 200 characters hashed), so its edges load; identical rows collapse to one document, and so do distinct rows whose values join to the same key (`('x_y', 'z')` and `('x', 'y_z')` with the default `_` separator), as composite primary keys already do. The CSV-direct path (`generate-csv-import`) still gives such a table no edges
 - **CDC (Change Data Capture)** -- near real-time PostgreSQL→ArangoDB sync via logical replication. `PGReplicationListener` manages replication slots, polls `pg_logical_slot_get_changes`, parses output via `test_decoding` (built-in) or `wal2json` plugins. `DeltaTransformer` converts row-level changes to graph mutations (document upserts/deletes + edge recalculation). `CDCHandler` orchestrates event processing with transaction grouping and stats tracking. Configurable conflict resolution policies: `source_wins` (default), `last_write_wins`, `log_and_skip`, `fail`. CLI commands: `cdc-setup`, `cdc-teardown`, `cdc-status`, `cdc-start`
 - **Composite foreign key support** -- multi-column foreign keys are correctly introspected from `pg_catalog`, represented in mappings, and transformed into composite `_key` / `_from` / `_to` values using a configurable separator
 - **Multi-schema support** -- `--pg-schema` option on `ingest-schema`, `dump-tables`, and `stream` commands allows introspection and import from any PostgreSQL schema, not just `public`
@@ -287,6 +289,7 @@ pipx install 'r2g-arango[mysql,ui]'                 # mapping studio against MyS
 pipx install 'r2g-arango[sqlserver,ui]'             # mapping studio against SQL Server
 pipx install 'r2g-arango[postgres,kafka]'           # batch load + Kafka CDC worker
 pipx install 'r2g-arango[snowflake,ui]'             # Snowflake source via the studio
+pipx install 'r2g-arango[snowflake,ui,ontology]'    # + import a curated ontology (OWL/Turtle)
 pipx install 'r2g-arango[clickhouse,ui]'            # ClickHouse source via the studio
 pipx install 'r2g-arango[postgres,llm]'             # PG + AI ontology suggestions (Phase 10)
 pipx install 'r2g-arango[postgres,ontology]'        # PG + deterministic ontology engine (Phase 10)
@@ -387,6 +390,13 @@ In Studio, **Load** uses the direct streaming path from Snowflake to ArangoDB.
 batch artifact; it does not execute the script or create its input files. The
 bundled live demo and role/setup instructions are in
 `examples/snowflake_customer_360/README.md`.
+
+For a governed handoff built from a curated OWL/Turtle physical mapping, follow
+the [curated ontology approval-bundle workflow](docs/CURATED-ONTOLOGY-BUNDLES.md).
+It pins one source snapshot and registered ArangoDB target, reconciles the
+ontology before project creation. The secret-free package for IT to inspect
+and approve before extraction or import is designed there but not built yet
+(PRD P6.14).
 
 ### 1. Extract schema from PostgreSQL
 
@@ -591,8 +601,8 @@ r2g stream --dry-run \
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
 | `selective-reload` | Compute and execute a selective reload based on mapping changes |
 | `history` | Show load history (`--project`, `--limit`) |
-| `export-csi` | Emit a **CSI v1** conceptual-schema-interchange document (conceptual model + ArangoDB physical mapping) for federation; drives the fabric's Arango leg (`--config`, `--schema`, `--output`, `--source-type`, `--source-ref`, `--label-policy`, `--curated-labels`, `--allow-unapplied-labels`, `--validate/--no-validate`); `--project NAME` exports a catalog project's mapping for the Studio's read-only view |
-| `export-r2rml` | Emit an **R2RML** mapping (relational → RDF) for SPARQL→SQL pushdown via Ontop — the federation relational leg (`--config`, `--schema`, `--output`, `--concept-base`, `--resource-base`, `--source-type`, `--curated-labels`, `--allow-unapplied-labels`); `--project NAME` exports a catalog project's mapping for the Studio's read-only view |
+| `export-csi` | Emit a **CSI v1** conceptual-schema-interchange document (conceptual model + ArangoDB physical mapping) for federation; drives the fabric's Arango leg (`--config`, `--schema`, `--output`, `--source-type`, `--source-ref`, `--label-policy`, `--curated-labels`, `--allow-unapplied-labels`, `--publisher-uri` (publisher-scoped mapping ids; refused when two physical sources would share one conceptual name), `--allow-collapsed-names` (without a publisher URI, write a CSI that keeps only one of two sources sharing a conceptual name, which is otherwise refused), `--validate/--no-validate`); `--project NAME` exports a catalog project's mapping for the Studio's read-only view |
+| `export-r2rml` | Emit an **R2RML** mapping (relational → RDF) for SPARQL→SQL pushdown via Ontop — the federation relational leg (`--config`, `--schema`, `--output`, `--concept-base`, `--resource-base`, `--source-type`, `--curated-labels`, `--allow-unapplied-labels`, `--csi`: take collided labels' names from the CSI exported from the same mapping, so the two exports agree); `--project NAME` exports a catalog project's mapping for the Studio's read-only view |
 | `ui` | Start the Relational-to-Graph Studio web UI (requires the `ui` extra) |
 | `mcp` | Start the R2G MCP server for AI agent integration (requires the `mcp` extra) |
 
@@ -631,6 +641,9 @@ The load API also accepts `emit_governance` / `tier_layout` to drop the artifact
 
 | Command | Description |
 |---|---|
+| `target add` | Register an ArangoDB target (`--name`, `--endpoint`, `--database`, `--username`, `--password`; honours `ARANGO_*`); under a control plane, projects are created only on registered targets, and `--project NAME` registers it for that one project |
+| `target list` | List registered targets (passwords never shown) |
+| `target remove` | Remove a registered target |
 | `secrets init` | Initialize (or replace) the on-disk catalog secret key; respects `R2G_SECRET_KEY` |
 | `secrets migrate` | Force-encrypt every secret in the catalog with the active key |
 | `secrets status` | Show where the active secret key is coming from |
@@ -709,7 +722,7 @@ r2g cdc-start --pg-conn "..." schema.json mapping.yaml \
 
 A conflict summary table is printed at the end of each CDC session showing counts by conflict type.
 
-For UPDATE/DELETE events, set `REPLICA IDENTITY FULL` on source tables to capture old row values:
+For UPDATE/DELETE events, set `REPLICA IDENTITY FULL` on source tables to capture old row values. A table without a primary key needs it for deletes: its documents are keyed by every column, so a DELETE without the full old row deletes nothing. For the same reason an UPDATE to a row of such a table changes its key: change capture writes a new document and the old one stays (known limitation):
 
 ```sql
 ALTER TABLE users REPLICA IDENTITY FULL;
@@ -754,13 +767,45 @@ feed, how far the copy is current:
 
 | Collection | Document | Field |
 | :--- | :--- | :--- |
-| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through |
+| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through; `mapping_sha256` with `--r2rml` (below) |
 | `_r2g_cdc_streams` (system) | `_key` = the stream's name when that is a legal ArangoDB key; otherwise a readable form of it ending in a digest (`R2G_Order_Items.<16 hex digits>`) | `stream` (the name as Snowflake has it), `applied_through`, `basis`, and the last cycle's counts |
 
 `ingested_at` is the **oldest** watermark among the streams that write to that collection, and a
 lower bound: the Snowflake clock read before the stream was read, or a dynamic table's
 `data_timestamp` when older. contextual-data-fabric reads `_cdf_ingest` to cite how fresh an answer
 is.
+
+**Which mapping loaded the copy (`--r2rml`).** A consumer that serves a concept from this copy needs
+to know it was loaded through the R2RML its live query uses. Give that file:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+```
+
+Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
+object's table is in the file, the columns loaded as properties are exactly the ones the file maps,
+no mapped property is replaced by a computed value or converted by `type_overrides`, the subject IRI
+is built from the primary key, and each foreign-key edge matches one reference in the file with
+exactly its join columns. If they disagree, the run stops and names each difference.
+
+**Change capture keeps the fingerprint; it never grants it.** Before the first stream is read, a
+collection keeps `mapping_sha256` only if the file covers every write into it **and** its
+`_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
+a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
+other record of a collection the run writes has the fingerprint removed first, with or without
+`--r2rml`: the run may write into the collection before its record is next rewritten (a batch that
+fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
+long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
+fingerprint on one another writer replaced without it. Writers that are never checked against an
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
+Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
+`r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
+
+An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
+out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
+and one edge collection, a shared collection keeps it only when every table writing to it is
+covered. `--r2rml` needs a Snowflake source, since PostgreSQL change capture writes no record, and it
+cannot be combined with `--temporal`, whose versioned documents are not the rows the file describes.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every
@@ -779,7 +824,8 @@ run naming the stream, as with `--no-recover-streams`:
 - with `--temporal`, where an insert never replaces an existing version;
 - under a conflict policy other than `source_wins`: `log_and_skip` would skip every changed row, and
   `fail` would stop at the first row the copy already holds;
-- for an object with no primary key in the schema, whose documents cannot be matched to its rows.
+- for an object with no primary key in the schema, whose identical rows collapse to one document, so
+  the sweep could not tell them apart.
 
 One case a resync does not correct. The stream is recreated and the object is read a moment later. A
 row that changes between the two and changes back before the next cycle, or is inserted and then
@@ -834,7 +880,7 @@ r2g is a reference application (see the Status note near the top): well-tested, 
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
 - **Self-referential FKs** -- these work but produce edges within the same collection (e.g., `orders.referrer_id -> customers.id` creates `orders_to_customers_referrer_id`). This is correct but may be unexpected.
 - **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport` installed separately.
-- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `~/.r2g/secret.key` (managed via `r2g secrets init|status|migrate`); API responses redact them. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
+- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
 
 ## Testing
 
@@ -893,10 +939,12 @@ environment variables (see [.env.example](.env.example)):
 
 | Variable | Effect |
 |---|---|
+| `R2G_ALLOWED_HOSTS` | Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
 | `R2G_API_TOKEN` | Require `Authorization: Bearer <token>` on the UI API and the MCP SSE transport. A token is auto-generated and printed when binding to a non-loopback address. |
 | `R2G_CORS_ORIGINS` | Comma-separated allow-list of CORS origins for the UI (default: same-origin only). |
+| `R2G_CATALOG_DIR` | Directory holding the catalog (`catalog.json`), its `secret.key` and the dead-letter queue (default: `~/.r2g`). |
 | `R2G_CSV_BASE_DIR` | Confine CSV sources to a trusted directory tree; paths outside it (including via symlinks/`..`) are rejected. |
-| `R2G_SECRET_KEY` | Fernet key for encrypting catalog credentials at rest (else `~/.r2g/secret.key`). |
+| `R2G_SECRET_KEY` | Fernet key for encrypting catalog credentials at rest (else `secret.key` in the catalog directory). |
 
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
 token; only the network-exposed SSE transport is gated.

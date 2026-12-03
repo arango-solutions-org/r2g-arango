@@ -18,6 +18,17 @@ PK / FK values through this function.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Mapping
+from typing import Any
+
+#: Source types ``r2g source suggest-keys`` can profile, with the schema used when
+#: --schema is absent. Each needs a sampler that implements key profiling AND can be
+#: governed (budget, per-query timeout, query tag, stats) -- relational-schema-analyzer's
+#: sampler contract requires both together. Snowflake's default defers to the schema in
+#: the connection URL, which RSA and r2g both let win over "PUBLIC".
+KEY_PROBE_SOURCES: dict[str, str] = {"snowflake": "PUBLIC", "postgresql": "public"}
+
 # Characters ArangoDB permits in a document key (per the manual). ``%`` is
 # permitted by ArangoDB but is deliberately excluded from the pass-through set
 # because it is our escape character; encoding it keeps the mapping injective.
@@ -44,3 +55,42 @@ def sanitize_key_component(value: object) -> str:
             for byte in ch.encode("utf-8"):
                 out.append(f"%{byte:02X}")
     return "".join(out)
+
+
+#: A NULL inside a key built from every column. ``sanitize_key_component`` never
+#: emits ``%n`` (it encodes ``%`` as ``%25``), so NULL and any value stay distinct.
+_NULL_COMPONENT = "%null"
+_MAX_ROW_KEY = 200
+
+
+def row_key_columns(table: Any) -> list[str]:
+    """The columns :func:`row_key` keys ``table``'s documents by, in order: its primary key,
+    or every column of a table without one. An edge reaches a document only through these."""
+    return list(table.primary_key) or [c.name for c in table.columns]
+
+
+def row_key(table: Any, row: Mapping[str, Any], separator: str) -> str:
+    """The document ``_key`` for *row*, shared by vertices and the edges that point at them.
+
+    A table with a primary key is keyed by it, as before. A table without one is keyed
+    by every column in schema order, so its rows get a deterministic key that its
+    edges can reference (an auto-generated key gave those edges nothing to point at).
+    """
+    if table.primary_key:
+        parts = []
+        for col in table.primary_key:
+            val = row.get(col)
+            if val is None:
+                raise ValueError(f"Row missing PK value for column '{col}': {row}")
+            parts.append(sanitize_key_component(val))
+        return separator.join(parts)
+    # shortcut: identical rows of a key-less table share one key and collapse to one
+    # document, as do distinct rows whose values join to the same key (("x_y", "z") and
+    # ("x", "y_z")), as composite PKs already do; key by a source row id instead if such
+    # a table must keep duplicates.
+    key = separator.join(
+        _NULL_COMPONENT if row.get(c.name) is None else sanitize_key_component(row[c.name])
+        for c in table.columns
+    )
+    # ArangoDB caps _key at 254 bytes; leave room for an LPG label prefix.
+    return key if len(key) <= _MAX_ROW_KEY else "h" + hashlib.sha256(key.encode()).hexdigest()

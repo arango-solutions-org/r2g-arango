@@ -51,6 +51,7 @@ GOVERNED: tuple[tuple[str, str], ...] = (
     ("PUT", f"{_PROJECT}/mapping"),
     ("POST", f"{_PROJECT}/load"),
     ("POST", f"{_PROJECT}/migrate"),
+    ("POST", f"{_PROJECT}/rebase-snapshot"),
     ("PATCH", _PROJECT),
     ("POST", r"/api/projects"),  # only the one the control-plane project names
 )
@@ -73,22 +74,27 @@ READS: tuple[tuple[str, str], ...] = tuple(("POST", p) for p in (
     f"{_PROJECT}/apply-ontology",
     f"{_PROJECT}/auto-map",
     f"{_PROJECT}/apply-naming",
+    r"/api/ontologies/[^/]+/reconcile",
     r"/api/targets/[^/]+/introspect",
 ))
 
-_SHARED = ("{} are shared by every project in the tenant, so a change here would reach the "
-           "others; an administrator changes them with r2g's command line")
+_SHARED = ("{} are shared by the tenant's projects, so a change here could reach another; "
+           "an administrator changes them with r2g's command line")
 
 #: Change routes refused under a control plane, with why.
 REFUSED: tuple[tuple[str, str, str], ...] = (
     ("POST", r"/api/sources", _SHARED.format("Sources")),
     ("DELETE", r"/api/sources/[^/]+", _SHARED.format("Sources")),
     ("POST", r"/api/sources/[^/]+/snapshot", _SHARED.format("Sources and their snapshots")),
+    ("PUT", r"/api/sources/[^/]+/key-overlay", _SHARED.format("Sources")),
+    ("POST", r"/api/sources/[^/]+/key-overlay-file", _SHARED.format("Sources")),
     ("POST", r"/api/targets", _SHARED.format("Targets")),
     ("DELETE", r"/api/targets/[^/]+", _SHARED.format("Targets")),
     ("POST", r"/api/catalogs", _SHARED.format("Catalogs")),
     ("DELETE", r"/api/catalogs/[^/]+", _SHARED.format("Catalogs")),
     ("POST", r"/api/catalogs/[^/]+/import-source", _SHARED.format("Sources")),
+    ("POST", r"/api/ontologies/import", _SHARED.format("Ontologies")),
+    ("DELETE", r"/api/ontologies/[^/]+", _SHARED.format("Ontologies")),
     ("DELETE", _PROJECT,
      "the control-plane project names this transformation project, so it is not deleted "
      "from here"),
@@ -96,11 +102,10 @@ REFUSED: tuple[tuple[str, str, str], ...] = (
      "a demo preset adds a source, and " + _SHARED.format("sources")),
     ("POST", f"{_PROJECT}/governance/emit",
      "governance files are written to the server's disk outside the policy"),
-    # A read, but of the source's rows, of any source in the tenant: the policy decides on
-    # mapping items, not on reading data, so nothing would check who sees them.
+    # A read, but of the source's rows: the policy decides on mapping items, not on reading
+    # data, so nothing would check who sees them.
     ("GET", r"/api/sources/[^/]+/preview/[^/]+",
-     "a table preview returns the source's rows, which the policy does not govern; sources "
-     "are shared by every project in the tenant, so it would show any of them"),
+     "a table preview returns the source's rows, which the policy does not govern"),
 )
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})

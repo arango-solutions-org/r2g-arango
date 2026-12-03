@@ -337,6 +337,117 @@ class TestCdcStartFromCatalogSource:
         assert result.exit_code == 0, plain_output(result)
         assert run_sf.call_args.kwargs["recover_streams"] is False
 
+    _R2RML = (
+        "@prefix rr: <http://www.w3.org/ns/r2rml#> .\n"
+        '<#A> rr:logicalTable [ rr:tableName "ACCOUNT" ] ; rr:subjectMap [ rr:template "http://r/{ID}" ] .\n'
+    )
+
+    def test_r2rml_needs_a_snowflake_source(self, schema_file, config_file, catalog, tmp_path):
+        path = tmp_path / "m.ttl"
+        path.write_text(self._R2RML, encoding="utf-8")
+        result = runner.invoke(app, [
+            "cdc-start", "--source", "pg", schema_file, config_file, "--r2rml", str(path),
+        ])
+        assert result.exit_code == 1
+        assert "--r2rml needs a Snowflake --source" in plain_output(result)
+
+    def test_unreadable_r2rml_is_refused_before_connecting(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file,
+                "--r2rml", str(tmp_path / "absent.ttl"),
+            ])
+        assert result.exit_code == 1
+        assert "cannot read" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    def test_r2rml_reaches_the_listener_with_its_hash(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        import hashlib
+
+        path = self._exported(tmp_path, schema_file, config_file)
+        # r2g.cdc.snowflake_streams.logger: plan_r2rml logs, and a structlog proxy
+        # first used inside CliRunner keeps its (then closed) stream for later tests.
+        with patch("r2g.cdc.snowflake_streams.logger"), \
+             patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            handler_cls.return_value.stats.as_dict.return_value = {}
+            handler_cls.return_value.resolver.log.summary.return_value = {"total_conflicts": 0}
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--r2rml", str(path),
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        ref = run_sf.call_args.kwargs["r2rml"]
+        assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    @staticmethod
+    def _exported(tmp_path, schema_file, config_file):
+        from r2g.config import ConfigManager
+        from r2g.r2rml import mapping_to_r2rml
+
+        path = tmp_path / "exported.ttl"
+        path.write_text(mapping_to_r2rml(
+            ConfigManager.load_config(config_file), Schema.load_from_file(schema_file),
+        ), encoding="utf-8")
+        return path
+
+    def test_a_coverage_gap_is_refused_before_arangodb_is_touched(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        path = tmp_path / "m.ttl"
+        path.write_text(self._R2RML, encoding="utf-8")  # maps neither users nor orders
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--r2rml", str(path),
+            ])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "CDC start refused" in out and "table users is not in the R2RML" in out
+        assert "CDC start failed" not in out
+        writer_cls.assert_not_called()
+        run_sf.assert_not_called()
+
+    def test_r2rml_with_temporal_is_refused(self, schema_file, config_file, catalog, tmp_path):
+        path = self._exported(tmp_path, schema_file, config_file)
+        result = runner.invoke(app, [
+            "cdc-start", "--source", "sf", schema_file, config_file, "--temporal",
+            "--r2rml", str(path),
+        ])
+        assert result.exit_code == 1
+        assert "--r2rml cannot be used with --temporal" in plain_output(result)
+
+    def test_the_listener_receives_the_r2rml(self, tmp_path, schema_file, config_file):
+        # The last hop: _run_snowflake_cdc must hand --r2rml to the listener, or the
+        # option silently does nothing.
+        from r2g.main import _run_snowflake_cdc
+        from r2g.mapping_provenance import read_r2rml
+
+        ref = read_r2rml(self._exported(tmp_path, schema_file, config_file))
+        with patch("r2g.cdc.snowflake_streams.SnowflakeStreamListener") as listener_cls:
+            listener = listener_cls.return_value
+            listener.recorder.settle_mapping_hashes.return_value = frozenset()
+            listener.recorder.cleared = frozenset()
+            listener.recorder.not_granted = frozenset()
+            listener.recorder.collections_by_object = {}
+            listener.coverage.unchecked = ()
+            listener.hashed = frozenset()
+            listener.discover.return_value = []
+            listener.setup.return_value = {}
+            _run_snowflake_cdc(
+                "snowflake://svc:pw@acct/CRM/CORE?warehouse=WH", MagicMock(), MagicMock(), MagicMock(),
+                namespace=None, stream_schema=None, stream_prefix="R2G_", create_streams=True,
+                poll_interval=60.0, batch_size=100, once=True, r2rml=ref,
+            )
+        assert listener_cls.call_args.kwargs["r2rml"] is ref
+        listener.recorder.settle_mapping_hashes.assert_called_once()
+
     def test_source_wins_over_pg_conn_from_the_environment(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls:
@@ -355,6 +466,65 @@ class TestCdcStartFromCatalogSource:
         kwargs = pg_cls.call_args.kwargs
         assert kwargs["pg_conn_string"] == "postgresql://u:p@pg/db"
         assert kwargs["poll_interval"] == 1.0
+
+
+class TestUncheckedWritersClearFingerprints:
+    """Writers not checked against an R2RML remove mapping fingerprints first (#144)."""
+
+    @pytest.fixture
+    def catalog(self, tmp_path, monkeypatch):
+        from r2g.catalog import CatalogManager
+
+        mgr = CatalogManager(str(tmp_path / "catalog"))
+        mgr.add_source("pg", "postgresql", "postgresql://u:p@pg/db")
+        monkeypatch.setattr("r2g.main._get_catalog", lambda: mgr)
+        return mgr
+
+    def test_postgres_change_capture(self, schema_file, config_file, catalog):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls, \
+             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
+            pg_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
+            result = runner.invoke(app, ["cdc-start", "--source", "pg", schema_file, config_file])
+        assert result.exit_code == 0, plain_output(result)
+        assert clear.call_args.args[0] is writer_cls.return_value.db
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
+        pg_cls.return_value.run.assert_called_once()
+
+    def test_kafka(self, schema_file, config_file):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer") as consumer_cls, \
+             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
+            consumer_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
+            result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", "cdc.users"])
+        assert result.exit_code == 0, plain_output(result)
+        assert clear.call_args.args[0] is writer_cls.return_value.db
+
+    def test_selective_reload_reports_what_the_reload_cleared(self, schema_file, config_file, tmp_path):
+        from r2g.config import ConfigManager
+        from r2g.selective_reload import ReloadReport
+
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.selective_reload.SelectiveReloader") as reloader_cls:
+            reloader_cls.return_value.execute.return_value = ReloadReport(fingerprints_cleared=["users"])
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"])
+        assert result.exit_code == 0, plain_output(result)
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
+
+    def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
+             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints") as clear:
+            result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", " , "])
+        assert result.exit_code == 1
+        assert "No topics specified" in plain_output(result)
+        assert "Kafka consumer failed" not in plain_output(result)
+        clear.assert_not_called()
 
 
 class TestKafkaStart:

@@ -17,6 +17,9 @@ class ReloadReport:
     actions_skipped: list[dict[str, str]] = field(default_factory=list)
     errors: list[dict[str, str]] = field(default_factory=list)
     rows_reloaded: int = 0
+    #: Collections whose ``_cdf_ingest`` record lost its mapping fingerprint before
+    #: the reload wrote anything (r2g-arango#144).
+    fingerprints_cleared: list[str] = field(default_factory=list)
 
 
 class SelectiveReloader:
@@ -69,8 +72,18 @@ class SelectiveReloader:
         return StreamingPipeline(**kwargs)
 
     def execute(self, dry_run: bool = False) -> ReloadReport:
-        """Execute the reload plan. Returns a report of what was done."""
+        """Execute the reload plan. Returns a report of what was done.
+
+        Before any action writes, the mapping fingerprint is removed from the
+        ``_cdf_ingest`` record of every collection the new mapping writes and every
+        collection the plan names (renamed, dropped or reloaded ones included): a
+        reload is not checked against an R2RML, so a fingerprint a checked load left
+        must not vouch for what it writes (r2g-arango#144). Every caller gets this:
+        the CLI's ``selective-reload`` and the Studio's migrate endpoint.
+        """
         report = ReloadReport()
+        if not dry_run and self.plan.actions:
+            report.fingerprints_cleared = sorted(self._clear_fingerprints())
         for action in self.plan.actions:
             try:
                 if dry_run:
@@ -94,6 +107,24 @@ class SelectiveReloader:
                     error=str(e),
                 )
         return report
+
+    def _clear_fingerprints(self) -> set[str]:
+        from r2g.cdc.snowflake_streams import FreshnessRecorder, clear_mapping_fingerprints
+
+        db = self.writer.db
+        cleared: set[str] = set()
+        if self.schema is not None and self.config is not None:
+            cleared |= clear_mapping_fingerprints(db, self.schema, self.config)
+        named = set()
+        for action in self.plan.actions:
+            named.add(action.collection)
+            for key in ("old_name", "new_name"):
+                value = action.params.get(key)
+                if isinstance(value, str) and value:
+                    named.add(value)
+        recorder = FreshnessRecorder(db, {"plan": named})
+        recorder.settle_mapping_hashes()
+        return cleared | set(recorder.cleared)
 
     def _dispatch(self, action: ReloadAction, report: ReloadReport) -> None:
         handlers = {
@@ -200,13 +231,11 @@ class SelectiveReloader:
             })
             return
 
-        edge_def = None
-        for e in self.config.edges:
-            if e.edge_collection == action.collection:
-                edge_def = e
-                break
+        # Every relationship stored in the collection: it is dropped whole below, so each
+        # must be written back, not only the first one found (#124 follow-up).
+        edge_defs = [e for e in self.config.edges if e.edge_collection == action.collection]
 
-        if edge_def is None:
+        if not edge_defs:
             report.actions_skipped.append({
                 "action": "reload_edge",
                 "collection": action.collection,
@@ -218,7 +247,7 @@ class SelectiveReloader:
         self.writer.ensure_collection(action.collection, edge=True)
 
         pipeline = self._make_pipeline(
-            include_tables={edge_def.from_collection}, drop_collections=False
+            include_tables={e.from_collection for e in edge_defs}, drop_collections=False
         )
         results = pipeline.run()
         rows = sum(c for _, c in results.get("edges", []))

@@ -73,13 +73,13 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
+from r2g.connectors.base import quote_double
 from r2g.log import get_logger
-from r2g.security import scrub_dsn_credentials
+from r2g.security import connection_error, redact, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 logger = get_logger(__name__)
 
-_SENSITIVE_CONNECT_FIELDS = ("password", "private_key_file", "private_key_file_pwd")
 
 #: Accepted spellings of the ``include_views`` URL flag. Blank means absent.
 _BOOL_WORDS = {
@@ -127,15 +127,29 @@ def _column_type(data_type: Any, precision: Any, scale: Any) -> str:
     return base
 
 
+def _qualified_name(database: str, schema: str, table: str) -> str:
+    """``"DB"."SCHEMA"."TABLE"`` with each part quoted, embedded quotes doubled."""
+    return ".".join(quote_double(part) for part in (database, schema, table))
+
+
 class SnowflakeConnector:
     """Snowflake source connector (introspection only)."""
 
-    def __init__(self, connection_string: str, schema_name: str = "PUBLIC") -> None:
+    def __init__(
+        self,
+        connection_string: str,
+        schema_name: str = "PUBLIC",
+        *,
+        include_views: bool | None = None,
+    ) -> None:
         self.connection_string = connection_string
         self.schema_name = schema_name.upper() if schema_name else "PUBLIC"
         self._connect_params = _parse_snowflake_url(connection_string)
         url_schema = self._connect_params.pop("_url_schema", None)
-        self.include_views = bool(self._connect_params.pop("_include_views", False))
+        url_include_views = bool(self._connect_params.pop("_include_views", False))
+        self.include_views = (
+            url_include_views if include_views is None else bool(include_views)
+        )
         if url_schema and (schema_name in (None, "", "public", "PUBLIC")):
             self.schema_name = url_schema.upper()
         self._database: str = self._connect_params.get("database", "")
@@ -174,9 +188,11 @@ class SnowflakeConnector:
         try:
             conn = snowflake.connect(**connect_kwargs)
         except Exception as err:
-            raise RuntimeError(
-                f"Failed to connect to Snowflake: {_safe_connection_error(err, connect_kwargs)}"
-            ) from err
+            raise connection_error(
+                "Failed to connect to Snowflake",
+                err,
+                secrets_in(connect_kwargs, self.connection_string),
+            ) from None
 
         try:
             return self._introspect(conn)
@@ -230,6 +246,7 @@ class SnowflakeConnector:
             columns=columns,
             primary_key=pks,
             foreign_keys=fks,
+            is_view=is_view,
         )
 
     def _fetch_columns(self, conn: Any, table_name: str) -> list[Column]:
@@ -270,7 +287,7 @@ class SnowflakeConnector:
         cur = conn.cursor()
         try:
             cur.execute(
-                f'SHOW PRIMARY KEYS IN TABLE "{self._database}"."{self.schema_name}"."{table_name}"'
+                f"SHOW PRIMARY KEYS IN TABLE {_qualified_name(self._database, self.schema_name, table_name)}"
             )
             rows = cur.fetchall()
             columns = [d[0] for d in (cur.description or [])]
@@ -302,7 +319,7 @@ class SnowflakeConnector:
         cur = conn.cursor()
         try:
             cur.execute(
-                f'SHOW IMPORTED KEYS IN TABLE "{self._database}"."{self.schema_name}"."{table_name}"'
+                f"SHOW IMPORTED KEYS IN TABLE {_qualified_name(self._database, self.schema_name, table_name)}"
             )
             rows = cur.fetchall()
             columns = [d[0] for d in (cur.description or [])]
@@ -364,13 +381,12 @@ def _safe_int(v: Any) -> int:
 
 
 def _safe_connection_error(err: Exception, connect_params: dict[str, Any]) -> str:
-    """Return a useful driver error without credential or key-path disclosure."""
-    message = scrub_dsn_credentials(str(err))
-    for field in _SENSITIVE_CONNECT_FIELDS:
-        value = connect_params.get(field)
-        if value:
-            message = message.replace(str(value), "***")
-    return message
+    """The driver's error text with every credential in ``connect_params`` masked.
+
+    Kept for callers that build their own message; prefer
+    :func:`r2g.security.connection_error`, raised ``from None`` (#118).
+    """
+    return redact(str(err), secrets_in(connect_params))
 
 
 def _parse_snowflake_url(url: str) -> dict[str, Any]:
@@ -502,10 +518,11 @@ class SnowflakeSession:
             try:
                 self._conn = snowflake.connect(**self._connect_params)
             except Exception as err:
-                raise RuntimeError(
-                    "Failed to connect to Snowflake: "
-                    f"{_safe_connection_error(err, self._connect_params)}"
-                ) from err
+                raise connection_error(
+                    "Failed to connect to Snowflake",
+                    err,
+                    secrets_in(self._connect_params, self.connection_string),
+                ) from None
             try:
                 cur = self._conn.cursor()
                 try:
@@ -548,7 +565,7 @@ class SnowflakeSession:
         self.close()
 
     def _qualified(self, table: str) -> str:
-        return f'"{self._database}"."{self.schema_name}"."{table}"'
+        return _qualified_name(self._database, self.schema_name, table)
 
     def count_rows(
         self,
@@ -563,7 +580,7 @@ class SnowflakeSession:
         try:
             if since_column and since_value is not None:
                 cur.execute(
-                    f'SELECT COUNT(*) FROM {q} WHERE "{since_column}" >= %s',  # noqa: S608
+                    f"SELECT COUNT(*) FROM {q} WHERE {quote_double(since_column)} >= %s",  # noqa: S608
                     (since_value,),
                 )
             else:
@@ -594,7 +611,7 @@ class SnowflakeSession:
         try:
             if since_column and since_value is not None:
                 cur.execute(
-                    f'SELECT * FROM {q} WHERE "{since_column}" >= %s',  # noqa: S608
+                    f"SELECT * FROM {q} WHERE {quote_double(since_column)} >= %s",  # noqa: S608
                     (since_value,),
                 )
             else:
