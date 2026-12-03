@@ -140,7 +140,9 @@
         <h4><code>${esc(name)}</code>${label ? ` · ${esc(label)}` : ''}</h4>
         ${diff ? `<p class="exports-diff">Property names differ. Only in CSI: <code>${esc(diff.csi_only.join(', ') || 'none')}</code>.
           Only in R2RML: <code>${esc(diff.r2rml_only.join(', ') || 'none')}</code>.
-          <a href="${ISSUE_17}" target="_blank" rel="noopener noreferrer">Known issue #17</a></p>` : ''}
+          A project export of R2RML does not follow the CSI's label renames: only
+          <code>export-r2rml --csi</code> without <code>--project</code> does
+          (<a href="${ISSUE_17}" target="_blank" rel="noopener noreferrer">#17</a>).</p>` : ''}
         <div class="exports-sides">
           ${entity ? csiSide(entity, relationships) : ''}${item ? r2rmlSide(item) : ''}
         </div>

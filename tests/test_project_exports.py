@@ -1618,7 +1618,7 @@ def test_the_view_shows_the_tables_and_columns_of_both_exports(shop, api):
     assert "Both exports are current" in html
 
 
-def test_the_view_shows_issue_17_without_matching_properties(shop, api):
+def test_the_view_says_a_project_r2rml_does_not_follow_csi_renames(shop, api):
     schema = _shop_schema("status")
     schema.tables["orders"].columns.append(Column(name="status", data_type="text"))
     shop.create_snapshot("src", schema)
@@ -1626,6 +1626,8 @@ def test_the_view_shows_issue_17_without_matching_properties(shop, api):
     html = _rendered(_read(api))
     assert "Only in CSI: <code>orderStatus</code>" in html
     assert "Only in R2RML: <code>status</code>" in html and "issues/17" in html
+    assert "does not follow the CSI's label renames" in html
+    assert "<code>export-r2rml --csi</code> without <code>--project</code>" in html
 
 
 def test_exports_that_cannot_be_compared_claim_no_difference(shop, api):

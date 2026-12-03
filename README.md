@@ -150,9 +150,11 @@ refuses instead. This does not guarantee access in every deployment: that still 
 Studio user's group membership and the volume's permissions.
 
 `export-r2rml --csi`, which makes R2RML name a collided column as the CSI does
-([#17](https://github.com/arango-solutions-org/r2g-arango/issues/17)), is not available with
-`--project`, so a project's two exports can still name the same column differently, and the view
-shows where they do. A catalog snapshot does not keep CSI's bitemporal stamps, so a
+([#17](https://github.com/arango-solutions-org/r2g-arango/issues/17)), works in path mode only:
+`export-r2rml --project` refuses `--csi`, because its receipt would not record which CSI shaped the
+predicates. A project's two exports can therefore still name a collided column differently, and the
+view shows where they do. `export-csi --project` takes `--publisher-uri` and
+`--allow-collapsed-names` as path mode does, and its receipt records both. A catalog snapshot does not keep CSI's bitemporal stamps, so a
 project export reports them as unavailable.
 Two tables mapped to one collection produce R2RML that R2RML itself does not allow, and the view
 reports that export as malformed instead of merging the tables.

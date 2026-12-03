@@ -16,9 +16,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shows the tables and columns of the saved CSI and R2RML, their provenance, and whether they are
   current, through a new read-only `GET /api/projects/{name}/exports`. It never generates an export.
   Without `--project` both commands behave as before. Not yet: stable column identities (#91).
-  The fix for the names CSI and R2RML can give one column differently (#17, `export-r2rml --csi`)
-  is not available with `--project`, so a project's two exports can still name a collided column
-  differently, which the view shows.
+  `export-csi --project` takes `--publisher-uri` (#122) and `--allow-collapsed-names` (#141), and
+  its receipt records the normalized publisher URI and the collapsed-names choice
+  (`options.publisher_uri`, `options.allow_collapsed_names`); receipts written without them still
+  read as current. `export-r2rml --csi` (#17) works in path mode only: `export-r2rml --project`
+  refuses `--csi`, so a project's two exports can still name a collided column differently, which
+  the view shows. A project name is validated before the catalog is read, and a catalog entry whose
+  key differs from its project's name is refused, so an export is never written outside the
+  project's own directory.
+  The viewer's R2RML reader ends a Turtle comment at a carriage return as well as a newline, and
+  refuses a raw carriage return inside a string.
   Catalog snapshots do not keep CSI's bitemporal stamps, so a project export reports them as
   unavailable.
   Two source tables mapped to one collection can make the R2RML emitter, which is unchanged, write
