@@ -8,7 +8,7 @@ import yaml
 
 from r2g.expressions import ExpressionError, compile_expression
 from r2g.keys import row_key_columns
-from r2g.naming import edge_collection_name as _edge_name
+from r2g.naming import unique_edge_collection_name
 from r2g.types import (
     RESERVED_ATTRIBUTES,
     CollectionMapping,
@@ -492,12 +492,9 @@ class ConfigManager:
             if _is_partition_child(table):
                 continue
             for fk in table.foreign_keys:
-                base = _edge_name(table_name, fk.foreign_table)
-                edge_name = base
-                if edge_name in edge_collection_names:
-                    suffix = "_".join(fk.columns)
-                    edge_name = f"{base}_{suffix}"
-                edge_collection_names.add(edge_name)
+                edge_name = unique_edge_collection_name(
+                    table_name, fk.foreign_table, fk.columns, edge_collection_names
+                )
                 edges.append(
                     EdgeDefinition(
                         edge_collection=edge_name,
