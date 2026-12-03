@@ -19,6 +19,7 @@ forward-CSI emitter in :mod:`r2g.csi`.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from .security import one_line
@@ -456,8 +457,8 @@ def mapping_to_r2rml(
 
 _TTL_TOKEN = re.compile(
     r"""(?P<space>\s+)
-    |(?P<comment>\#[^\n]*)
-    |(?P<string>"(?:[^"\\\n]|\\[\\"nrt])*")
+    |(?P<comment>\#[^\r\n]*)
+    |(?P<string>"(?:[^"\\\r\n]|\\[\\"nrt])*")
     |(?P<iri><[^<>\s]*>)
     |(?P<directive>@prefix\b)
     |(?P<name>[A-Za-z]+:[A-Za-z]*|a(?=\s))
@@ -543,8 +544,10 @@ def _ttl_object_entry(predicate: str, node: Tuple[List[Any], int]) -> Tuple[str,
 def summarize_r2rml(text: str) -> Dict[str, Any]:
     """The tables, columns and joins of a document :func:`mapping_to_r2rml` wrote.
 
-    This reads that emitter's output and nothing wider, so r2g needs no RDF library at
-    runtime. Anything else, even valid Turtle, raises :class:`R2RMLError`.
+    This reads that emitter's output and nothing wider, so the exported-mapping viewer
+    needs no RDF library. Anything else, even valid Turtle, raises :class:`R2RMLError`.
+    It is not :func:`r2g.mapping_provenance.read_r2rml`, which reads general R2RML with
+    rdflib (a runtime dependency of r2g) for provenance.
     """
     tokens, notes = _ttl_tokens(text)
     prefixes = [t[:2] for t in _ttl_tokens(_PREFIXES)[0]]
@@ -620,7 +623,7 @@ def summarize_r2rml(text: str) -> Dict[str, Any]:
         tables.append(entry)
 
     subjects = [t["subject"] for t in tables]
-    repeated = sorted({s for s in subjects if subjects.count(s) > 1})
+    repeated = sorted(s for s, count in Counter(subjects).items() if count > 1)
     if repeated:
         # Valid Turtle, but its statements are one map with several logical tables and subject
         # maps. R2RML allows one of each, and no single table could be reported for it.

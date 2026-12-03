@@ -697,6 +697,7 @@ def _emitted() -> str:
     lambda t: t.replace('rr:tableName "users"', 'rr:tableName "us\\u0065rs"'),    # \\u escape
     lambda t: t.replace('rr:tableName "users"', 'rr:tableName "us\\xers"'),       # unknown escape
     lambda t: t.replace('rr:tableName "users"', 'rr:tableName "us\ners"'),       # raw newline
+    lambda t: t.replace('rr:tableName "users"', 'rr:tableName "us\rers"'),       # raw CR
     lambda t: t.replace("@prefix rr: <http://www.w3.org/ns/r2rml#>",
                         "@prefix rr: <http://example.org/other#>"),               # prefix rebound
     lambda t: t.replace("@prefix xsd:", "@prefix ex: <urn:x> .\n@prefix xsd:"),   # extra prefix
@@ -731,6 +732,29 @@ def test_a_refusal_names_the_line():
     line = next(i for i, text in enumerate(ttl.splitlines(), 1) if "'users'" in text)
     with pytest.raises(R2RMLError, match=f"line {line}:"):
         summarize_r2rml(ttl)
+
+
+def test_a_comment_ends_at_a_carriage_return():
+    """Turtle ends a comment at CR as well as LF, so a map after ``# ...\\r`` is read, not hidden."""
+    hidden = ('<#Hidden> a rr:TriplesMap ; rr:logicalTable [ rr:tableName "hidden" ] ; '
+              'rr:subjectMap [ rr:template "http://r2g.example/resource/Hidden/{id}" ; '
+              "rr:class <urn:arango-sparql:concept#Hidden> ] .\n")
+    summary = summarize_r2rml(_emitted() + "# a comment\r" + hidden)
+    assert [t["subject"] for t in summary["tables"]] == ["User", "Order", "Hidden"]
+
+
+def test_a_raw_carriage_return_in_a_string_names_its_line():
+    ttl = _emitted().replace('rr:tableName "users"', 'rr:tableName "us\rers"')
+    line = next(i for i, text in enumerate(ttl.split("\n"), 1) if "us\rers" in text)
+    with pytest.raises(R2RMLError, match=f"line {line}: not r2g's R2RML"):
+        summarize_r2rml(ttl)
+
+
+def test_the_first_of_several_repeated_maps_is_named():
+    ttl = _emitted()
+    body = ttl.split("@prefix xsd:")[1].split("\n", 1)[1]
+    with pytest.raises(R2RMLError, match=r"^TriplesMap <#Order> is written more than once"):
+        summarize_r2rml(ttl + body)
 
 
 def _two_tables_on_one_collection() -> tuple[MappingConfig, Schema]:
