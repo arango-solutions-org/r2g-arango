@@ -15,7 +15,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager
+from r2g.config import ConfigManager, refuse_unreachable_edges
 from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
@@ -255,6 +255,7 @@ def transform_edges(
         table_def = schema.tables[table_name]
 
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         matching: list[EdgeDefinition] = [e for e in mapping.edges if e.from_collection == table_name]
         if not matching:
             raise ValueError(
@@ -335,6 +336,7 @@ def transform_all(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         in_dir = Path(input_dir)
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -513,6 +515,7 @@ def generate_csv_import(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         gen = CsvImportGenerator(
             mapping,
             schema,
@@ -1123,6 +1126,7 @@ def stream(
     try:
         schema = snapshot_schema or Schema.load_from_file(str(schema_file))
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -1714,7 +1718,10 @@ def _govern_cdc_mapping(schema, mapping, *, govern: bool, allow_sensitive: bool,
     subsequent CDC/temporal row changes do not launder newly sensitive columns
     into the graph. No-op (returns ``mapping`` unchanged) when ``govern`` is off
     or the schema carries no classifications. Returns the possibly-gated mapping.
+    Either way, a mapping whose edges would point at no document is refused first
+    (#154), since CDC writes edges as a load does.
     """
+    refuse_unreachable_edges(schema, mapping)  # #154: CDC writes edges as a load does
     if not govern:
         return mapping
     from r2g.classification import SENSITIVITY_ORDER
@@ -1786,16 +1793,34 @@ def _run_snowflake_cdc(
         fetch_size=batch_size, recover_streams=recover_streams,
         r2rml=r2rml,
     )
+    # Before any stream is read: which stamps keep the mapping fingerprint, and
+    # which have it removed (change capture keeps one, never grants one; #144).
+    kept = listener.recorder.settle_mapping_hashes()
+    if listener.recorder.cleared:
+        console.print(
+            f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+            f"{', '.join(sorted(listener.recorder.cleared))}: this run writes into them "
+            f"and does not keep that fingerprint"
+        )
     if r2rml is not None and listener.coverage is not None:
         console.print(
             f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run; "
-            f"its hash goes on {len(listener.hashed)} collection(s)"
+            f"the fingerprint is kept on {len(kept)} collection(s)"
         )
-        missed = sorted(set().union(*listener.recorder.collections_by_object.values()) - listener.hashed)
-        if missed:
+        writes = set().union(*listener.recorder.collections_by_object.values())
+        uncovered = sorted(writes - listener.hashed)
+        if uncovered:
             console.print(
-                f"  [yellow]No hash on {', '.join(missed)}:[/yellow] the R2RML does not "
-                f"express every write into them (an edge to or from a non-entity collection)"
+                f"  [yellow]No fingerprint on {', '.join(uncovered)}:[/yellow] the R2RML does "
+                f"not cover every write into them (unchecked: "
+                f"{', '.join(listener.coverage.unchecked) or 'a table that shares them'})"
+            )
+        not_granted = sorted(listener.recorder.not_granted)
+        if not_granted:
+            console.print(
+                f"  [yellow]No fingerprint on {', '.join(not_granted)}:[/yellow] their records do "
+                f"not already carry it, and change capture never grants one. Load them with "
+                f"`r2g stream --r2rml` first."
             )
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
@@ -1920,10 +1945,11 @@ def cdc_start(
     ),
     r2rml_file: Optional[str] = typer.Option(
         None, "--r2rml",
-        help="Snowflake: the R2RML a consumer federates this copy through. Checked "
-        "before any stream is read: every table, column and foreign-key join this run "
-        "writes must be in it, or the run stops naming each one. Its SHA-256 is "
-        "recorded as mapping_sha256 on each collection's _cdf_ingest stamp",
+        help="Snowflake: the R2RML a consumer federates this copy through. Checked, "
+        "both ways, before ArangoDB is touched; the run stops naming each difference. "
+        "A collection whose _cdf_ingest record already carries this file's SHA-256 "
+        "(from a checked bulk load, `r2g stream --r2rml`) keeps it as mapping_sha256; "
+        "change capture never grants it. Not with --temporal",
     ),
 ) -> None:
     """Start the CDC listener (continuous polling for source changes).
@@ -2009,6 +2035,12 @@ def cdc_start(
                 "capture writes no _cdf_ingest stamp to record the hash on."
             )
             raise typer.Exit(code=1)
+        if temporal:
+            console.print(
+                "[red]--r2rml cannot be used with --temporal:[/red] a temporal copy holds "
+                "versioned documents and proxy edges, not the rows the R2RML describes."
+            )
+            raise typer.Exit(code=1)
         from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
 
         try:
@@ -2030,6 +2062,12 @@ def cdc_start(
             govern=govern, allow_sensitive=allow_sensitive,
             threshold=sensitivity_threshold,
         )
+
+        if r2rml_ref is not None:
+            # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
+            from r2g.cdc.snowflake_streams import plan_r2rml
+
+            plan_r2rml(schema, mapping, r2rml_ref)
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -2063,6 +2101,17 @@ def cdc_start(
             _print_cdc_session(handler, policy)
             writer.close()
             return
+
+        # Not checked against an R2RML: a fingerprint a checked load left on these
+        # collections must not vouch for what this run writes (#144).
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
+        if cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(sorted(cleared))}"
+            )
 
         listener = PGReplicationListener(
             pg_conn_string=source_conn,
@@ -2244,6 +2293,17 @@ def kafka_start(
             console.print("[red]No topics specified.[/red]")
             raise typer.Exit(code=1)
 
+        # Not checked against an R2RML: a fingerprint a checked load left on these
+        # collections must not vouch for what this run writes (#144).
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
+        if cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(sorted(cleared))}"
+            )
+
         consumer = KafkaConsumer(
             handler=handler,
             brokers=brokers,
@@ -2281,6 +2341,8 @@ def kafka_start(
 
         writer.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("kafka_start_failed")
         console.print(f"[red]Kafka consumer failed:[/red] {e}")
@@ -2365,6 +2427,7 @@ def selective_reload_cmd(
         old = ConfigManager.load_config(old_config)
         new = ConfigManager.load_config(new_config)
         schema = Schema.load_from_file(schema_file)
+        refuse_unreachable_edges(schema, new)  # #154: no edge to no document
         plan = diff_mappings(old, new, schema)
 
         if not plan.changes:
@@ -2397,7 +2460,13 @@ def selective_reload_cmd(
             batch_size=batch_size,
             on_duplicate=on_duplicate,
         )
+        # execute() removes mapping fingerprints before it writes (#144).
         report = reloader.execute(dry_run=dry_run)
+        if report.fingerprints_cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(report.fingerprints_cleared)}"
+            )
 
         report_table = RichTable(title="Reload Report" + (" (dry run)" if dry_run else ""))
         report_table.add_column("Action", style="magenta")

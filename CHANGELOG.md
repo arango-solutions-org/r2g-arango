@@ -11,17 +11,32 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
   `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
-  hashes the file) and indexes the tables, columns and foreign-key joins it references.
-  `check_coverage` checks that every entity collection's table and loaded columns, and every
-  foreign-key edge between entity collections, appear in it, and refuses naming each one that does
-  not. An `rr:sqlQuery` logical table is refused, since its columns cannot be checked. Edges the
-  R2RML cannot express (to or from a non-entity collection) are reported as unchecked.
-- **`r2g cdc-start --r2rml FILE` records which mapping loaded the copy (#144, PRD P6.18).** With a
-  Snowflake source, the run is checked against the R2RML before any stream is read and refused,
-  naming each gap, if it does not cover what the run writes. Each cycle's `_cdf_ingest` stamp then
-  carries `mapping_sha256`, the file's SHA-256, on every collection whose writes it covers. Without
-  `--r2rml` the stamps are unchanged. With a PostgreSQL source `--r2rml` is refused, since that path
-  writes no stamp.
+  hashes the file) and indexes each table's property columns, subject columns and foreign-key
+  references. `check_coverage` checks that a load and the file agree both ways: the columns loaded
+  as properties are exactly the ones the file maps (so a column the load or the sensitivity gate
+  leaves out is refused), no mapped property is replaced by a computed value such as a mask or
+  converted to another type by `type_overrides`, no property comes from an `rr:template` or
+  `rr:constant` object map, which a copy does not store, the subject IRI is built from the primary
+  key in key order, and each foreign-key edge matches one reference with
+  exactly its join pairs and points at the parent's primary key, while every reference the file
+  has from a table in the run is an edge the run writes. It refuses, naming each disagreement. An
+  `rr:sqlQuery` logical table, and a map with more than one value where R2RML allows one, are
+  refused. Edges the R2RML cannot express (to or from a non-entity collection) are reported as
+  unchecked.
+- **`r2g cdc-start --r2rml FILE` keeps the record of which mapping loaded the copy (#144, PRD
+  P6.18).** With a Snowflake source, the run is checked against the R2RML before ArangoDB is
+  touched and refused, naming each difference, if the two disagree. Change capture keeps the
+  fingerprint and never grants it: a collection whose `_cdf_ingest` record already carries the
+  file's SHA-256 (written by `r2g stream --r2rml`), and whose every write the file covers, keeps
+  `mapping_sha256` on each cycle's record. Before the first stream is read, the fingerprint is
+  removed from the record of every other collection the run writes, with or without `--r2rml`, so
+  content written by a batch that later fails is never vouched for by an older fingerprint. A
+  running listener re-reads each record it keeps before rewriting it, so a record another writer
+  replaced without the fingerprint does not get it back. `cdc-start` from PostgreSQL,
+  `kafka-start` and a selective reload (`SelectiveReloader.execute`, so the CLI and the Studio's
+  migrate alike), which are never checked against an R2RML, remove the fingerprint from every
+  collection they can write before writing.
+  `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
 - **`r2g stream --r2rml FILE` records which mapping loaded the copy, and when (#144, PRD P6.18).**
   The run is checked against the R2RML before anything is written. The `_cdf_ingest` record of each
   collection it will load is deleted first, so a reload in progress or a failed one is never read
@@ -33,6 +48,23 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
   write.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
+
+### Fixed
+
+- **A mapping whose edges would point at no document is refused on every load path (#154, PRD
+  P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
+  documents are keyed by their primary key in key order (or every column without one). An edge to
+  a non-primary UNIQUE key, or to a composite key's columns listed in another order, loaded edges
+  that pointed at nothing, and so did a join table whose foreign key does. Such a mapping is now
+  refused before anything is written, naming the edge and the target's key: by `validate_config`
+  (the Studio's load, migrate and arangoimport preview), `transform-edges`, `transform-all`,
+  `generate-csv-import`, `stream`, `cdc-start`, `kafka-start`, `selective-reload` and the MCP
+  server's `start_load`. Point the edge at the target's key, or leave it out.
+
+## [0.16.0] — 2026-12-02
+
+### Added
+
 - **Curated ontology import and reconciliation against a pinned snapshot (#78, PRD P6.11–P6.13,
   P6.15).** The Studio imports a local OWL or Turtle closure (no `owl:imports` URL is fetched) through
   relational-schema-analyzer 0.17's `import_owl_bundle`, checks every mapped table or view, column,
@@ -56,6 +88,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
   existing project is pinned once to its source's newest snapshot, which is what it read before,
   so nothing changes until a new snapshot is taken.
+
+### Fixed
+
+- **A curated-ontology relationship whose edges would point at no document is refused (PRD
+  P6.13).** An edge's `_to` is built from its target columns' values, and the target's documents
+  are keyed by the primary key, or by every column when there is none. A relationship to another
+  UNIQUE key, or into a view identified by its UNIQUE key, compiled as executable with only a
+  warning, so its edges would have pointed at no document. It is now the error
+  `edge-projection-required`: the ontology does not reconcile, and a project is not created or
+  rebased from it, until the relationship targets that key (an edge projection is not built yet).
 
 ## [0.15.0] — 2026-12-02
 
@@ -1657,7 +1699,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0

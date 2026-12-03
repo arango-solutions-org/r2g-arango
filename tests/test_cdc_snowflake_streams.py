@@ -731,16 +731,145 @@ class TestMappingProvenance:
         path.write_text(text, encoding="utf-8")
         return read_r2rml(path)
 
-    def test_each_covered_collection_stamp_carries_the_hash(self, schema, mapping, writer, tmp_path):
+    @staticmethod
+    def _stamps(sha=None, names=("Account", "Case", "caseOf")):
+        """Stamps as a checked bulk load (``stream --r2rml``) leaves them."""
+        return {FRESHNESS_COLLECTION: {
+            n: {"_key": n, "_id": f"{FRESHNESS_COLLECTION}/{n}", "_rev": "x",
+                "ingested_at": "2026-11-14T11:00:00+00:00", "written_by": "r2g stream",
+                **({"mapping_sha256": sha} if sha else {})}
+            for n in names
+        }}
+
+    def test_a_covered_collection_keeps_the_hash_its_stamp_already_has(
+        self, schema, mapping, writer, tmp_path,
+    ):
         from r2g.r2rml import mapping_to_r2rml
 
         ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
-        db = FakeDB()
+        db = FakeDB(self._stamps(ref.sha256))
         lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref)
         assert lst.hashed == {"Account", "Case", "caseOf"}
         lst.poll_once()
         for coll in ("Account", "Case", "caseOf"):
             assert db.docs[FRESHNESS_COLLECTION][coll]["mapping_sha256"] == ref.sha256
+            assert db.docs[FRESHNESS_COLLECTION][coll]["ingested_at"] == "2026-11-14T12:00:00+00:00"
+
+    def test_change_capture_never_grants_a_hash(self, schema, mapping, writer, tmp_path):
+        # A copy whose stamps carry no hash (loaded without --r2rml) does not get one
+        # from the first cycle: nothing checked what that load wrote.
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB(self._stamps())
+        lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref)
+        lst.poll_once()
+        assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
+        assert lst.recorder.not_granted == {"Account", "Case", "caseOf"}
+
+    def test_another_hash_is_removed_before_any_stream_is_read(
+        self, schema, mapping, writer, tmp_path,
+    ):
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB(self._stamps("cd" * 32))
+        conn = _tables_conn()
+        lst = _listener(schema, mapping, writer, conn, db=db, r2rml=ref)
+        lst.recorder.settle_mapping_hashes()
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        assert all("mapping_sha256" not in d for d in stamps.values())
+        # The rest of each stamp survives; the server's own fields are not re-sent.
+        assert stamps["Account"]["written_by"] == "r2g stream"
+        assert "_rev" not in stamps["Account"]
+        assert lst.recorder.cleared == {"Account", "Case", "caseOf"}
+
+    def test_a_hash_another_writer_removed_is_not_written_back(
+        self, schema, mapping, writer, tmp_path,
+    ):
+        # Kept at the first poll; an unchecked reload then replaces the record without
+        # it. The next cycle must not grant it back.
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB(self._stamps(ref.sha256))
+        lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref)
+        lst.poll_once()
+        assert db.docs[FRESHNESS_COLLECTION]["Account"]["mapping_sha256"] == ref.sha256
+        db.docs[FRESHNESS_COLLECTION]["Account"] = {
+            "_key": "Account", "ingested_at": "2026-12-02T00:00:00+00:00", "written_by": "r2g stream",
+        }
+        lst.poll_once()
+        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
+        assert db.docs[FRESHNESS_COLLECTION]["Case"]["mapping_sha256"] == ref.sha256
+        assert "Account" in lst.recorder.not_granted
+        # A record another checked load replaced with a different fingerprint is not
+        # overwritten with this one either.
+        db.docs[FRESHNESS_COLLECTION]["Case"] = {"_key": "Case", "mapping_sha256": "cd" * 32}
+        lst.poll_once()
+        assert db.docs[FRESHNESS_COLLECTION]["Case"].get("mapping_sha256") != ref.sha256
+        assert "Case" in lst.recorder.not_granted
+
+    def test_this_runs_own_hash_leaves_a_collection_it_does_not_cover(self):
+        db = FakeDB(self._stamps("ab" * 32))
+        rec = FreshnessRecorder(
+            db, {"ACCOUNT": {"Account"}, "CASES": {"Case", "caseOf"}},
+            mapping_sha256="ab" * 32, hashed={"Account", "Case"},
+        )
+        rec.settle_mapping_hashes()
+        assert rec.kept == {"Account", "Case"}
+        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["caseOf"]
+
+    def test_the_listener_refuses_a_temporal_handler_with_an_r2rml(
+        self, schema, mapping, writer, tmp_path,
+    ):
+        from r2g.mapping_provenance import MappingProvenanceError
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        handler = CDCHandler(writer, schema, mapping, temporal=True)
+        with pytest.raises(MappingProvenanceError, match="temporal copy"):
+            SnowflakeStreamListener(URL, handler, schema, mapping, connect=lambda **_: None, r2rml=ref)
+
+    def test_clear_mapping_fingerprints_removes_every_hash_the_mapping_could_write(
+        self, schema, mapping,
+    ):
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        db = FakeDB(self._stamps("ab" * 32, names=("Account", "Case", "caseOf", "Other")))
+        assert clear_mapping_fingerprints(db, schema, mapping) == {"Account", "Case", "caseOf"}
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        assert all("mapping_sha256" not in stamps[n] for n in ("Account", "Case", "caseOf"))
+        assert stamps["Other"]["mapping_sha256"] == "ab" * 32  # not this mapping's
+
+    def test_hashes_are_settled_before_any_stream_is_read(self, schema, mapping, writer):
+        db = FakeDB(self._stamps("ab" * 32))
+        conn = _tables_conn(account_rows=[_row("INSERT", False, "r1", ID=1, NAME="Acme", NOTES="x")])
+        lst = _listener(schema, mapping, writer, conn, db=db)
+        lst.discover()
+        reads_before = []
+        real = lst.recorder.settle_mapping_hashes
+
+        def spy():
+            reads_before.append([q for q in conn.log if "R2G_ACCOUNT" in q or "R2G_CASES" in q])
+            return real()
+
+        lst.recorder.settle_mapping_hashes = spy
+        lst.poll_once()
+        assert reads_before and reads_before[0] == []
+
+    def test_a_run_without_r2rml_removes_an_old_hash_even_if_its_batch_fails(
+        self, schema, mapping, writer,
+    ):
+        # The case the review of #147 reproduced: a later run writes into the
+        # collection, its batch fails, and its stamp is not rewritten.
+        db = FakeDB(self._stamps("ab" * 32))
+        writer.insert_document.side_effect = RuntimeError("arango down")
+        conn = _tables_conn(account_rows=[_row("INSERT", False, "r1", ID=1, NAME="Acme", NOTES="x")])
+        lst = _listener(schema, mapping, writer, conn, db=db)
+        with pytest.raises(BatchNotAppliedError):
+            lst.poll_once()
+        assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
 
     def test_without_an_r2rml_stamps_carry_no_hash(self, schema, mapping, writer):
         db = FakeDB()
@@ -765,8 +894,8 @@ class TestMappingProvenance:
         assert "edge collection caseOf" in str(exc.value)
         assert conn.log == []  # refused before any SQL reached Snowflake
 
-    def test_recorder_writes_the_hash_only_on_hashed_collections(self):
-        db = FakeDB()
+    def test_recorder_writes_the_hash_only_where_kept(self):
+        db = FakeDB(self._stamps("ab" * 32, names=("Account", "Case", "caseOf")))
         rec = FreshnessRecorder(
             db, {"ACCOUNT": {"Account"}, "CASES": {"Case", "caseOf"}},
             mapping_sha256="ab" * 32, hashed={"Account", "Case"},
@@ -776,7 +905,7 @@ class TestMappingProvenance:
         rec.record(targets, {
             "R2G_ACCOUNT": StreamWatermark(T0, BASIS_SERVER_TIME),
             "R2G_CASES": StreamWatermark(T0, BASIS_SERVER_TIME),
-        })
+        })  # recording settles first, so it never runs on unsettled state
         stamps = db.docs[FRESHNESS_COLLECTION]
         assert stamps["Account"]["mapping_sha256"] == "ab" * 32
         assert stamps["Case"]["mapping_sha256"] == "ab" * 32

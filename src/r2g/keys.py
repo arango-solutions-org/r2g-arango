@@ -63,6 +63,12 @@ _NULL_COMPONENT = "%null"
 _MAX_ROW_KEY = 200
 
 
+def row_key_columns(table: Any) -> list[str]:
+    """The columns :func:`row_key` keys ``table``'s documents by, in order: its primary key,
+    or every column of a table without one. An edge reaches a document only through these."""
+    return list(table.primary_key) or [c.name for c in table.columns]
+
+
 def row_key(table: Any, row: Mapping[str, Any], separator: str) -> str:
     """The document ``_key`` for *row*, shared by vertices and the edges that point at them.
 
