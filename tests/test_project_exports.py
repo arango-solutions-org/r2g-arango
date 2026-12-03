@@ -35,6 +35,7 @@ from r2g.catalog import CatalogManager
 from r2g.config import ConfigManager
 from r2g.csi import validate_csi
 from r2g.governed import keep_version
+from r2g.log import get_logger
 from r2g.main import app
 from r2g.project_exports import (
     ARTIFACTS,
@@ -80,6 +81,9 @@ def _log_to_stderr_uncached(monkeypatch):
         cache_logger_on_first_use=False,
     )
     monkeypatch.setattr("r2g.main.setup_logging", lambda *_args, **_kwargs: None)
+    # An earlier test's CLI run may have cached r2g.main's logger on a stream since closed, which
+    # would turn a refusal reported through log.exception into "I/O operation on closed file".
+    monkeypatch.setattr("r2g.main.log", get_logger("r2g.main"))
 
 
 def _stable(text: str) -> str:
@@ -591,7 +595,8 @@ def test_a_project_export_publishes_the_file_and_its_receipt(shop, tmp_path, mon
         "options": {"label_policy": "qualify", "source_type": "postgresql",
                     "source_ref": json.loads(text)["provenance"]["source"]["ref"],
                     "validated": True, "curated_labels_sha256": None,
-                    "allow_unapplied_labels": False},
+                    "allow_unapplied_labels": False, "publisher_uri": None,
+                    "allow_collapsed_names": False},
     }
 
 
@@ -615,6 +620,128 @@ def test_options_reach_the_document_and_the_receipt(shop):
             options["validated"]) == ("mysql", "sales", "warn", False)
     source = json.loads((_files(shop) / "mapping.csi.json").read_text())["provenance"]["source"]
     assert (source["kind"], source["ref"]) == ("mysql", "sales")
+
+
+PUBLISHER = "https://publisher.example/r2g"
+
+
+def _said(result) -> str:
+    """The CLI's output on one line: Rich wraps it at the console's width, which is fixed when
+    r2g.main is first imported and can be narrow when that happens before conftest pins it."""
+    return " ".join(result.output.split())
+
+
+def test_a_publisher_export_records_the_uri_its_document_carries(shop):
+    result = _csi("--publisher-uri", PUBLISHER + "/")
+    assert result.exit_code == 0, result.output
+    document = json.loads((_files(shop) / ARTIFACTS["csi"][0]).read_text(encoding="utf-8"))
+    validate_csi(document)
+    assert document["provenance"]["publisher"] == {"uri": PUBLISHER}
+    assert document["arangoPhysicalMapping"]["entities"]["User"]["id"].startswith(PUBLISHER + "/")
+    # the normalized URI from the document, not the argument as typed
+    assert _receipt(shop)["options"]["publisher_uri"] == PUBLISHER
+
+
+def test_a_publisher_export_reads_as_current(shop, api):
+    assert _csi("--publisher-uri", PUBLISHER).exit_code == 0
+    assert _project("r2rml").exit_code == 0
+    assert _read(api)["csi"]["status"] == "current"
+
+
+@pytest.mark.parametrize("dropped", [("publisher_uri",), ("publisher_uri", "allow_collapsed_names")])
+def test_a_receipt_written_before_the_publisher_option_still_reads_as_current(shop, api, dropped):
+    _export_both()
+    path = _files(shop) / ARTIFACTS["csi"][1]
+    receipt = _receipt(shop)
+    receipt["options"] = {k: v for k, v in receipt["options"].items() if k not in dropped}
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert _read(api)["csi"]["status"] == "current"
+
+
+def test_a_bad_publisher_uri_is_refused_before_anything_is_written(shop):
+    result = _csi("--publisher-uri", "https://x.example/?q=1")
+    assert result.exit_code == 1 and "without query or fragment" in _said(result)
+    assert not (_files(shop) / ARTIFACTS["csi"][0]).exists()
+    assert not (_files(shop) / ARTIFACTS["csi"][1]).exists()
+
+
+def test_no_validate_cannot_publish_broken_ids_from_a_project(shop, monkeypatch):
+    import r2g.csi
+
+    real = r2g.csi.mapping_to_csi
+
+    def broken(*args, **kwargs):
+        document = real(*args, **kwargs)
+        entities = document["arangoPhysicalMapping"]["entities"]
+        entities["Order"]["id"] = entities["User"]["id"]
+        document["physicalMapping"] = json.loads(json.dumps(document["arangoPhysicalMapping"]))
+        return document
+
+    monkeypatch.setattr(r2g.csi, "mapping_to_csi", broken)
+    result = _csi("--publisher-uri", PUBLISHER, "--no-validate")
+    assert result.exit_code == 1 and "duplicate mapping id" in _said(result)
+    assert not (_files(shop) / ARTIFACTS["csi"][0]).exists()
+    assert not (_files(shop) / ARTIFACTS["csi"][1]).exists()
+
+
+def test_allowed_collapsed_names_are_recorded_in_the_receipt(shop):
+    _save_two_tables_on_one_collection(shop)
+    assert _csi("--allow-collapsed-names").exit_code == 0
+    assert _receipt(shop)["options"]["allow_collapsed_names"] is True
+
+
+def test_a_publisher_export_refuses_collapsed_names_even_when_allowed(shop):
+    _save_two_tables_on_one_collection(shop)
+    result = _csi("--publisher-uri", PUBLISHER, "--allow-collapsed-names")
+    assert result.exit_code == 1
+    assert not (_files(shop) / ARTIFACTS["csi"][0]).exists()
+    assert not (_files(shop) / ARTIFACTS["csi"][1]).exists()
+
+
+@pytest.mark.parametrize("name", ["../../escaped", "a/b", "a\x00b", "", ".hidden"])
+def test_an_unusable_project_name_is_refused_before_the_catalog_is_read(shop, name, monkeypatch):
+    monkeypatch.setattr(CatalogManager, "get_project",
+                        lambda self, _: pytest.fail("the catalog was read"))
+    with pytest.raises(ProjectExportError, match="not usable"):
+        resolve_project_export(name)
+
+
+def _store_project_under(catalog: CatalogManager, key: str, name: str) -> None:
+    """A catalog edited by hand so that ``key`` holds a project named ``name``."""
+    path = catalog.dir / "catalog.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["projects"][key] = {**data["projects"]["shop"], "name": name}
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", ARTIFACTS)
+@pytest.mark.parametrize("name", ["../../escaped", "a/b", "a\x00b"])
+def test_a_traversing_project_name_writes_nothing_anywhere(shop, tmp_path, kind, name):
+    _store_project_under(shop, name, name)
+    before = sorted(p for p in tmp_path.rglob("*") if p.is_file())
+    result = CliRunner().invoke(app, [f"export-{kind}", "--project", name])
+    assert result.exit_code == 1 and "Not exported" in result.output
+    assert "not usable" in _said(result)
+    assert sorted(p for p in tmp_path.rglob("*") if p.is_file()) == before
+
+
+@pytest.mark.parametrize("kind", ARTIFACTS)
+def test_a_catalog_key_that_differs_from_its_project_name_is_refused(shop, kind):
+    _store_project_under(shop, "other", "shop")
+    result = CliRunner().invoke(app, [f"export-{kind}", "--project", "other"])
+    assert result.exit_code == 1 and "stored in the catalog as 'shop'" in _said(result)
+    assert not (shop.dir / "projects" / "other").exists()
+    assert not (_files(shop) / ARTIFACTS[kind][0]).exists()
+    assert not (_files(shop) / ARTIFACTS[kind][1]).exists()
+
+
+def test_r2rml_project_export_refuses_a_csi_input(shop, tmp_path):
+    csi = tmp_path / "given.csi.json"
+    csi.write_text("{}", encoding="utf-8")
+    result = _project("r2rml", "--csi", str(csi))
+    assert result.exit_code == 2 and "cannot be combined with --csi" in _said(result)
+    assert not (_files(shop) / ARTIFACTS["r2rml"][0]).exists()
+    assert not (_files(shop) / ARTIFACTS["r2rml"][1]).exists()
 
 
 def test_curated_labels_are_recorded_by_hash_not_path(shop, tmp_path):
@@ -1137,6 +1264,9 @@ def test_a_schema_valid_csi_property_without_a_usable_name_is_malformed(shop, ap
     ("r2rml", {"options": {"concept_base": ["urn:"]}}),
     ("r2rml", {"options": {}}),
     ("csi", {"options": {"curated_labels_sha256": 7}}),
+    ("csi", {"options": {"publisher_uri": 7}}),
+    ("csi", {"options": {"publisher_uri": ["https://x.example"]}}),
+    ("csi", {"options": {"allow_collapsed_names": "yes"}}),
     ("r2rml", {"format_version": True}),
     ("r2rml", {"format_version": "1"}),
     ("r2rml", {"tenant": 7}),
@@ -1230,11 +1360,17 @@ def test_a_name_too_long_for_the_filesystem_is_malformed_through_the_api(shop, a
     assert str(shop.dir) not in response.text
 
 
-def test_two_tables_on_one_collection_are_reported_not_merged(shop, api):
+def _save_two_tables_on_one_collection(catalog: CatalogManager) -> None:
     ConfigManager.save_config(MappingConfig.model_validate({"collections": {
         t: {"source_table": t, "target_collection": "shared"} for t in ("users", "orders")},
-        "edges": []}), _mapping_path(shop))
-    _export_both()
+        "edges": []}), _mapping_path(catalog))
+
+
+def test_two_tables_on_one_collection_are_reported_not_merged(shop, api):
+    _save_two_tables_on_one_collection(shop)
+    # the CSI export refuses collapsed names by default (#141); this test is about the viewer
+    assert _csi("--allow-collapsed-names").exit_code == 0
+    assert _project("r2rml").exit_code == 0
     body = _read(api)
     published = (_files(shop) / ARTIFACTS["r2rml"][0]).read_text(encoding="utf-8")
     assert published.count("<#Shared>\n") == 2   # what the emitter really writes, unchanged
@@ -1242,6 +1378,15 @@ def test_two_tables_on_one_collection_are_reported_not_merged(shop, api):
     assert body["r2rml"]["content"] == published and body["r2rml"]["structure"] is None
     assert body["state"] == "attention" and body["comparison"]["status"] == "not_comparable"
     assert "not usable R2RML" in _rendered(body)
+
+
+def test_a_project_csi_export_refuses_collapsed_names_and_writes_nothing(shop):
+    _save_two_tables_on_one_collection(shop)
+    result = _csi()
+    assert result.exit_code == 1
+    assert "Not written" in result.output and "--allow-collapsed-names" in result.output
+    assert not (_files(shop) / ARTIFACTS["csi"][0]).exists()
+    assert not (_files(shop) / ARTIFACTS["csi"][1]).exists()
 
 
 def test_malformed_r2rml_stays_visible_with_its_line(shop, api):

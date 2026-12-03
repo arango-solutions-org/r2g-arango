@@ -805,7 +805,10 @@ def export_csi(
             {"label_policy": label_policy, "source_type": doc["provenance"]["source"]["kind"],
              "source_ref": doc["provenance"]["source"].get("ref"), "validated": validate,
              "curated_labels_sha256": curated_sha256,
-             "allow_unapplied_labels": allow_unapplied_labels},
+             "allow_unapplied_labels": allow_unapplied_labels,
+             # As the document records it, already normalized by mapping_to_csi (#122).
+             "publisher_uri": doc["provenance"].get("publisher", {}).get("uri"),
+             "allow_collapsed_names": allow_collapsed_names},
         )
         console.print(f"[green]Wrote CSI v1 document:[/green] [bold]{written}[/bold]")
         for message in collapsed:
@@ -918,6 +921,12 @@ def export_r2rml(
     from r2g.r2rml import mapping_to_r2rml
 
     _check_export_inputs(project, config_path, schema_file, schema_required=True)
+    if project is not None and csi_file is not None:
+        # The receipt does not record a CSI input, so the Studio could not show which one
+        # shaped the published predicates. Project-mode --csi is tracked separately.
+        console.print("[red]--project cannot be combined with --csi; export with --config, "
+                      "--schema and --csi instead.[/red]")
+        raise typer.Exit(code=2)
     try:
         published = resolve_project_export(project) if project is not None else None
         if published is not None:

@@ -71,12 +71,20 @@ class ProjectExport:
 def resolve_project_export(name: str) -> ProjectExport:
     """Resolve a project's mapping and the latest snapshot of its source, which is the schema
     the Studio edits against, or refuse."""
+    try:
+        validate_project_name(name)
+    except ValueError as exc:
+        raise ProjectExportError(f"Project name {name!r} is not usable: {exc}") from exc
     catalog_dir = _catalog_dir()
     _require_usable_catalog(catalog_dir)
     catalog = CatalogManager(catalog_dir)
     project = catalog.get_project(name)
     if project is None:
         raise ProjectExportError(f"Project '{name}' not found in catalog {catalog_dir}")
+    if project.name != name:
+        # The export directory is built from the name, so it must be the one the catalog holds.
+        raise ProjectExportError(
+            f"Project '{name}' is stored in the catalog as {project.name!r}; refusing to export")
     if not Path(project.mapping_config_path).is_absolute():
         raise ProjectExportError(
             f"Project '{name}' has a relative mapping path ({project.mapping_config_path}), "
@@ -97,10 +105,10 @@ def resolve_project_export(name: str) -> ProjectExport:
             f"The mapping names what snapshot {snapshot.id} does not have: " + "; ".join(problems))
     projects_root = catalog_dir.expanduser() / "projects"
     return ProjectExport(
-        name=name,
-        directory=projects_root / name,
+        name=project.name,
+        directory=projects_root / project.name,
         other_directories=tuple(projects_root / p.name for p in catalog.list_projects()
-                                if p.name != name),
+                                if p.name != project.name),
         config=config,
         mapping_sha256=mapping_sha256,
         schema=snapshot.schema_data,
@@ -383,6 +391,8 @@ def _receipt_is_well_formed(receipt: Any, kind: str) -> bool:
             and isinstance(receipt["tenant"], (str, type(None)))
             and isinstance(options, dict)
             and isinstance(options.get("curated_labels_sha256"), (str, type(None)))
+            and isinstance(options.get("publisher_uri"), (str, type(None)))
+            and isinstance(options.get("allow_collapsed_names", False), bool)
             and (kind != "r2rml" or isinstance(options.get("concept_base"), str)))
 
 
