@@ -242,6 +242,7 @@ pipx install 'r2g-arango[mysql,ui]'                 # mapping studio against MyS
 pipx install 'r2g-arango[sqlserver,ui]'             # mapping studio against SQL Server
 pipx install 'r2g-arango[postgres,kafka]'           # batch load + Kafka CDC worker
 pipx install 'r2g-arango[snowflake,ui]'             # Snowflake source via the studio
+pipx install 'r2g-arango[snowflake,ui,ontology]'    # + import a curated ontology (OWL/Turtle)
 pipx install 'r2g-arango[clickhouse,ui]'            # ClickHouse source via the studio
 pipx install 'r2g-arango[postgres,llm]'             # PG + AI ontology suggestions (Phase 10)
 pipx install 'r2g-arango[postgres,ontology]'        # PG + deterministic ontology engine (Phase 10)
@@ -342,6 +343,13 @@ In Studio, **Load** uses the direct streaming path from Snowflake to ArangoDB.
 batch artifact; it does not execute the script or create its input files. The
 bundled live demo and role/setup instructions are in
 `examples/snowflake_customer_360/README.md`.
+
+For a governed handoff built from a curated OWL/Turtle physical mapping, follow
+the [curated ontology approval-bundle workflow](docs/CURATED-ONTOLOGY-BUNDLES.md).
+It pins one source snapshot and registered ArangoDB target, reconciles the
+ontology before project creation. The secret-free package for IT to inspect
+and approve before extraction or import is designed there but not built yet
+(PRD P6.14).
 
 ### 1. Extract schema from PostgreSQL
 
@@ -546,8 +554,8 @@ r2g stream --dry-run \
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
 | `selective-reload` | Compute and execute a selective reload based on mapping changes |
 | `history` | Show load history (`--project`, `--limit`) |
-| `export-csi` | Emit a **CSI v1** conceptual-schema-interchange document (conceptual model + ArangoDB physical mapping) for federation; drives the fabric's Arango leg (`--config`, `--schema`, `--output`, `--source-type`, `--source-ref`, `--label-policy`, `--curated-labels`, `--allow-unapplied-labels`, `--validate/--no-validate`) |
-| `export-r2rml` | Emit an **R2RML** mapping (relational → RDF) for SPARQL→SQL pushdown via Ontop — the federation relational leg (`--config`, `--schema`, `--output`, `--concept-base`, `--resource-base`, `--source-type`, `--curated-labels`, `--allow-unapplied-labels`) |
+| `export-csi` | Emit a **CSI v1** conceptual-schema-interchange document (conceptual model + ArangoDB physical mapping) for federation; drives the fabric's Arango leg (`--config`, `--schema`, `--output`, `--source-type`, `--source-ref`, `--label-policy`, `--curated-labels`, `--allow-unapplied-labels`, `--publisher-uri` (publisher-scoped mapping ids; refused when two physical sources would share one conceptual name), `--allow-collapsed-names` (without a publisher URI, write a CSI that keeps only one of two sources sharing a conceptual name, which is otherwise refused), `--validate/--no-validate`) |
+| `export-r2rml` | Emit an **R2RML** mapping (relational → RDF) for SPARQL→SQL pushdown via Ontop — the federation relational leg (`--config`, `--schema`, `--output`, `--concept-base`, `--resource-base`, `--source-type`, `--curated-labels`, `--allow-unapplied-labels`, `--csi`: take collided labels' names from the CSI exported from the same mapping, so the two exports agree) |
 | `ui` | Start the Relational-to-Graph Studio web UI (requires the `ui` extra) |
 | `mcp` | Start the R2G MCP server for AI agent integration (requires the `mcp` extra) |
 
@@ -712,13 +720,45 @@ feed, how far the copy is current:
 
 | Collection | Document | Field |
 | :--- | :--- | :--- |
-| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through |
+| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through; `mapping_sha256` with `--r2rml` (below) |
 | `_r2g_cdc_streams` (system) | `_key` = the stream's name when that is a legal ArangoDB key; otherwise a readable form of it ending in a digest (`R2G_Order_Items.<16 hex digits>`) | `stream` (the name as Snowflake has it), `applied_through`, `basis`, and the last cycle's counts |
 
 `ingested_at` is the **oldest** watermark among the streams that write to that collection, and a
 lower bound: the Snowflake clock read before the stream was read, or a dynamic table's
 `data_timestamp` when older. contextual-data-fabric reads `_cdf_ingest` to cite how fresh an answer
 is.
+
+**Which mapping loaded the copy (`--r2rml`).** A consumer that serves a concept from this copy needs
+to know it was loaded through the R2RML its live query uses. Give that file:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+```
+
+Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
+object's table is in the file, the columns loaded as properties are exactly the ones the file maps,
+no mapped property is replaced by a computed value or converted by `type_overrides`, the subject IRI
+is built from the primary key, and each foreign-key edge matches one reference in the file with
+exactly its join columns. If they disagree, the run stops and names each difference.
+
+**Change capture keeps the fingerprint; it never grants it.** Before the first stream is read, a
+collection keeps `mapping_sha256` only if the file covers every write into it **and** its
+`_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
+a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
+other record of a collection the run writes has the fingerprint removed first, with or without
+`--r2rml`: the run may write into the collection before its record is next rewritten (a batch that
+fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
+long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
+fingerprint on one another writer replaced without it. Writers that are never checked against an
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
+Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
+`r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
+
+An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
+out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
+and one edge collection, a shared collection keeps it only when every table writing to it is
+covered. `--r2rml` needs a Snowflake source, since PostgreSQL change capture writes no record, and it
+cannot be combined with `--temporal`, whose versioned documents are not the rows the file describes.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every

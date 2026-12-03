@@ -7,17 +7,206 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
+  `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
+  hashes the file) and indexes each table's property columns, subject columns and foreign-key
+  references. `check_coverage` checks that a load and the file agree both ways: the columns loaded
+  as properties are exactly the ones the file maps (so a column the load or the sensitivity gate
+  leaves out is refused), no mapped property is replaced by a computed value such as a mask or
+  converted to another type by `type_overrides`, no property comes from an `rr:template` or
+  `rr:constant` object map, which a copy does not store, the subject IRI is built from the primary
+  key in key order, and each foreign-key edge matches one reference with
+  exactly its join pairs and points at the parent's primary key, while every reference the file
+  has from a table in the run is an edge the run writes. It refuses, naming each disagreement. An
+  `rr:sqlQuery` logical table, and a map with more than one value where R2RML allows one, are
+  refused. Edges the R2RML cannot express (to or from a non-entity collection) are reported as
+  unchecked.
+- **`r2g cdc-start --r2rml FILE` keeps the record of which mapping loaded the copy (#144, PRD
+  P6.18).** With a Snowflake source, the run is checked against the R2RML before ArangoDB is
+  touched and refused, naming each difference, if the two disagree. Change capture keeps the
+  fingerprint and never grants it: a collection whose `_cdf_ingest` record already carries the
+  file's SHA-256 (written by `r2g stream --r2rml`), and whose every write the file covers, keeps
+  `mapping_sha256` on each cycle's record. Before the first stream is read, the fingerprint is
+  removed from the record of every other collection the run writes, with or without `--r2rml`, so
+  content written by a batch that later fails is never vouched for by an older fingerprint. A
+  running listener re-reads each record it keeps before rewriting it, so a record another writer
+  replaced without the fingerprint does not get it back. `cdc-start` from PostgreSQL,
+  `kafka-start` and a selective reload (`SelectiveReloader.execute`, so the CLI and the Studio's
+  migrate alike), which are never checked against an R2RML, remove the fingerprint from every
+  collection they can write before writing.
+  `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
+  `r2g stream --r2rml` follows.
+- `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
+
 ### Fixed
 
-- **Snowflake snapshots record which objects are views (related to #91, PRD P6.1, P6.10).** A
-  view or materialized view is now saved with `is_view: true`. Base tables are known as tables
-  during introspection but nothing is written for them, so a snapshot without a view keeps its
-  bytes and fingerprint. A missing value stays unknown. No new snapshot format.
+- **A mapping whose edges would point at no document is refused on every load path (#154, PRD
+  P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
+  documents are keyed by their primary key in key order (or every column without one). An edge to
+  a non-primary UNIQUE key, or to a composite key's columns listed in another order, loaded edges
+  that pointed at nothing, and so did a join table whose foreign key does. Such a mapping is now
+  refused before anything is written, naming the edge and the target's key: by `validate_config`
+  (the Studio's load, migrate and arangoimport preview), `transform-edges`, `transform-all`,
+  `generate-csv-import`, `stream`, `cdc-start`, `kafka-start`, `selective-reload` and the MCP
+  server's `start_load`. Point the edge at the target's key, or leave it out.
+- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
+  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
+  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
+  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
+  without a view keeps its bytes and fingerprint. No new snapshot format.
 - **`source suggest-keys` no longer proposes keys for recognized Snowflake views.** This affects
   only sources with `include_views=true`, which is off by default. A view is reported as not
   evaluated, and a table that refers to it loses the suggested relationship too, because the view
   has no key to point at. A reviewed key overlay declaring the view's key and the reference
   restores both.
+
+## [0.16.0] — 2026-12-02
+
+### Added
+
+- **Curated ontology import and reconciliation against a pinned snapshot (#78, PRD P6.11–P6.13,
+  P6.15).** The Studio imports a local OWL or Turtle closure (no `owl:imports` URL is fetched) through
+  relational-schema-analyzer 0.17's `import_owl_bundle`, checks every mapped table or view, column,
+  key and relationship against one snapshot, and creates a project from it, bound to that snapshot
+  and a non-`_system` target. `POST /api/projects/{name}/rebase-snapshot` moves a project to its
+  source's newest snapshot, with a preview, and reruns the check. A source can include Snowflake
+  views through its `include_views` parameter. The `ontology` extra now installs what the import
+  needs (`relational-schema-analyzer[owl]`): `pip install 'r2g-arango[ui,ontology]'`. Not yet: the
+  approval package (P6.14).
+
+### Changed
+
+- **r2g requires relational-schema-analyzer 0.17 (#150).** The pin moves from
+  `>=0.16.0,<0.17.0` to `>=0.17.0,<0.18.0`, for 0.17.0's `import_owl_bundle`, which the
+  curated-ontology import (#106) calls. Nothing r2g produces changes: relational-schema-analyzer
+  0.17.0 leaves its analysis output, and so every schema fingerprint, as it was. Its other
+  changes are to its own OWL export, which r2g does not call.
+
+- **A project reads the snapshot it is pinned to, not its source's newest (#78, PRD P6.12).**
+  The Studio, the CLI's `entitlements` and `ontology suggest` commands and the MCP server's
+  `start_load` all read it, and a newer snapshot is taken up only by a rebase. On upgrade, each
+  existing project is pinned once to its source's newest snapshot, which is what it read before,
+  so nothing changes until a new snapshot is taken.
+
+### Fixed
+
+- **A curated-ontology relationship whose edges would point at no document is refused (PRD
+  P6.13).** An edge's `_to` is built from its target columns' values, and the target's documents
+  are keyed by the primary key, or by every column when there is none. A relationship to another
+  UNIQUE key, or into a view identified by its UNIQUE key, compiled as executable with only a
+  warning, so its edges would have pointed at no document. It is now the error
+  `edge-projection-required`: the ontology does not reconcile, and a project is not created or
+  rebased from it, until the relationship targets that key (an edge projection is not built yet).
+
+## [0.15.0] — 2026-12-02
+
+### Changed
+
+- **`export-csi` refuses an export in which two sources share one entity name or relationship type
+  (#137, PRD P12.17).** This is a behaviour change. Since 0.14.0 such an export was written with a
+  warning, although the document keeps only one of the sources (for example, tables `customer` and
+  `customers` both become `Customer`). It now exits 1 without writing, naming every source behind
+  each shared name. Rename one of them (a curated label, or a different target collection), or pass
+  the new `--allow-collapsed-names` to write it as before, with the warning. A publisher export
+  (`--publisher-uri`) refuses as before, and the flag does not change that. `mapping_to_csi` in
+  the library still warns rather than refuses.
+
+### Fixed
+
+- **A refused sensitive key now says what can fix it (#126, PRD P14.18).** Under a control
+  plane, a load or migration that would write a sensitive column into a key is refused, and the
+  refusal advised a reviewed key overlay naming a non-sensitive key. That does not work for a
+  table whose declared primary key is sensitive: an overlay cannot replace a declared primary key,
+  and relational-schema-analyzer ignores it with a warning. The refusal now says, per table, what
+  can: for a table without a primary key, an overlay declaring one, naming its declared unique keys
+  with no sensitive or nullable column, or `r2g source suggest-keys` when there are none (Snowflake
+  and PostgreSQL); for a sensitive declared primary key, leaving the table out or reviewing the
+  classification; for an edge, leaving the edge out. `r2g entitlements report` prints the same.
+
+- **CSI export honors `include_fields` and `exclude_fields` on renamed columns (related to #91, PRD
+  P12.1).** A rename whose source column was filtered out was still exported as a property. It is
+  now omitted, with or without a schema, unless a field expression also targets it. A curated label
+  on a removed property is now unmatched, so `export-csi` and `export-r2rml` refuse to write without
+  `--allow-unapplied-labels`, and that property's name is free for another curated rename.
+
+## [0.14.0] — 2026-12-01
+
+### Added
+
+- **Publisher-scoped mapping ids in CSI (#91, PRD P12.17).** `export-csi --publisher-uri URI` (and
+  `mapping_to_csi(publisher_uri=...)`) gives every entity, relationship and property mapping a
+  deterministic id under the URI, records it as `provenance.publisher.uri` and writes the mapping
+  again as `physicalMapping`, as arangodb-schema-analyzer 0.21 does. Ids already in a document are
+  kept. Ids follow names: the same inputs give the same ids, but a change to the schema, label
+  policy, curated labels or naming rules can change them (carrying ids across a rename is the
+  analyzer's #52). An export that would give two tables or two edge definitions one conceptual name
+  is refused, naming them. `--no-validate` skips the JSON Schema only; id integrity is always
+  checked. Without `--publisher-uri` the output is unchanged.
+
+### Changed
+
+- **`export-csi` warns when two sources share one entity name or relationship type (#137, PRD
+  P12.17).** The physical mapping is keyed by that name, so without `--publisher-uri` the export
+  kept only one of the sources: a CSI declaring `Customer` twice mapped only one of the two
+  tables, and passed validation. The output is unchanged, but each such name is now reported, as
+  a `CollapsedMappingWarning` from `mapping_to_csi` and a printed warning from `export-csi`,
+  naming every source behind it. With `--publisher-uri` it is refused, as before. Rename one of
+  the sources (a curated label, or the target collection) to keep both.
+
+- **Vendored CSI schema synced to arangodb-schema-analyzer 0.21.0 (#91, PRD P12.10, P12.14).**
+  `src/r2g/schemas/csi_v1.schema.json` now matches the analyzer's released 0.21.0 schema apart from
+  r2g's vendored-copy `description`; the new definitions are additive, so r2g's CSI output is
+  unchanged. The `[test]`/`[dev]` analyzer range is now `>=0.21.0,<0.23`. No runtime dependency.
+
+### Fixed
+
+- **A join table that is still a document collection is exported as the entity it is loaded
+  as.** `generate-config` flags a table with exactly two foreign keys and no data columns beyond
+  junction metadata (`quantity`, `created_at`, …) `is_join_table`, and keeps it a `document`
+  collection, so `transform-all` and the streaming pipeline load it as a vertex plus one edge per
+  foreign key. `export-csi` and `export-r2rml` skipped every flagged table: the CSI declared both
+  of its foreign-key relationships with a `fromEntity` it never declared, and the R2RML listed
+  both under "Skipped edges", so the many-to-many link could not be queried through the R2RML
+  mapping. Both exporters, and `export-r2rml`'s TriplesMap count, now share one rule,
+  `r2g.csi.is_entity_collection`: every collection that is not an edge collection is an entity.
+  A join table whose `collection_type` is `edge` is still not an entity, as before. **What
+  changes for an existing mapping:** each flagged join table that is still a document collection
+  gains a CSI entity, with its key and junction-metadata columns as properties, and an R2RML
+  TriplesMap that carries both foreign keys. **No property of an existing entity is renamed**,
+  unless a join table was mapped by hand into another table's collection, where that entity is
+  declared twice and its colliding properties are qualified under `qualify`.
+  The new entity's columns usually carry the same labels as properties of the tables it links
+  (`student_id`, `created_at`). The other entities' collisions are resolved among themselves
+  exactly as before, and then the join entity yields: under `qualify` and `roles` each of its
+  colliding labels is qualified on the join entity only (`enrollmentStudentId`,
+  `enrollmentCreatedAt`), recorded in `provenance.labelCollisions` with `kind: "join_entity"`;
+  `warn` records them. A declared cross-source join key stays bare on every join entity that
+  carries it, bound there or not, and on a linked entity that alone already carried the label,
+  which then shares it with the join entity (recorded `join_key`). A binding on the join table
+  alone does not exempt the linked entities' collision with each other, as before. A join key
+  bound only on the join table refuses a curated rename on the join entity alone, so a curated
+  rename of the same label on a linked entity applies as before. A curated rename that
+  applied before is refused only where its target is the join entity's name or one of its labels
+  (`Course.title` renamed to "quantity" when the join table has a `quantity` column), as P12.12
+  refuses any name another entity carries. A join table with no primary key gets an R2RML
+  subject template over its foreign-key and NOT NULL columns, not every column, so a NULL in
+  a nullable junction column such as `created_at` does not drop the row, and rows that repeat a
+  foreign-key pair (`position`) keep distinct subjects. A mapping with no such table
+  exports byte-identical CSI and R2RML.
+- **The R2RML can name collided labels as the CSI does (#17).** `export-csi` qualifies an
+  attribute label two entities share (`name` becomes `accountName` on `Account`) and records the
+  rename in `provenance.labelCollisions`; `export-r2rml` kept the bare label, so a consumer joining
+  the two files on the predicate found no column map for every renamed property. `export-r2rml
+  --csi FILE` (`mapping_to_r2rml(..., csi=...)`) now renames each column predicate as that CSI's
+  `renamedTo` renamed it for the entity, so every CSI property backed by a column has a
+  predicate map under every `--label-policy`. Relationship predicates, `rr:tableName` and
+  `rr:column` are unchanged. A CSI that renames a property of an entity the mapping does not emit
+  (another mapping, or other `--curated-labels`) is refused, as is a malformed `labelCollisions`
+  or a new name that is not a lowerCamel identifier (including one export-csi writes for a column
+  named wholly in a non-Latin script; curate it first). **What changes for a caller:** nothing without
+  `--csi`; the output is byte-identical to before.
 
 ## [0.13.0] — 2026-12-01
 
@@ -1511,7 +1700,10 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.0...v0.11.1

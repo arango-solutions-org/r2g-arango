@@ -426,7 +426,7 @@ def test_offline_schema_file_keeps_view_status(tmp_path, recorded, in_memory, af
     assert reloaded.schema_data.tables["X"].is_view is after_reload
     persisted = reloaded.model_dump(mode="json")["schema_data"]["tables"]["X"]
     assert ("is_view" in persisted) is (after_reload is True)
-    assert reloaded.schema_format_version == CURRENT_SCHEMA_FORMAT == 2
+    assert reloaded.schema_format_version == CURRENT_SCHEMA_FORMAT == 3
 
 
 def test_key_overlay_keeps_view_status(monkeypatch, tmp_path):

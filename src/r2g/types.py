@@ -93,8 +93,11 @@ class Table(_RsaTable):
 
     Serializes to r2g's historical key set (dropping RSA's ``comment`` /
     constraint / index enrichment and the ``extra`` passthrough) for byte-stable
-    snapshots. ``schema_name`` is kept only outside :data:`DEFAULT_SQL_SCHEMA`
-    (see :meth:`qualified_name`), and ``is_view`` only when true.
+    snapshots. ``is_view`` is written only when true so curated ontology
+    reconciliation can distinguish a view from a table after reload without
+    changing old table-only snapshots; ``None`` means unknown (nothing recorded
+    whether the object is a table or a view). ``schema_name`` is kept only outside
+    :data:`DEFAULT_SQL_SCHEMA` (see :meth:`qualified_name`).
     """
 
     # Narrowing the inherited RSA field to r2g's Column subclass (safe: every
