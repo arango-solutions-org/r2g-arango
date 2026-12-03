@@ -281,3 +281,52 @@ class TestPostgresSessionSmoke:
         assert isinstance(s, PostgresSession)
         assert s.schema_name == "foo"
         assert s.connection_string == "postgresql://localhost/x"
+
+
+
+class TestSnowflakeSessionBulkReadPins:
+    """Fetch sizes, cursor closing and the empty-string since value, which the tests above leave open."""
+
+    @pytest.fixture
+    def fetch_sizes(self, monkeypatch):
+        sizes: list[int] = []
+        real = _FakeSFCursor.fetchmany
+
+        def spy(cursor, size):
+            sizes.append(size)
+            return real(cursor, size)
+
+        monkeypatch.setattr(_FakeSFCursor, "fetchmany", spy)
+        return sizes
+
+    def _session(self, monkeypatch):
+        rows = [(i, f"n{i}") for i in range(5)]
+        conn = _FakeSFConnection([("COUNT(*)", ["count"], [(5,)]), ("SELECT *", ["ID", "NAME"], rows)])
+        _install_fake_snowflake(monkeypatch, lambda **kw: conn)
+        s = SnowflakeSession(
+            "snowflake://u:p@xy123/DB/SCH",
+            database="DB",
+            schema_name="SCH",
+            connect_params={"user": "u", "password": "p", "account": "xy123", "database": "DB"},
+        )
+        return s, conn
+
+    def test_count_rows_closes_its_cursor_and_filters_on_an_empty_since_value(self, monkeypatch):
+        s, conn = self._session(monkeypatch)
+        s.count_rows("USERS", since_column="UPDATED", since_value="")
+        assert conn.cursors[-1].executed == [
+            ('SELECT COUNT(*) FROM "DB"."SCH"."USERS" WHERE "UPDATED" >= %s', ("",))
+        ]
+        assert conn.cursors[-1].closed
+
+    def test_stream_rows_fetches_batch_size_rows_at_a_time(self, monkeypatch, fetch_sizes):
+        s, conn = self._session(monkeypatch)
+        assert len(list(s.stream_rows("USERS", batch_size=2))) == 5
+        assert fetch_sizes == [2, 2, 2, 2]
+        assert conn.cursors[-1].closed
+
+    def test_dump_fetches_ten_thousand_rows_at_a_time(self, monkeypatch, fetch_sizes, tmp_path):
+        s, conn = self._session(monkeypatch)
+        assert s.dump_table_to_csv("USERS", tmp_path / "u.csv") == 5
+        assert fetch_sizes == [10_000, 10_000]
+        assert conn.cursors[-1].closed

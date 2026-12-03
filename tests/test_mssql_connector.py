@@ -313,3 +313,8 @@ class TestSessionBulkReads:
 
         assert _quote_ident("a]b") == "[a]]b]"
         assert _quote_ident("x; DROP TABLE t") == "[x; DROP TABLE t]"
+
+    def test_an_empty_since_value_still_filters(self, monkeypatch):
+        session, conn = _table_session(monkeypatch)
+        session.count_rows("users", since_column="updated_at", since_value="")
+        assert conn.log == [("SELECT COUNT(*) FROM [dbo].[users] WHERE [updated_at] >= %s", ("",))]

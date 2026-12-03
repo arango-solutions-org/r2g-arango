@@ -42,6 +42,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The MCP server opens the catalog the CLI and Studio open.** It read `R2G_CATALOG_DIR` raw, so
+  `~/tenant` created a literal `./~/tenant` directory and an empty or blank value used the working
+  directory: a different, empty catalog with its own `secret.key`. The variable is now trimmed and
+  `~`-expanded, falling back to `~/.r2g`, as everywhere else.
 - **A mapping whose edges would point at no document is refused on every load path (#154, PRD
   P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
   documents are keyed by their primary key in key order (or every column without one). An edge to

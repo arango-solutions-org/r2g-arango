@@ -352,3 +352,8 @@ class TestSessionBulkReads:
 
         assert _quote_ident("a`b") == "`a``b`"
         assert _quote_ident("a\\") == "`a\\`"  # MySQL takes no backslash escapes here, unlike ClickHouse
+
+    def test_an_empty_since_value_still_filters(self, monkeypatch):
+        session, conn = _table_session(monkeypatch)
+        session.count_rows("users", since_column="updated_at", since_value="")
+        assert conn.log == [("SELECT COUNT(*) FROM `shop`.`users` WHERE `updated_at` >= %s", ("",))]
