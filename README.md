@@ -518,23 +518,37 @@ Options:
   from it (see below)
 
 **Recording which mapping loaded the copy (`--r2rml`).** A consumer such as the contextual data
-fabric answers from this copy only if it was loaded through the R2RML its live queries use. Give that
-file and r2g:
+fabric answers from this copy only if it was loaded through the R2RML its live queries use. The
+fingerprint vouches for everything in a collection, so `--r2rml` needs a load that replaces each
+collection whole: `--drop-collections` with `--on-duplicate replace` (or `error`), and not
+`--skip-existing`; anything else is refused, since documents this load did not write would survive
+under its fingerprint. Give the file:
 
-1. checks, before writing anything, that every table, loaded column and foreign-key edge of this run
-   is in the file, and stops naming each one that is not;
+```bash
+r2g stream --source crm --config mapping.yaml --r2rml crm.r2rml.ttl --drop-collections
+```
+
+and r2g:
+
+1. checks, before writing anything, that the load and the file agree both ways, and stops naming
+   each difference;
 2. deletes the `_cdf_ingest` record of every collection it is about to load, so a reload in progress,
    or one that fails, is never read as current;
-3. after the load, writes a new record for each collection that loaded without errors:
-   `ingested_at` (when loading began, in UTC: rows read later can only be newer) and, where the file
-   covers every write into the collection, `mapping_sha256`, the file's SHA-256.
+3. drops each target collection once, then loads it;
+4. after the load, writes a new record for each collection that loaded without errors:
+   `ingested_at` (when loading began, in UTC; the collection now holds only rows read since) and,
+   where the file covers every write into the collection, `mapping_sha256`, the file's SHA-256.
 
-A collection that was skipped (`--skip-existing`) or had errors gets no record. A load **without**
-`--r2rml` writes no records, but it removes `mapping_sha256` from the record of every collection it
-will load before it writes, since nothing checked what it adds; so does every other load through
-the same pipeline (the Studio's load, the MCP server's `start_load`, a selective reload). `--r2rml` cannot be combined with `--since`, which does not
-apply deletes; keep a copy current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check
-runs and nothing is cleared or written.
+A collection that had errors gets no record, whether the error is reported under the collection or
+under a label it holds (LPG). With `--include-tables` or `--exclude-tables`, a collection that tables
+outside the run also write into (the shared LPG collections, or one edge collection two edge
+definitions share) gets no record either: its other content was not loaded by this run. A load
+**without** `--r2rml` writes no records, but it removes `mapping_sha256` from the record of every
+collection it will load before it writes, since nothing checked what it adds; so does every other
+load through the same pipeline (the Studio's load, the MCP server's `start_load`, a selective
+reload). `--r2rml` cannot be combined with `--since`, which does not apply deletes; keep a copy
+current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check runs and nothing is cleared
+or written.
 
 Add `--dry-run` to preview row counts and sample documents without writing to ArangoDB:
 

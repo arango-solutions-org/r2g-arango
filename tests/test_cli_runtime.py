@@ -347,7 +347,7 @@ class TestStreamR2rml:
     def test_unreadable_r2rml_is_refused_before_connecting(self, schema_file, config_file, tmp_path):
         result, writer_cls = self._run(
             ["--schema", schema_file, "--config", config_file,
-             "--r2rml", str(tmp_path / "absent.ttl")],
+             "--r2rml", str(tmp_path / "absent.ttl"), "--drop-collections"],
             _StampDB(),
         )
         assert result.exit_code == 1
@@ -361,7 +361,7 @@ class TestStreamR2rml:
         db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})
         ran = []
         result, _ = self._run(
-            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml],
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"],
             db, run_check=lambda: ran.append(True),
         )
         out = plain_output(result)
@@ -380,7 +380,7 @@ class TestStreamR2rml:
         db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old", "mapping_sha256": "x"}})
         seen_during_load = []
         result, _ = self._run(
-            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml],
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"],
             db, run_check=lambda: seen_during_load.append(dict(db.collections["_cdf_ingest"])),
         )
         out = plain_output(result)
@@ -405,7 +405,7 @@ class TestStreamR2rml:
         failed = next(cm.target_collection for cm in config.collections.values())
         db = _StampDB()
         result, _ = self._run(
-            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml], db,
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"], db,
             results={"documents": [], "edges": [], "elapsed_seconds": 0.1,
                      "errors": {failed: ["boom"]}},
         )
@@ -423,11 +423,23 @@ class TestStreamR2rml:
         assert result.exit_code == 0, out
         assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in out
 
+    def test_a_skipped_collection_gets_no_record(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        config = ConfigManager.load_config(config_file)
+        skipped = next(cm.target_collection for cm in config.collections.values())
+        db = _StampDB()
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"], db,
+            results={"documents": [], "edges": [], "elapsed_seconds": 0.1, "skipped": [skipped]},
+        )
+        assert result.exit_code == 0, plain_output(result)
+        assert skipped not in db.collections["_cdf_ingest"]
+
     def test_dry_run_checks_but_neither_clears_nor_records(self, schema_file, config_file, tmp_path):
         r2rml = self._r2rml(tmp_path, schema_file, config_file)
         db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})
         result, _ = self._run(
-            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--dry-run"], db,
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections", "--dry-run"], db,
         )
         assert result.exit_code == 0, plain_output(result)
         assert "covers this run" in plain_output(result)

@@ -1098,6 +1098,17 @@ def stream(
                 "full load, or keep the copy current with `r2g cdc-start --r2rml`."
             )
             raise typer.Exit(code=2)
+        # The fingerprint vouches for everything in a collection, so a checked load
+        # must replace it whole: no document from an earlier load or a since-deleted
+        # row may survive (found in the review of #149).
+        if not drop_collections or on_duplicate not in ("replace", "error") or skip_existing:
+            console.print(
+                "[red]--r2rml needs a load that replaces each collection whole:[/red] pass "
+                "--drop-collections with --on-duplicate replace (or error), and not "
+                "--skip-existing. Otherwise documents this load did not write would sit "
+                "under its fingerprint."
+            )
+            raise typer.Exit(code=2)
         from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
 
         try:
@@ -1326,11 +1337,14 @@ def stream(
 
 @dataclass(frozen=True)
 class _StreamProvenance:
-    """What ``stream --r2rml`` checked: the physical collections the run writes and
-    those whose every write the R2RML covers."""
+    """What ``stream --r2rml`` checked: the physical collections the run writes, those
+    other tables also write into (no record), those whose every write the R2RML
+    covers, and each mapping name's physical collection."""
 
     physical: frozenset[str]
     hashed: frozenset[str]
+    shared_outside_run: frozenset[str]
+    physical_of: dict[str, str]
 
 
 def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> _StreamProvenance:
@@ -1345,25 +1359,45 @@ def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> 
     for p in planned:
         writes.setdefault(p.table, set()).add(p.physical)
     physical = frozenset(p.physical for p in planned)
-    hashed = hashed_collections(coverage, mapping, writes)
+    # A table filter leaves other tables' content in a collection they share with
+    # this run (LPG, or two edge definitions on one collection): that content is
+    # neither checked nor current, so the collection gets no record at all.
+    in_run = {(p.table, p.collection) for p in planned}
+    shared_outside_run = frozenset(
+        p.physical for p in pipeline.planned_writes(ignore_filters=True)
+        if p.physical in physical and (p.table, p.collection) not in in_run
+    )
+    hashed = frozenset(hashed_collections(coverage, mapping, writes)) - shared_outside_run
     console.print(
         f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run"
     )
-    missed = sorted(physical - hashed)
+    if shared_outside_run:
+        console.print(
+            f"  [yellow]No record for {', '.join(sorted(shared_outside_run))}:[/yellow] "
+            f"tables this run filters out also write into them"
+        )
+    missed = sorted(physical - hashed - shared_outside_run)
     if missed:
         console.print(
             f"  [yellow]No mapping_sha256 on {', '.join(missed)}:[/yellow] the R2RML does "
-            f"not express every write into them (an edge to or from a non-entity collection)"
+            f"not cover every write into them (an edge to or from a non-entity collection)"
         )
-    return _StreamProvenance(physical=physical, hashed=frozenset(hashed))
+    return _StreamProvenance(
+        physical=physical, hashed=hashed, shared_outside_run=shared_outside_run,
+        physical_of={p.collection: p.physical for p in planned},
+    )
 
 
 def _stamp_stream(
     writer: Any, provenance: _StreamProvenance, r2rml: Any, results: dict, started: datetime,
 ) -> None:
     """Write the _cdf_ingest record of each collection the run loaded without error."""
-    failed = set(results.get("errors") or {}) | set(results.get("skipped") or [])
-    loaded = provenance.physical - failed
+    # The pipeline keys some errors by the mapping's name (a delegation error under
+    # LPG is keyed by the label, not the shared collection): map them to physical
+    # names, so an error anywhere in a collection withholds its record.
+    reported = set(results.get("errors") or {}) | set(results.get("skipped") or [])
+    failed = {provenance.physical_of.get(name, name) for name in reported}
+    loaded = provenance.physical - failed - provenance.shared_outside_run
     writer.ensure_database()
     try:
         stamps = write_load_stamps(
