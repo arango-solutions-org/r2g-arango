@@ -529,9 +529,10 @@ file and r2g:
    `ingested_at` (when loading began, in UTC: rows read later can only be newer) and, where the file
    covers every write into the collection, `mapping_sha256`, the file's SHA-256.
 
-A collection that was skipped (`--skip-existing`) or had errors gets no record. A record is always
-replaced whole, so a later writer that does not know about `mapping_sha256` drops it rather than
-leaving it beside data it did not check. `--r2rml` cannot be combined with `--since`, which does not
+A collection that was skipped (`--skip-existing`) or had errors gets no record. A load **without**
+`--r2rml` writes no records, but it removes `mapping_sha256` from the record of every collection it
+will load before it writes, since nothing checked what it adds; so does every other load through
+the same pipeline (the Studio's load, the MCP server's `start_load`, a selective reload). `--r2rml` cannot be combined with `--since`, which does not
 apply deletes; keep a copy current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check
 runs and nothing is cleared or written.
 
@@ -770,8 +771,9 @@ other record of a collection the run writes has the fingerprint removed first, w
 fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
 long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
 fingerprint on one another writer replaced without it. Writers that are never checked against an
-R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
-Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, a selective reload from the CLI or the Studio's
+migrate, and any bulk load without `--r2rml`, including the Studio's and MCP's) remove the
+fingerprint from every collection they can write before they write. So load the copy with
 `r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
 
 An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from r2g.dlq import DeadLetterQueue
 from r2g.connectors.base import SourceConnector
 from r2g.connectors.session import SourceSession
+from r2g.freshness import strip_fingerprints
 from r2g.log import get_logger
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -151,6 +152,8 @@ class StreamingPipeline:
         self.include_tables: set[str] | None = include_tables
         self.exclude_tables: set[str] | None = exclude_tables
         self.skip_existing = skip_existing
+        #: Collections whose mapping fingerprint this run removed before writing.
+        self.fingerprints_cleared: list[str] = []
         self.since = since
         self.since_column = since_column
         self.dlq = dlq
@@ -721,6 +724,13 @@ class StreamingPipeline:
         self.writer.connect()
         if not self.dry_run:
             self._check_delegations()
+            # A load is not checked against an R2RML here (``stream --r2rml`` does its
+            # own check and records): a fingerprint a checked load left on a
+            # collection this run writes must not vouch for it (r2g-arango#144).
+            # Before any write, for every caller: the CLI, the Studio, MCP, reloads.
+            self.fingerprints_cleared = strip_fingerprints(
+                self.writer.db, {p.physical for p in self.planned_writes()},
+            )
 
         # Drop the existing named graph before any collections: ArangoDB will
         # not drop a collection while it is part of a graph (ERR 1942). The
@@ -772,4 +782,6 @@ class StreamingPipeline:
             result["errors"] = self.errors
         if self.skipped:
             result["skipped"] = self.skipped
+        if self.fingerprints_cleared:
+            result["fingerprints_cleared"] = self.fingerprints_cleared
         return result

@@ -101,7 +101,7 @@ from r2g.connectors.snowflake import (
     _load_snowflake_connector,
     _parse_snowflake_url,
 )
-from r2g.freshness import FRESHNESS_COLLECTION, ensure_system_collection
+from r2g.freshness import FRESHNESS_COLLECTION, ensure_system_collection, strip_fingerprints
 from r2g.log import get_logger
 from r2g.mapping_provenance import (
     Coverage,
@@ -380,25 +380,14 @@ class FreshnessRecorder:
             name for name in self.hashed
             if existing.get(name, {}).get("mapping_sha256") == self.mapping_sha256
         }
-        def without_hash(doc: dict[str, Any]) -> dict[str, Any]:
-            # Replaced whole: keep _key and the stamp's own fields; drop the hash and
-            # the server's _id / _rev.
-            return {
-                k: v for k, v in doc.items()
-                if k == "_key" or (k != "mapping_sha256" and not k.startswith("_"))
-            }
-
         stale = [
-            without_hash(doc) for name, doc in sorted(existing.items())
+            name for name, doc in sorted(existing.items())
             if "mapping_sha256" in doc and name not in kept
         ]
-        if stale:
-            self._ensure(FRESHNESS_COLLECTION).insert_many(
-                stale, overwrite=True, raise_on_document_error=True,
-            )
+        cleared = strip_fingerprints(self.db, stale) if stale else []
         self.kept = frozenset(kept)
         self.not_granted = frozenset(self.hashed - kept)
-        self.cleared = frozenset(d["_key"] for d in stale)
+        self.cleared = frozenset(cleared)
         self._settled = True
         if self.kept or self.not_granted or self.cleared:  # nothing to say otherwise
             logger.info(

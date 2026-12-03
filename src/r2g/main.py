@@ -1301,6 +1301,12 @@ def stream(
             )
             if graph_name:
                 console.print(f"[green]Named graph '{graph_name}' created.[/green]")
+            if results.get("fingerprints_cleared"):
+                console.print(
+                    f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                    f"{', '.join(results['fingerprints_cleared'])}: this load was not checked "
+                    f"against an R2RML (pass --r2rml to record one)"
+                )
             if provenance is not None and r2rml_ref is not None:
                 _stamp_stream(writer, provenance, r2rml_ref, results, load_started)
 

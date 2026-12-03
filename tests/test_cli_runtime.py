@@ -413,6 +413,16 @@ class TestStreamR2rml:
         assert failed not in db.collections["_cdf_ingest"]
         assert f"No record for {failed}" in plain_output(result)
 
+    def test_an_unchecked_load_reports_the_fingerprints_it_removed(self, schema_file, config_file):
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file], _StampDB(),
+            results={"documents": [], "edges": [], "elapsed_seconds": 0.1,
+                     "fingerprints_cleared": ["users"]},
+        )
+        out = plain_output(result)
+        assert result.exit_code == 0, out
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in out
+
     def test_dry_run_checks_but_neither_clears_nor_records(self, schema_file, config_file, tmp_path):
         r2rml = self._r2rml(tmp_path, schema_file, config_file)
         db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})

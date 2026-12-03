@@ -67,6 +67,32 @@ def clear_stamps(db: Any, collections: Iterable[str]) -> list[str]:
     return removed
 
 
+def strip_fingerprints(db: Any, collections: Iterable[str]) -> list[str]:
+    """Remove ``mapping_sha256`` from the records of ``collections``; keep the rest.
+
+    For any write not checked against an R2RML: a fingerprint a checked load left
+    must not vouch for what this write adds (r2g-arango#144). Each record is replaced
+    whole without the fingerprint, keeping ``_key`` and its own fields and dropping
+    the server's ``_id`` and ``_rev``. Returns the collections it removed one from.
+    """
+    names = sorted({c for c in collections if c})
+    if not names or not db.has_collection(FRESHNESS_COLLECTION):
+        return []
+    coll = db.collection(FRESHNESS_COLLECTION)
+    stripped = []
+    for name in names:
+        doc = coll.get(name)
+        if doc is not None and "mapping_sha256" in doc:
+            stripped.append({
+                k: v for k, v in doc.items()
+                if k == "_key" or (k != "mapping_sha256" and not k.startswith("_"))
+            })
+    if stripped:
+        coll.insert_many(stripped, overwrite=True, raise_on_document_error=True)
+        logger.info("freshness_fingerprints_removed", collections=[d["_key"] for d in stripped])
+    return [d["_key"] for d in stripped]
+
+
 def write_load_stamps(
     db: Any,
     collections: Iterable[str],

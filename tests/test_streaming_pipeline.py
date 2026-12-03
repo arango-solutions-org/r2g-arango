@@ -812,3 +812,59 @@ class TestPlannedWrites:
         )
         physical = {p.collection: p.physical for p in pipeline.planned_writes()}
         assert physical == {"users": "nodes", "orders": "nodes", "orders_to_users": "edges"}
+
+
+class TestRunRemovesFingerprints:
+    """An unchecked load removes mapping fingerprints before it writes (#144)."""
+
+    @staticmethod
+    def _stamp_db(names):
+        class Coll:
+            def __init__(self, docs):
+                self.docs = docs
+
+            def get(self, document):
+                return self.docs.get(document)
+
+            def insert_many(self, documents, overwrite=False, raise_on_document_error=False):
+                for d in documents:
+                    self.docs[d["_key"]] = dict(d)
+
+        class DB:
+            def __init__(self):
+                self.docs = {n: {"_key": n, "mapping_sha256": "ab" * 32} for n in names}
+
+            def has_collection(self, name):
+                return name == "_cdf_ingest"
+
+            def collection(self, name):
+                return Coll(self.docs)
+
+        return DB()
+
+    def _pipeline(self, simple_schema, simple_config, mock_writer, db, **kw):
+        mock_writer.db = db
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        return _pipeline(source_connector=connector, arango_writer=mock_writer,
+                         schema=simple_schema, config=simple_config, **kw)
+
+    def test_fingerprints_go_before_the_first_write(self, simple_schema, simple_config, mock_writer):
+        db = self._stamp_db(["users", "orders", "orders_to_users", "elsewhere"])
+        seen = []
+        mock_writer.ensure_collection.side_effect = lambda name, **kw: seen.append(
+            "mapping_sha256" in db.docs.get(name, {})
+        )
+        pipeline = self._pipeline(simple_schema, simple_config, mock_writer, db)
+        result = pipeline.run()
+        assert seen and not any(seen)
+        assert result["fingerprints_cleared"] == ["orders", "orders_to_users", "users"]
+        assert db.docs["elsewhere"]["mapping_sha256"] == "ab" * 32
+
+    def test_a_dry_run_removes_nothing(self, simple_schema, simple_config, mock_writer):
+        db = self._stamp_db(["users"])
+        pipeline = self._pipeline(simple_schema, simple_config, mock_writer, db, dry_run=True)
+        result = pipeline.run()
+        assert "fingerprints_cleared" not in result
+        assert db.docs["users"]["mapping_sha256"] == "ab" * 32

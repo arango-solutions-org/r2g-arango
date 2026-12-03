@@ -11,6 +11,7 @@ from r2g.freshness import (
     clear_stamps,
     ensure_system_collection,
     iso_utc,
+    strip_fingerprints,
     write_load_stamps,
 )
 
@@ -28,6 +29,9 @@ class FakeCollection:
         assert overwrite and raise_on_document_error
         for d in documents:
             self.docs[d["_key"]] = dict(d)  # replaced whole, as overwrite does
+
+    def get(self, document):
+        return self.docs.get(document)
 
     def delete(self, document, ignore_missing=False):
         assert ignore_missing
@@ -131,3 +135,22 @@ def test_ensure_reraises_a_real_failure():
     db.create_collection = failing_create
     with pytest.raises(RuntimeError, match="forbidden"):
         ensure_system_collection(db, FRESHNESS_COLLECTION)
+
+
+def test_strip_removes_only_the_fingerprint():
+    db = FakeDB({FRESHNESS_COLLECTION: {
+        "users": {"_key": "users", "_id": "_cdf_ingest/users", "_rev": "1",
+                  "ingested_at": "2026-12-01T00:00:00+00:00", "mapping_sha256": SHA},
+        "orders": {"_key": "orders", "ingested_at": "2026-12-01T00:00:00+00:00"},
+        "other": {"_key": "other", "mapping_sha256": SHA},
+    }})
+    assert strip_fingerprints(db, ["users", "orders", "absent"]) == ["users"]
+    docs = db.collections[FRESHNESS_COLLECTION]
+    assert docs["users"] == {"_key": "users", "ingested_at": "2026-12-01T00:00:00+00:00"}
+    assert docs["other"]["mapping_sha256"] == SHA  # not asked for
+
+
+def test_strip_without_the_collection_does_nothing():
+    db = FakeDB()
+    assert strip_fingerprints(db, ["users"]) == []
+    assert db.created == []

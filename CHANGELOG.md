@@ -43,7 +43,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as current. After the load, each collection that loaded without errors gets a new record:
   `ingested_at` (when loading began) and, where the file covers every write into it,
   `mapping_sha256`. Skipped collections and collections with errors get none. Refused with
-  `--since`, which does not apply deletes. Without `--r2rml`, `stream` writes no records, as before.
+  `--since`, which does not apply deletes. Without `--r2rml`, `stream` writes no records, but
+  `StreamingPipeline.run` now removes `mapping_sha256` from the record of every collection a load
+  will write, before writing, for every caller (the CLI, the Studio's load, MCP's `start_load`, a
+  selective reload): an unchecked load must not keep a checked load's fingerprint.
 - `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
   `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
   write.
