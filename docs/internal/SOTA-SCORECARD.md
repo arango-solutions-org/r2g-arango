@@ -246,7 +246,7 @@ The reference point is the baseline from the competitor set: a hand-written scri
 
 **The question:** how many of the sources customers actually use can r2g read, and how well?
 
-**Evidence:** seven source types are registered at `src/r2g/connectors/base.py:83`:
+**Evidence:** seven source types are registered at `src/r2g/connectors/base.py:85`:
 
 | Source | Evidence |
 |---|---|

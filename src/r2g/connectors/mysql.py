@@ -47,12 +47,12 @@ a clean message.
 
 from __future__ import annotations
 
-import csv
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
+from r2g.connectors.base import execute_since, write_rows_csv
 from r2g.log import get_logger
 from r2g.security import connection_error, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
@@ -346,16 +346,9 @@ class MySQLSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> int:
-        q = self._qualified(table)
-        conn = self.connection
-        with conn.cursor() as cur:
-            if since_column and since_value is not None:
-                cur.execute(
-                    f"SELECT COUNT(*) FROM {q} WHERE {_quote_ident(since_column)} >= %s",  # noqa: S608
-                    (since_value,),
-                )
-            else:
-                cur.execute(f"SELECT COUNT(*) FROM {q}")  # noqa: S608
+        with self.connection.cursor() as cur:
+            select = f"SELECT COUNT(*) FROM {self._qualified(table)}"  # noqa: S608
+            execute_since(cur, select, _quote_ident, since_column, since_value)
             row = cur.fetchone()
             return int(row[0]) if row else 0
 
@@ -374,16 +367,8 @@ class MySQLSession:
         not blow up memory.
         """
         pymysql = _load_pymysql()
-        q = self._qualified(table)
-        conn = self.connection
-        with conn.cursor(pymysql.cursors.SSDictCursor) as cur:
-            if since_column and since_value is not None:
-                cur.execute(
-                    f"SELECT * FROM {q} WHERE {_quote_ident(since_column)} >= %s",  # noqa: S608
-                    (since_value,),
-                )
-            else:
-                cur.execute(f"SELECT * FROM {q}")  # noqa: S608
+        with self.connection.cursor(pymysql.cursors.SSDictCursor) as cur:
+            execute_since(cur, f"SELECT * FROM {self._qualified(table)}", _quote_ident, since_column, since_value)  # noqa: S608
             yield from cur
 
     def dump_table_to_csv(
@@ -400,22 +385,10 @@ class MySQLSession:
         any table the user can ``SELECT``.
         """
         pymysql = _load_pymysql()
-        q = self._qualified(table)
-        out_path = Path(out_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self.connection
-        total = 0
-        with conn.cursor(pymysql.cursors.SSCursor) as cur:
-            cur.execute(f"SELECT * FROM {q}")  # noqa: S608
-            col_names = [d[0] for d in (cur.description or [])]
-            with out_path.open("w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f, lineterminator="\n")
-                if header:
-                    writer.writerow(col_names)
-                for row in cur:
-                    writer.writerow(["" if v is None else v for v in row])
-                    total += 1
-        return total
+        with self.connection.cursor(pymysql.cursors.SSCursor) as cur:
+            cur.execute(f"SELECT * FROM {self._qualified(table)}")  # noqa: S608
+            columns = [d[0] for d in (cur.description or [])]
+            return write_rows_csv(out_path, columns, cur, header=header)
 
 
 __all__ = ["MySQLConnector", "MySQLSession"]
