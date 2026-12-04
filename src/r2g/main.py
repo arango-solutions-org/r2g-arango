@@ -4026,6 +4026,8 @@ def catalog_import_source(
             catalog_name=name,
             catalog_asset_fqn=asset_fqn,
         )
+    except typer.Exit:
+        raise
     except ValueError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)

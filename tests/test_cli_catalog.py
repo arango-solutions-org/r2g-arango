@@ -182,4 +182,10 @@ class TestCatalogImportSource:
         out = plain_output(r)
         assert r.exit_code == 1, out
         assert "403 Forbidden" in out and "no source was stored" in out
+        # The exit was caught again by the generic handler, which printed a second, empty
+        # "Import failed:" and logged a stack trace (audit of #158).
+        assert out.count("Import failed:") == 1
+        import r2g.main
+
+        r2g.main.log.exception.assert_not_called()
         assert mgr.get_source("shop_src") is None
