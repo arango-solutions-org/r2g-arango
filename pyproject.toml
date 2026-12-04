@@ -111,8 +111,18 @@ sqlserver = ["pymssql>=2.2.0,<3.0"]
 snowflake = ["snowflake-connector-python>=3.12,<4.0"]
 clickhouse = ["clickhouse-connect>=0.7,<1.0"]
 kafka = ["confluent-kafka>=2.3.0,<3.0"]
+# Delta Lake change capture (src/r2g/cdc/delta_lake.py, r2g-arango#145). 1.x returns the
+# change feed as an Arrow C stream, read through pyarrow. Floor at 1.6.6, the newest release
+# that still installs on Python 3.10 (1.7 needs 3.11); the reader's tests pass on 1.6.6 under
+# 3.10 and on 1.7.0 under 3.12.
+delta = ["deltalake>=1.6.6,<2.0", "pyarrow>=21"]
 ui = [
   "fastapi>=0.110.0,<1.0",
+  # Workaround for an upstream break, not a requirement of r2g's: opentelemetry-api
+  # 1.46.0 makes get_logger's version keyword-only, and FastAPI 0.165.1's request
+  # telemetry still passes it positionally, so every request fails with a TypeError.
+  # Remove once FastAPI releases a fix (r2g-arango#168).
+  "opentelemetry-api<1.46",
   "uvicorn[standard]>=0.27.0,<1.0",
   "httpx>=0.27.0,<1.0",
   "python-multipart>=0.0.9,<1.0",
@@ -124,7 +134,7 @@ llm = ["httpx>=0.27.0,<1.0"]
 # needs its `owl` extra (rdflib). RSA itself is a core dependency (see
 # [project].dependencies); this adds only what reading OWL needs.
 ontology = ["relational-schema-analyzer[owl]>=0.17.0,<0.18.0"]
-all = ["r2g-arango[postgres,mysql,sqlserver,snowflake,clickhouse,kafka,ui,mcp,openmetadata,llm,ontology]"]
+all = ["r2g-arango[postgres,mysql,sqlserver,snowflake,clickhouse,kafka,delta,ui,mcp,openmetadata,llm,ontology]"]
 # fakesnow (an in-process Snowflake emulator) is here, not only in dev: CI's test
 # job installs [all,test], and tests/test_cli_suggest_keys.py skips without it.
 test = [
