@@ -342,6 +342,12 @@ class CollectionMapping(BaseModel):
     #: Nothing reads them outside a control plane.
     term: Optional[str] = None
     field_terms: Dict[str, str] = Field(default_factory=dict)
+    #: The identity this collection's documents are keyed by, in order, when it is not
+    #: the table's primary key: one of the table's UNIQUE keys, selected by the ontology
+    #: import (P6.13, r2g-arango#157). Empty means the primary key, or every column of a
+    #: table without one. Declared last and omitted while empty, so mappings written
+    #: before it serialize byte-identically.
+    key_fields: List[str] = Field(default_factory=list)
 
     @field_validator("term")
     @classmethod
@@ -367,6 +373,8 @@ class CollectionMapping(BaseModel):
             full.pop("term", None)
         if not full.get("field_terms"):
             full.pop("field_terms", None)
+        if not full.get("key_fields"):
+            full.pop("key_fields", None)
         return full
 
     @property

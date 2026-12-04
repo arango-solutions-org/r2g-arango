@@ -16,7 +16,7 @@ from r2g.cdc.models import (
     ChangeEvent,
     ChangeOperation,
 )
-from r2g.keys import row_key
+from r2g.keys import UnkeyableRowError, row_key
 from r2g.log import get_logger
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
@@ -106,10 +106,13 @@ class DeltaTransformer:
         from r2g.config import ConfigManager
 
         target_by_source = ConfigManager.target_by_source_table(self.config)
+        from r2g.config import selected_keys
+
         return EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
+            source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
             from_name=target_by_source.get(edge_def.from_collection),
             to_name=target_by_source.get(edge_def.to_collection),
             # Full endpoint label sets, matching what the node documents carry
@@ -193,13 +196,20 @@ class DeltaTransformer:
         table_def = self.schema.tables.get(table_name)
         if table_def is None:
             return None
-        if not table_def.primary_key and any(c.name not in row for c in table_def.columns):
+        mapping_entry = self._cm_by_table.get(table_name)
+        key_fields = mapping_entry[1].key_fields if mapping_entry is not None else None
+        if (not key_fields and not table_def.primary_key
+                and any(c.name not in row for c in table_def.columns)):
             # A keyless table is keyed by every column, so only the full old row
             # (Postgres: REPLICA IDENTITY FULL) can address its document.
             return None
         try:
-            key = row_key(table_def, row, self.config.key_separator)
-        except ValueError:  # a PK column missing from the old row
+            key = row_key(table_def, row, self.config.key_separator, key_fields=key_fields)
+        except UnkeyableRowError as exc:  # the old row lacks the selected identity
+            raise UnkeyableRowError(
+                f"{table_name}: the old row does not carry its identity "
+                f"({', '.join(key_fields or ())}): {exc}") from None
+        except ValueError:  # a key column missing from the old row
             return None
         if self._lpg is not None:
             # This key is built here rather than by NodeTransformer (a delete
@@ -242,7 +252,7 @@ class DeltaTransformer:
             if node_xform is None:
                 return deltas
             row = event.new_row or {}
-            doc = node_xform.transform_row(row)
+            doc = node_xform.transform_row(row)  # UnkeyableRowError: a NULL identity
             deltas.append(ArangoDelta(
                 operation=arango_op,
                 collection=self._node_collection(cm),

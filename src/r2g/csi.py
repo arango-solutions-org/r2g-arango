@@ -161,11 +161,15 @@ def _structural_columns(config: MappingConfig, schema: Optional[Schema]):
     decide this is data it already holds, so the classification is mechanical
     rather than a heuristic that needs tuning.
     """
+    from r2g.config import selected_keys
+
     pk_columns: set = set()
     fk_columns: set = set()
+    selected = selected_keys(config)
     if schema is not None:
         for table_name, table in schema.tables.items():
-            for col in table.primary_key or []:
+            # The identity ``_key`` carries: the mapping's selected key (#157), else the PK.
+            for col in selected.get(table_name) or table.primary_key or []:
                 pk_columns.add((table_name, col))
             for fk in table.foreign_keys or []:
                 for col in fk.columns:

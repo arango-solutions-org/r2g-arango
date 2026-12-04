@@ -1117,7 +1117,8 @@ class CsvImportGenerator:
         field expression (a mask included), an include or exclude filter, or a
         mapping-level type override would be silently ignored: a masked or
         excluded column would load in clear, and a computed field would be
-        missing. Renames via ``field_mappings`` are reproduced with
+        missing. A selected identity (``key_fields``) would be keyed by the primary
+        key instead. Renames via ``field_mappings`` are reproduced with
         ``--translate``, and an identity expression that leaves a column as it
         is changes nothing, so neither is refused.
         """
@@ -1136,6 +1137,12 @@ class CsvImportGenerator:
             if mapping.exclude_fields:
                 features.append(
                     f"excluded fields ({', '.join(sorted(mapping.exclude_fields))})"
+                )
+            if mapping.key_fields:
+                # The script keys documents, and the edges into them, by the primary key
+                # inside arangoimport, which turns a NULL into "" (#157).
+                features.append(
+                    f"a selected identity ({', '.join(mapping.key_fields)}), not the primary key"
                 )
             if features:
                 problems.append(f"{key}: {'; '.join(features)}")

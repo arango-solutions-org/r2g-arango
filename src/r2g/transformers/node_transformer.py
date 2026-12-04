@@ -178,7 +178,8 @@ class NodeTransformer:
         return str(value)
 
     def _generate_key(self, row: Dict[str, Any]) -> Optional[str]:
-        key = row_key(self.table_def, row, self.key_separator)
+        key = row_key(self.table_def, row, self.key_separator,
+                      key_fields=self._mapping.key_fields if self._mapping is not None else None)
         if self.lpg is not None:
             # ``customers/1`` and ``orders/1`` are distinct in the pg layout but
             # both become ``nodes/1`` once collapsed into one collection — the

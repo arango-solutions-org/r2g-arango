@@ -258,7 +258,16 @@ class CDCHandler:
         if self.skip_noop_updates and self.is_noop_update(event):
             self.stats.noop_updates_skipped += 1
             return []
-        deltas = self.transformer.transform(event)
+        from r2g.keys import UnkeyableRowError
+
+        try:
+            deltas = self.transformer.transform(event)
+        except UnkeyableRowError as exc:
+            # Its document cannot be addressed (#157): a failure, counted and logged,
+            # never a silent no-op, and not a reason to stop the stream.
+            self.stats.deltas_failed += 1
+            logger.error("cdc_row_not_keyable", table=event.table_name, error=str(exc))
+            return []
 
         for delta in deltas:
             self._apply_delta(delta, lsn=event.lsn)

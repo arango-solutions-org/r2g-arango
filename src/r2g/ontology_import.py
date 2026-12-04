@@ -22,6 +22,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from r2g.catalog import CatalogManager, OntologyArtifact, OntologyBundle
+from r2g.keys import approved_keys, row_key_columns
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 MAX_ONTOLOGY_FILE_BYTES = 50 * 1024 * 1024
@@ -452,6 +453,21 @@ def compile_ontology_mapping(
                     source_object=table_name,
                 )
             )
+        elif key_fields not in approved_keys(table):
+            # Rows sharing a value of anything but an approved key would collapse into
+            # one document (P6.13).
+            report.issues.append(
+                ReconciliationIssue(
+                    severity="error",
+                    code="identity-not-approved",
+                    message=(
+                        f"Identity ({', '.join(key_fields)}) for '{table_name}' is not its "
+                        "primary key or one of its UNIQUE keys"
+                    ),
+                    ontology_term=term,
+                    source_object=table_name,
+                )
+            )
         keys_by_table[table_name] = key_fields
         collection_data: dict[str, Any] = {
             "source_table": table_name,
@@ -460,7 +476,9 @@ def compile_ontology_mapping(
             "field_mappings": field_mappings,
             "field_terms": field_terms,
             "term": term,
-            "key_fields": key_fields,
+            # Carried to every key builder (#157). Left out when it is the primary key,
+            # which the loader uses anyway, so those mappings keep their bytes.
+            "key_fields": key_fields if key_fields != list(table.primary_key) else [],
         }
         collections[table_name] = CollectionMapping.model_validate(collection_data)
         report.matched_entities += 1
@@ -549,12 +567,12 @@ def compile_ontology_mapping(
                 )
                 continue
         # An edge's _to is built from to_columns' values, and the target's documents are
-        # keyed by row_key: the table's primary key, or every column without one. Any
-        # other key (an alternate UNIQUE key, or a view's selected identity) would give
-        # edges that point at no document, and no edge projection exists yet, so the
-        # mapping fails closed (P6.13).
+        # keyed by row_key: the identity selected for it above (#157), else its primary
+        # key, else every column. Any other key (an alternate UNIQUE key that is not the
+        # target's identity) would give edges that point at no document, and no edge
+        # projection exists yet, so the mapping fails closed (P6.13).
         target = schema.tables[target_table]
-        loader_key = list(target.primary_key) or [column.name for column in target.columns]
+        loader_key = keys_by_table.get(target_table) or row_key_columns(target, key_fields=None)
         if to_columns != loader_key:
             report.projected_edges_required += 1
             report.issues.append(

@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 from r2g.connectors.base import SourceConnector
 from r2g.connectors.session import SourceSession
 from r2g.freshness import strip_fingerprints
+from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -491,7 +492,7 @@ class StreamingPipeline:
             if self._should_skip_collection(w, target):
                 return (target, 0)
 
-        if not table_def.primary_key:
+        if not table_def.primary_key and not cm.key_fields:
             logger.warning(
                 "table_has_no_primary_key",
                 table=table_name,
@@ -537,7 +538,14 @@ class StreamingPipeline:
             since_column=since_col,
             since_value=self.since if since_col else None,
         ):
-            doc = transformer.transform_row(row)
+            try:
+                doc = transformer.transform_row(row)
+            except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
+                with self._lock:
+                    errs = self.errors.setdefault(target, [])
+                    if len(errs) < 50:
+                        errs.append(f"row not loaded: {exc}")
+                continue
             if len(samples) < self.PREVIEW_LIMIT:
                 samples.append(doc)
             batch.append(doc)
@@ -588,13 +596,14 @@ class StreamingPipeline:
             if self._should_skip_collection(w, edge_name):
                 return (edge_name, 0)
 
-        from r2g.config import ConfigManager
+        from r2g.config import ConfigManager, selected_keys
 
         target_by_source = ConfigManager.target_by_source_table(self.config)
         transformer = EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
+            source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
             from_name=target_by_source.get(edge_def.from_collection),
             to_name=target_by_source.get(edge_def.to_collection),
             # The endpoints' FULL label sets, so the copies on the edge match

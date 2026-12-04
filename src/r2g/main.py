@@ -15,11 +15,12 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager, refuse_unreachable_edges
+from r2g.config import ConfigManager, refuse_unreachable_edges, selected_keys
 from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
+from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger, setup_logging
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
@@ -272,6 +273,7 @@ def transform_edges(
                     e,
                     table_def,
                     key_separator=mapping.key_separator,
+                    source_key_fields=selected_keys(mapping).get(e.from_collection),
                     from_name=target_by_source.get(e.from_collection),
                     to_name=target_by_source.get(e.to_collection),
                 ),
@@ -332,6 +334,8 @@ def transform_all(
 ) -> None:
     """Transform an entire dataset: node JSONL per table, then edge JSONL per edge definition."""
     summary: list[tuple[str, str, int]] = []
+    #: Rows a selected identity (#157) could not key, per collection: reported, not written.
+    unkeyed: dict[str, list[str]] = {}
 
     try:
         schema = Schema.load_from_file(schema_file)
@@ -413,7 +417,11 @@ def transform_all(
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
-                        doc = transformer.transform_row(row)
+                        try:
+                            doc = transformer.transform_row(row)
+                        except UnkeyableRowError as exc:  # a NULL identity (#157)
+                            unkeyed.setdefault(target_coll, []).append(str(exc))
+                            continue
                         f_out.write(json.dumps(doc) + "\n")
                         n += 1
                 summary.append((target_coll, "document", n))
@@ -427,6 +435,7 @@ def transform_all(
                     edge,
                     table_def,
                     key_separator=mapping.key_separator,
+                    source_key_fields=selected_keys(mapping).get(edge.from_collection),
                     from_name=target_by_source.get(edge.from_collection),
                     to_name=target_by_source.get(edge.to_collection),
                 )
@@ -448,7 +457,15 @@ def transform_all(
         for name, kind, rows in summary:
             table.add_row(name, kind, str(rows))
         console.print(table)
+        if unkeyed:
+            for coll, errors in unkeyed.items():
+                console.print(
+                    f"[red]{coll}: {len(errors)} row(s) not written[/red]: their identity "
+                    f"holds a NULL, so they cannot be keyed. First: {escape(errors[0])}")
+            raise typer.Exit(code=1)
         console.print("[green]Transform complete.[/green]")
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("transform_all_failed")
         console.print(f"[red]Full transform failed:[/red] {e}")
@@ -1015,7 +1032,16 @@ def transform_nodes(
         type_ovr: dict[str, str] = {}
         if config_path:
             mapping = ConfigManager.load_config(config_path)
-            col_mapping = mapping.collections.get(table_name)
+            # By source table when the mapping names the collection otherwise, so the
+            # documents get the mapping's identity (#157) and renames, as in transform-all.
+            from r2g.config import UnreachableEdgeError, key_field_issues
+
+            unapproved = key_field_issues(schema, mapping)
+            if unapproved:  # #157: an identity the table cannot be keyed by
+                raise UnreachableEdgeError("; ".join(unapproved))
+            col_mapping = mapping.collections.get(table_name) or next(
+                (cm for cm in mapping.collections.values()
+                 if cm.source_table == table_name and cm.collection_type == "document"), None)
             key_sep = mapping.key_separator
             type_ovr = mapping.type_overrides
 
@@ -1030,9 +1056,14 @@ def transform_nodes(
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
         count = 0
+        skipped: list[str] = []
         with open(output_file, "w", encoding="utf-8") as f_out:
             for row in reader.read_rows():
-                doc = transformer.transform_row(row)
+                try:
+                    doc = transformer.transform_row(row)
+                except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
+                    skipped.append(str(exc))
+                    continue
 
                 f_out.write(json.dumps(doc) + "\n")
 
@@ -1041,6 +1072,13 @@ def transform_nodes(
                     break
 
         console.print(f"Successfully wrote {count} documents to [bold]{output_file}[/bold]")
+        if skipped:
+            console.print(
+                f"[red]{len(skipped)} row(s) not written:[/red] their identity holds a NULL, "
+                f"so they cannot be keyed. First: {escape(skipped[0])}")
+            raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("transform_nodes_failed", table=table_name)
         console.print(f"[red]Transformation failed:[/red] {e}")
@@ -2265,6 +2303,24 @@ def cdc_start(
             from r2g.cdc.snowflake_streams import plan_r2rml
 
             plan_r2rml(schema, mapping, r2rml_ref)
+
+        if not is_snowflake:
+            # A document keyed by a selected identity (#157) is found for a DELETE only
+            # when the old row carries that identity, which takes REPLICA IDENTITY FULL.
+            from r2g.cdc.pg_listener import tables_without_full_replica_identity
+
+            keyed = [schema.tables[t] for t in sorted(selected_keys(mapping))
+                     if t in schema.tables]
+            short = tables_without_full_replica_identity(source_conn, keyed) if keyed else []
+            if short:
+                console.print(
+                    f"[red]Not started:[/red] {', '.join(short)} "
+                    f"{'is' if len(short) == 1 else 'are'} keyed by a selected identity "
+                    "(key_fields), and a DELETE carries only the primary key unless the "
+                    "table has REPLICA IDENTITY FULL, so its documents would not be deleted. "
+                    "Run ALTER TABLE ... REPLICA IDENTITY FULL on "
+                    f"{'it' if len(short) == 1 else 'each'}.")
+                raise typer.Exit(code=1)
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -4368,7 +4424,8 @@ def entitlements_report(
         )
     if report.key_exposures:
         source = mgr.get_source(proj.source_name)
-        for remedy in key_remedies(report.key_exposures, snap.schema_data, threshold=threshold,
+        for remedy in key_remedies(report.key_exposures, snap.schema_data, config=config,
+                                   threshold=threshold,
                                    source_name=proj.source_name,
                                    source_type=source.source_type if source else None):
             console.print(f"  [dim]{escape(remedy)}[/dim]")

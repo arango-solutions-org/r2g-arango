@@ -66,7 +66,7 @@ class TestEndpointMatchesTheTargetKey:
             {"id": "10", "user_id": "US ", "total": None}
         )
         assert edge is not None
-        assert edge["_to"] == "users/" + row_key(countries, {"id": "US "}, "_")
+        assert edge["_to"] == "users/" + row_key(countries, {"id": "US "}, "_", key_fields=None)
 
 
 class TestEndpointResolution:
@@ -184,8 +184,8 @@ class TestForJoinTable:
                                                  is_primary_key=True)], primary_key=["id"])
         assert edge is not None
         # The endpoints are ordered by foreign table: courses, then students.
-        assert edge["_from"] == "courses/" + row_key(padded, {"id": " 7"}, "_")
-        assert edge["_to"] == "students/" + row_key(padded, {"id": "US "}, "_")
+        assert edge["_from"] == "courses/" + row_key(padded, {"id": " 7"}, "_", key_fields=None)
+        assert edge["_to"] == "students/" + row_key(padded, {"id": "US "}, "_", key_fields=None)
 
     def test_join_table_from_to_collections(self):
         join_table, mapping, schema = self._join_setup()
