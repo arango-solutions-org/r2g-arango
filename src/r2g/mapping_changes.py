@@ -131,8 +131,10 @@ def load_items(config: MappingConfig, include: Iterable[str] | None = None,
     """What a load writes: each table it loads, and each relationship starting from one,
     filtered as the load filters them (by source table). A load that drops its collections
     first also removes what every other table wrote there, so with ``drop`` each collection
-    it drops is checked on everything that collection holds (in the labelled-property-graph
-    layout, the shared collections: every class)."""
+    it may drop is checked on everything that collection holds (in the labelled-property-graph
+    layout, the shared collections: every class). The pipeline drops only a collection whose
+    every writer is in the load and keeps the rest, so this set is a superset of what it
+    drops: the check errs toward checking more."""
     tables, edges = _loaded(config, include, exclude)
     items = [Item(f"collections/{key}", (c.term,), ("load",)) for key, c in tables]
     items += [Item(edge_where(e), start_classes(config, e.from_collection), ("load",))

@@ -245,28 +245,35 @@ def _build_jsonl_import_command(
     return " ".join(parts)
 
 
+def _graph_relations(config: MappingConfig) -> list[str]:
+    """One ``graph._relation`` per edge collection, as ``ConfigManager.graph_edge_definitions``
+    builds them: relationships sharing a collection get the union of their endpoints, since
+    ArangoDB refuses two definitions of one collection (ERR 1920)."""
+    ends: dict[str, tuple[list[str], list[str]]] = {}
+    for edge in config.edges:
+        froms, tos = ends.setdefault(edge.edge_collection, ([], []))
+        for names, ref in ((froms, edge.from_collection), (tos, edge.to_collection)):
+            name = _target_collection_for_ref(config, ref)
+            if name not in names:
+                names.append(name)
+    return [
+        f"  graph._relation({json.dumps(ec)}, "
+        f"[{', '.join(map(json.dumps, froms))}], [{', '.join(map(json.dumps, tos))}])"
+        for ec, (froms, tos) in ends.items()
+    ]
+
+
 def _build_graph_creation_arangosh(
     config: MappingConfig,
     graph_name: str,
 ) -> list[str]:
     """Build an idempotent, shell-safe named-graph creation command."""
-    rel_parts: list[str] = []
-    for edge in config.edges:
-        edge_collection = json.dumps(edge.edge_collection)
-        from_collection = json.dumps(
-            _target_collection_for_ref(config, edge.from_collection)
-        )
-        to_collection = json.dumps(
-            _target_collection_for_ref(config, edge.to_collection)
-        )
-        rel_parts.append(
-            "  graph._relation("
-            f"{edge_collection}, [{from_collection}], [{to_collection}])"
-        )
+    rel_parts = _graph_relations(config)
 
     js_lines = [
         'var graph = require("@arangodb/general-graph");',
-        f"try {{ graph._drop({json.dumps(graph_name)}, true); }} catch(e) {{}}",
+        # Drop only the graph definition: dropCollections=true would empty what was just loaded.
+        f"try {{ graph._drop({json.dumps(graph_name)}); }} catch(e) {{}}",
         "var edgeDefs = [",
         ",\n".join(rel_parts),
         "];",
@@ -687,17 +694,7 @@ class ArangoImportGenerator:
             'var graph = require("@arangodb/general-graph");',
             "var edgeDefinitions = [",
         ]
-        rel_parts: list[str] = []
-        for edge in self.config.edges:
-            ec = json.dumps(edge.edge_collection)
-            fc = json.dumps(
-                _target_collection_for_ref(self.config, edge.from_collection)
-            )
-            tc = json.dumps(
-                _target_collection_for_ref(self.config, edge.to_collection)
-            )
-            rel_parts.append(f"  graph._relation({ec}, [{fc}], [{tc}])")
-        lines.append(",\n".join(rel_parts))
+        lines.append(",\n".join(_graph_relations(self.config)))
         lines.append("];")
         lines.append(f"graph._create({json.dumps(graph_name)}, edgeDefinitions);")
         return "\n".join(lines) + "\n"

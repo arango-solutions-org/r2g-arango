@@ -512,18 +512,21 @@ class ConfigManager:
 
             return [graph_edge_definition(config.lpg)]
         target_by_source = ConfigManager.target_by_source_table(config)
-        defs: list[dict[str, Any]] = []
+        # One definition per edge collection: relationships that share one get the union of
+        # their endpoints, as ArangoDB refuses two definitions of a collection (ERR 1920).
+        defs: dict[str, dict[str, Any]] = {}
         for edge in config.edges:
-            defs.append({
+            d = defs.setdefault(edge.edge_collection, {
                 "edge_collection": edge.edge_collection,
-                "from_vertex_collections": [
-                    target_by_source.get(edge.from_collection, edge.from_collection)
-                ],
-                "to_vertex_collections": [
-                    target_by_source.get(edge.to_collection, edge.to_collection)
-                ],
+                "from_vertex_collections": [],
+                "to_vertex_collections": [],
             })
-        return defs
+            for key, source in (("from_vertex_collections", edge.from_collection),
+                                ("to_vertex_collections", edge.to_collection)):
+                name = target_by_source.get(source, source)
+                if name not in d[key]:
+                    d[key].append(name)
+        return list(defs.values())
 
     @staticmethod
     def generate_default_config(

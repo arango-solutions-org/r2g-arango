@@ -155,9 +155,14 @@ class StreamingPipeline:
         self.skip_existing = skip_existing
         #: Collections whose mapping fingerprint this run removed before writing.
         self.fingerprints_cleared: list[str] = []
-        #: True once :meth:`run` has dropped every target collection up front, so the
-        #: per-job drop is skipped.
-        self._dropped_upfront = False
+        #: Physical collections this run rewrites whole and has not dropped yet. Each is
+        #: dropped by the first job that writes it, once that job has read its table's
+        #: row count, so a source that fails to read leaves the later collections alone.
+        self._drops_pending: set[str] = set()
+        #: The named graph to drop before the first collection drop (ERR 1942), if any.
+        self._graph_to_drop: str | None = None
+        #: Whether this run planned any drop, so a failure knows the graph may be gone.
+        self._planned_any_drop = False
         self.since = since
         self.since_column = since_column
         self.dlq = dlq
@@ -183,7 +188,7 @@ class StreamingPipeline:
         return None
 
     def _prepare_lpg_collections(self) -> None:
-        """Create (and optionally drop) the two shared LPG collections **once**.
+        """Create the two shared LPG collections, with their indexes, **once**.
 
         The pg path prepares a collection per table, which is safe because each
         table owns its own. In the LPG layout one node collection and one edge
@@ -200,10 +205,6 @@ class StreamingPipeline:
         from r2g.lpg import edge_indexes, vertex_indexes
 
         lpg = self.config.lpg
-        if self.drop_collections:
-            # Edges first: they reference the nodes.
-            self.writer.drop_collection(lpg.edge_collection)
-            self.writer.drop_collection(lpg.node_collection)
         self.writer.ensure_indexes(lpg.node_collection, vertex_indexes(lpg), edge=False)
         self.writer.ensure_indexes(lpg.edge_collection, edge_indexes(lpg), edge=True)
         logger.info(
@@ -211,6 +212,90 @@ class StreamingPipeline:
             node_collection=lpg.node_collection,
             edge_collection=lpg.edge_collection,
         )
+
+    def _plan_drops(self) -> set[str]:
+        """The collections a ``--drop-collections`` run rewrites whole.
+
+        Several tables can write one collection (two tables mapped to one target, two
+        relationships sharing an edge collection, every type in the LPG layout). Dropping
+        per table erased the rows of the tables written before it, and a run limited to some
+        tables erased the rows of the tables it left out. So a collection is dropped only
+        when every table the mapping has write it also has a job in this run; one left out,
+        or mapped but absent from the schema, keeps it, and its rows are replaced in place.
+        Nothing is dropped here: :meth:`_prepare_target` drops each just before its first
+        writer writes.
+        """
+        lpg = self._lpg
+
+        def node(name: str) -> str:
+            return lpg.node_collection if lpg is not None else name
+
+        def edge(name: str) -> str:
+            return lpg.edge_collection if lpg is not None else name
+
+        mapped: dict[str, set[str]] = {}
+        for cm in self.config.collections.values():
+            if cm.collection_type == "document":
+                mapped.setdefault(node(cm.target_collection), set()).add(cm.source_table)
+        for edge_def in self.config.edges:
+            mapped.setdefault(edge(edge_def.edge_collection), set()).add(edge_def.from_collection)
+        running: dict[str, set[str]] = {}
+        for table, cm in self._iter_document_jobs():
+            running.setdefault(node(cm.target_collection), set()).add(table)
+        for (edge_def,) in self._iter_edge_jobs():
+            running.setdefault(edge(edge_def.edge_collection), set()).add(edge_def.from_collection)
+        planned: set[str] = set()
+        for name, tables in running.items():
+            if mapped[name] <= tables:
+                planned.add(name)
+            else:
+                logger.info("shared_collection_kept", collection=name)
+        return planned
+
+    def _restore_dropped_graph(self, graph_name: str | None) -> None:
+        """After a failed run, define the named graph again if this run dropped it. Its
+        collections all exist: each drop is followed at once by the collection's creation,
+        and the rest were never dropped. Best effort: the run's own error is what is raised.
+        """
+        if self.dry_run or not graph_name or self._graph_to_drop is not None:
+            return
+        if not (self.drop_collections and not self.skip_existing and self._planned_any_drop):
+            return
+        from r2g.config import ConfigManager
+
+        try:
+            self.writer.create_named_graph(graph_name, ConfigManager.graph_edge_definitions(self.config))
+            logger.info("named_graph_restored_after_failure", graph=graph_name)
+        except Exception:  # noqa: BLE001
+            logger.exception("named_graph_restore_failed", graph=graph_name)
+
+    def _prepare_target(self, w: ArangoWriter, physical: str, *, edge: bool) -> None:
+        """Drop ``physical`` if this run rewrites it whole and no job has dropped it yet,
+        then make sure it exists. Called by every job after it has counted its table's
+        rows and before it writes, so each collection is dropped once, by its first
+        writer, and only once its source has been read. A read that fails partway through
+        a run leaves the collections of the tables after it as they were.
+        """
+        if self.dry_run:
+            return
+        lpg = self._lpg
+        with self._lock:
+            if physical in self._drops_pending:
+                if self._graph_to_drop is not None:
+                    # ArangoDB will not drop a collection while a graph names it (ERR 1942);
+                    # the graph is recreated from the current edge definitions at the end.
+                    w.drop_named_graph(self._graph_to_drop)
+                    self._graph_to_drop = None
+                w.drop_collection(physical)
+                self._drops_pending.discard(physical)
+                if lpg is not None:
+                    from r2g.lpg import edge_indexes, vertex_indexes
+
+                    # The shared collection's indexes went with it; provision them again.
+                    w.ensure_indexes(physical, edge_indexes(lpg) if edge else vertex_indexes(lpg),
+                                     edge=edge)
+            if lpg is None:
+                w.ensure_collection(physical, edge=edge)
 
     def _should_skip_collection(self, writer: ArangoWriter, collection_name: str) -> bool:
         if not self.skip_existing:
@@ -406,9 +491,6 @@ class StreamingPipeline:
         if not self.dry_run and lpg is None:
             if self._should_skip_collection(w, target):
                 return (target, 0)
-            if self.drop_collections and not self._dropped_upfront:
-                w.drop_collection(target)
-            w.ensure_collection(target, edge=False)
 
         if not table_def.primary_key and not cm.key_fields:
             logger.warning(
@@ -436,6 +518,8 @@ class StreamingPipeline:
             since_column=since_col,
             since_value=self.since if since_col else None,
         )
+        # The table has been read, so its collection may now be dropped (see _prepare_target).
+        self._prepare_target(w, write_to, edge=False)
 
         delegate = transformer.has_delegated_expressions and not self.dry_run
         delegation_query = transformer.build_delegation_query() if delegate else ""
@@ -511,9 +595,6 @@ class StreamingPipeline:
         if not self.dry_run and lpg is None:
             if self._should_skip_collection(w, edge_name):
                 return (edge_name, 0)
-            if self.drop_collections and not self._dropped_upfront:
-                w.drop_collection(edge_name)
-            w.ensure_collection(edge_name, edge=True)
 
         from r2g.config import ConfigManager, selected_keys
 
@@ -542,6 +623,8 @@ class StreamingPipeline:
             since_column=since_col,
             since_value=self.since if since_col else None,
         )
+        # The table has been read, so its collection may now be dropped (see _prepare_target).
+        self._prepare_target(w, write_to, edge=True)
 
         logger.info("stream_edges_start", table=table_name, edge=edge_name, rows=row_estimate)
         self._notify("start", edge_name, 0, row_estimate)
@@ -638,15 +721,12 @@ class StreamingPipeline:
     def collections_touched(self) -> set[str]:
         """Every physical collection a run writes into or empties.
 
-        The planned writes, plus, under LPG with ``drop_collections``, both shared
-        collections: :meth:`_prepare_lpg_collections` drops them whatever the table
-        filter, so a filtered run can empty one it plans no write to (found in the
-        re-check of #149). A fingerprint must leave every one of them.
+        These are the planned writes: a run drops only collections it writes (see
+        :meth:`_plan_drops`), so under a table filter a shared collection it plans no
+        write to is neither written nor emptied. A fingerprint must leave every one of
+        them.
         """
-        touched = {p.physical for p in self.planned_writes()}
-        if self.drop_collections and self._lpg is not None:
-            touched |= {self._lpg.node_collection, self._lpg.edge_collection}
-        return touched
+        return {p.physical for p in self.planned_writes()}
 
     def planned_writes(self, *, ignore_filters: bool = False) -> list[PlannedWrite]:
         """What a run of this pipeline writes: one entry per document or edge job.
@@ -767,11 +847,15 @@ class StreamingPipeline:
                 self.writer.db, self.collections_touched(),
             )
 
-        # Drop the existing named graph before any collections: ArangoDB will
-        # not drop a collection while it is part of a graph (ERR 1942). The
-        # graph is recreated from the current edge definitions at the end.
-        if not self.dry_run and self.drop_collections and graph_name:
-            self.writer.drop_named_graph(graph_name)
+        # Nothing is dropped up front. Each job drops its collection, and the named graph
+        # before the first collection, once it has read its table's row count; a source
+        # that cannot be read, from the start or partway through, leaves every collection
+        # not yet reached as it was (see _prepare_target). With --skip-existing nothing is
+        # dropped: a collection that already holds documents is skipped whole.
+        if not self.dry_run and self.drop_collections and not self.skip_existing:
+            self._drops_pending = self._plan_drops()
+            self._planned_any_drop = bool(self._drops_pending)
+            self._graph_to_drop = graph_name if self._drops_pending else None
 
         # Hoisted out of the per-table path on purpose — see
         # _prepare_lpg_collections. Covers both the sequential and parallel
@@ -779,30 +863,21 @@ class StreamingPipeline:
         if not self.dry_run and self._lpg is not None:
             self._prepare_lpg_collections()
 
-        # Drop each target collection once, before any job writes: two edge
-        # definitions sharing one collection would otherwise each drop it, and
-        # the second would erase the first's edges (found in the review of #149).
-        # The LPG layout already drops its shared pair once, above.
-        # With --skip-existing the per-job drop stays, so a collection that is
-        # skipped keeps its documents (dropping it up front would empty it first).
-        if (
-            not self.dry_run and self.drop_collections and self._lpg is None
-            and not self.skip_existing
-        ):
-            for physical in sorted({p.physical for p in self.planned_writes()}):
-                self.writer.drop_collection(physical)
-            self._dropped_upfront = True
-
-        if self.workers > 1:
-            doc_results, edge_results = self._run_parallel(graph_name)
-        else:
-            session = self.source_connector.open_session()
-            try:
-                logger.info("source_snapshot_started", source_type=type(self.source_connector).__name__)
-                doc_results = self._stream_documents(session)
-                edge_results = self._stream_edges(session)
-            finally:
-                session.close()
+        try:
+            if self.workers > 1:
+                doc_results, edge_results = self._run_parallel(graph_name)
+            else:
+                session = self.source_connector.open_session()
+                try:
+                    logger.info("source_snapshot_started",
+                                source_type=type(self.source_connector).__name__)
+                    doc_results = self._stream_documents(session)
+                    edge_results = self._stream_edges(session)
+                finally:
+                    session.close()
+        except Exception:
+            self._restore_dropped_graph(graph_name)
+            raise
 
         if not self.dry_run and graph_name:
             from r2g.config import ConfigManager

@@ -553,3 +553,27 @@ class TestValidateConfig:
         assert "keyed by all column values" in issues[0]
         assert "identical rows collapse to one document" in issues[0]
         assert "auto-generated" not in issues[0]
+
+
+class TestGraphEdgeDefinitions:
+    def test_a_shared_edge_collection_gets_one_definition_with_the_union_of_endpoints(self):
+        """One definition per relationship gave ArangoDB two for a shared collection (ERR 1920),
+        so a graph over it could not be created (review of #158)."""
+        config = MappingConfig(
+            collections={
+                n: CollectionMapping(source_table=n, target_collection=t)
+                for n, t in (("orders_2024", "orders"), ("orders_2025", "orders"),
+                             ("returns", "returns"), ("customers", "customers"))
+            },
+            edges=[EdgeDefinition(edge_collection="placedBy", from_collection=n, to_collection="customers",
+                                  from_field="customer_id", to_field="id")
+                   for n in ("orders_2024", "orders_2025", "returns")]
+            + [EdgeDefinition(edge_collection="returnOf", from_collection="returns",
+                              to_collection="orders_2024", from_field="order_id", to_field="id")],
+        )
+        assert ConfigManager.graph_edge_definitions(config) == [
+            {"edge_collection": "placedBy", "from_vertex_collections": ["orders", "returns"],
+             "to_vertex_collections": ["customers"]},
+            {"edge_collection": "returnOf", "from_vertex_collections": ["returns"],
+             "to_vertex_collections": ["orders"]},
+        ]

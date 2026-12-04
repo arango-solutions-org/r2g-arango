@@ -184,10 +184,12 @@ class TestStream:
                 app, STREAM_ARGS + ["--schema", schema_file, "--config", config_file]
             )
         out = plain_output(result)
-        assert result.exit_code == 0, out
+        # Row errors are a failed load: exit 1, and never "Stream complete".
+        assert result.exit_code == 1, out
         assert "Skipped 1 existing collection(s)" in out
         assert "Import Errors" in out
         assert "unique constraint violated" in out
+        assert "Stream complete" not in out
 
     def test_stream_pipeline_failure_exits_1(self, schema_file, config_file):
         pipeline = MagicMock()
@@ -409,8 +411,10 @@ class TestStreamR2rml:
             results={"documents": [], "edges": [], "elapsed_seconds": 0.1,
                      "errors": {failed: ["boom"]}},
         )
-        assert result.exit_code == 0, plain_output(result)
+        # Row errors fail the run (#158), and the failed collection still gets no record (#149).
+        assert result.exit_code == 1, plain_output(result)
         assert failed not in db.collections["_cdf_ingest"]
+        assert set(db.collections["_cdf_ingest"]) - {failed}, "a clean collection lost its record"
         assert f"No record for {failed}" in plain_output(result)
 
     def test_an_unchecked_load_reports_the_fingerprints_it_removed(self, schema_file, config_file):
@@ -692,6 +696,46 @@ class TestUncheckedWritersClearFingerprints:
                                          "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"])
         assert result.exit_code == 0, plain_output(result)
         assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
+
+    def test_selective_reload_refusal_names_the_missing_flag(self, schema_file, config_file, tmp_path,
+                                                             monkeypatch):
+        """A refusal changed nothing, but the footer said the reload stopped at the first
+        error and never said which flag was missing (review of #158, minor 6)."""
+        from r2g.config import ConfigManager
+
+        monkeypatch.delenv("PG_CONN", raising=False)
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file])
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "no source connection was given" in out
+        assert "refused; nothing was changed" in out and "--pg-conn" in out
+        assert "stopped at the first error" not in out
+        writer_cls.return_value.drop_collection.assert_not_called()
+
+    def test_selective_reload_failed_action_says_it_stopped(self, schema_file, config_file, tmp_path):
+        from r2g.config import ConfigManager
+        from r2g.selective_reload import ReloadReport
+
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        failed = ReloadReport(errors=[{"action": "reload_collection", "collection": "users",
+                                       "error": "boom"}])
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.selective_reload.SelectiveReloader") as reloader_cls:
+            reloader_cls.return_value.execute.return_value = failed
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"])
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "stopped at the first error" in out and "refused" not in out
 
     def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
