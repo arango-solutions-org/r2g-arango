@@ -4007,6 +4007,13 @@ def catalog_import_source(
             console.print(f"[red]Asset '{asset_fqn}' not found in catalog '{name}'.[/red]")
             raise typer.Exit(code=1)
         resolved = provider.resolve_source(asset)
+        if not resolved.classifications_complete:
+            # Stored empty, the map would read every column as public until a resync.
+            console.print(
+                f"[red]Import failed:[/red] classifications could not be read from catalog "
+                f"'{name}' ({resolved.classifications_error}); no source was stored."
+            )
+            raise typer.Exit(code=1)
         mgr.add_source(
             source_name,
             resolved.source_type,
@@ -4037,11 +4044,6 @@ def catalog_import_source(
         console.print(
             f"  [cyan]Captured classifications for {classified_cols} column(s) "
             f"across {len(resolved.column_classifications)} table(s).[/cyan]"
-        )
-    if not resolved.classifications_complete:
-        console.print(
-            "  [yellow]Classifications could not be read from the catalog; columns carry "
-            "none until `r2g catalog resync-classifications` succeeds.[/yellow]"
         )
     if resolved.tier:
         console.print(f"  Tier: [cyan]{resolved.tier}[/cyan]")
@@ -4114,8 +4116,9 @@ def catalog_resync_classifications(
 
     if not resolved.classifications_complete:
         console.print(
-            f"[red]Re-sync failed:[/red] catalog '{source.catalog_name}' did not return "
-            "classifications; the stored ones are kept."
+            f"[red]Re-sync failed:[/red] classifications could not be read from catalog "
+            f"'{source.catalog_name}' ({resolved.classifications_error}); the stored ones "
+            "are kept."
         )
         raise typer.Exit(code=1)
 

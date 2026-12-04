@@ -377,14 +377,14 @@ class OpenMetadataProvider:
             "Credentials are not read from the catalog; set $R2G_DB_USER / "
             "$R2G_DB_PASSWORD (or edit the connection string / use r2g secrets)."
         )
-        complete = True
+        complete, capture_error = True, None
         try:
             classifications = self._capture_relational_classifications(asset)
-        except Exception as err:  # noqa: BLE001 — a limited governance API never blocks import
+        except Exception as err:  # noqa: BLE001 — the caller decides; resolving still succeeds
             logger.warning(
                 "openmetadata_capture_classifications_failed", fqn=asset.fqn, error=str(err)
             )
-            classifications, complete = {}, False
+            classifications, complete, capture_error = {}, False, str(err)
 
         if r2g_type == "snowflake":
             account = config.get("account") or config.get("hostPort") or ""
@@ -396,6 +396,7 @@ class OpenMetadataProvider:
                 notes=notes,
                 column_classifications=classifications,
                 classifications_complete=complete,
+                classifications_error=capture_error,
                 owners=asset.owners,
                 tier=asset.tier,
             )
@@ -413,6 +414,7 @@ class OpenMetadataProvider:
             notes=notes,
             column_classifications=classifications,
             classifications_complete=complete,
+            classifications_error=capture_error,
             owners=asset.owners,
             tier=asset.tier,
         )

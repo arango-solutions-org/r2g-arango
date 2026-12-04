@@ -84,6 +84,8 @@ class ResolvedSource(BaseModel):
     # False when the catalog could not be read for classifications: the empty map then
     # means "unknown", not "nothing is classified", and must not replace a stored one.
     classifications_complete: bool = True
+    #: Why the classifications could not be read, when ``classifications_complete`` is False.
+    classifications_error: Optional[str] = None
     owners: list[str] = Field(default_factory=list)
     tier: Optional[str] = None
 

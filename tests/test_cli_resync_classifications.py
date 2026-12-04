@@ -114,12 +114,15 @@ class TestResyncClassifications:
                     source_type="postgresql",
                     connection_string="postgresql://localhost/shop",
                     classifications_complete=False,
+                    classifications_error="403 Forbidden",
                 )
 
         monkeypatch.setattr("r2g.main._get_catalog_provider", lambda mgr, name: _Unreadable())
         result = runner.invoke(app, ["catalog", "resync-classifications", "shop"])
 
         assert result.exit_code == 1, result.output
+        # The exit carried no reason (review of #158, minor 6).
+        assert "403 Forbidden" in result.output and "stored ones are kept" in result.output
         source = CatalogManager(str(bound_source)).get_source("shop")
         assert source.classifications["customer"]["email"].tags == ["PII.Sensitive"]
 

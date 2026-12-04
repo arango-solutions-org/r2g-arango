@@ -262,9 +262,10 @@ class TestClassificationCapture:
 
         p._get = _boom  # type: ignore[method-assign]
         resolved = p.resolve_source(asset)
-        # import still succeeds; classifications empty and marked as not read
+        # resolving still succeeds; classifications empty, marked as not read, with the reason
         assert resolved.column_classifications == {}
         assert resolved.classifications_complete is False
+        assert resolved.classifications_error == "governance API unavailable"
         assert resolved.connection_string.endswith("/shop")
 
     def test_a_successful_capture_is_complete(self):
