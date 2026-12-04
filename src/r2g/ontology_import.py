@@ -548,18 +548,29 @@ def compile_ontology_mapping(
                     )
                 )
                 continue
+        # An edge's _to is built from to_columns' values, and the target's documents are
+        # keyed by row_key: the table's primary key, or every column without one. Any
+        # other key (an alternate UNIQUE key, or a view's selected identity) would give
+        # edges that point at no document, and no edge projection exists yet, so the
+        # mapping fails closed (P6.13).
+        target = schema.tables[target_table]
+        loader_key = list(target.primary_key) or [column.name for column in target.columns]
+        if to_columns != loader_key:
             report.projected_edges_required += 1
             report.issues.append(
                 ReconciliationIssue(
-                    severity="warning",
+                    severity="error",
                     code="edge-projection-required",
                     message=(
-                        f"Relationship '{relationship_name}' targets an alternate "
-                        "UNIQUE key; the execution bundle must project canonical _to"
+                        f"Relationship '{relationship_name}' points at {target_table} by "
+                        f"({', '.join(to_columns)}), but its documents are keyed by "
+                        f"({', '.join(loader_key)}); without an edge projection its edges "
+                        "would point at no document"
                     ),
                     ontology_term=term,
                 )
             )
+            continue
         edges.append(
             EdgeDefinition(
                 edge_collection=str(relationship_name),

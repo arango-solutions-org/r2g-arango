@@ -7,7 +7,8 @@ from typing import Any, Dict, Set
 import yaml
 
 from r2g.expressions import ExpressionError, compile_expression
-from r2g.naming import edge_collection_name as _edge_name
+from r2g.keys import row_key_columns
+from r2g.naming import unique_edge_collection_name
 from r2g.types import (
     RESERVED_ATTRIBUTES,
     CollectionMapping,
@@ -350,7 +351,65 @@ def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
                         f"is not a column in table '{edge.to_collection}'"
                     )
 
+    issues.extend(unreachable_edges(schema, config))
     return issues
+
+
+class UnreachableEdgeError(ValueError):
+    """A mapping would load edges that point at no document (r2g-arango#154)."""
+
+
+def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
+    """Edges a load would write pointing at no document (r2g-arango#154).
+
+    An edge's ``_to`` is built from the child row's ``from_fields`` values, joined in
+    order, and its target's documents are keyed by their loader key (the primary key in
+    key order, or every column without one). So an edge reaches its target only when its
+    ``to_fields`` are exactly that key, in that order: one that targets another UNIQUE
+    key, or names a composite key's columns in another order, does not. A join table
+    mapped as an edge collection builds ``_from`` and ``_to`` from its two foreign keys
+    the same way, so each must reference its parent's loader key. No edge is resolved
+    any other way yet, so such a mapping is refused rather than loaded.
+    """
+    out: list[str] = []
+    for edge in config.edges:
+        target = schema.tables.get(edge.to_collection)
+        if target is None or edge.from_collection not in schema.tables or not edge.to_fields:
+            continue
+        key = row_key_columns(target)
+        if list(edge.to_fields) != key:
+            label = edge.edge_collection
+            out.append(
+                f"Edge '{label}' points at {edge.to_collection} by "
+                f"({', '.join(edge.to_fields)}), but {edge.to_collection}'s documents are "
+                f"keyed by ({', '.join(key)}); its edges would point at no document. "
+                f"Point it at ({', '.join(key)}), or leave it out"
+            )
+    for name, cm in config.collections.items():
+        table = schema.tables.get(cm.source_table)
+        if cm.collection_type != "edge" or table is None or len(table.foreign_keys) != 2:
+            continue
+        for fk in table.foreign_keys:
+            parent = schema.tables.get(fk.foreign_table)
+            if parent is None:
+                continue
+            key = row_key_columns(parent)
+            if list(fk.foreign_columns) != key:
+                out.append(
+                    f"Join table '{cm.source_table}' (edge collection '{name}') points at "
+                    f"{fk.foreign_table} by ({', '.join(fk.foreign_columns)}), but "
+                    f"{fk.foreign_table}'s documents are keyed by ({', '.join(key)}); its "
+                    "edges would point at no document. Map it as documents, or leave it out"
+                )
+    return out
+
+
+def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
+    """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
+    document. Every load path calls this; ``validate_config`` reports the same."""
+    problems = unreachable_edges(schema, config)
+    if problems:
+        raise UnreachableEdgeError("; ".join(problems))
 
 
 class ConfigManager:
@@ -433,12 +492,9 @@ class ConfigManager:
             if _is_partition_child(table):
                 continue
             for fk in table.foreign_keys:
-                base = _edge_name(table_name, fk.foreign_table)
-                edge_name = base
-                if edge_name in edge_collection_names:
-                    suffix = "_".join(fk.columns)
-                    edge_name = f"{base}_{suffix}"
-                edge_collection_names.add(edge_name)
+                edge_name = unique_edge_collection_name(
+                    table_name, fk.foreign_table, fk.columns, edge_collection_names
+                )
                 edges.append(
                     EdgeDefinition(
                         edge_collection=edge_name,

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -13,7 +15,8 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager
+from r2g.config import ConfigManager, refuse_unreachable_edges
+from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
@@ -252,6 +255,7 @@ def transform_edges(
         table_def = schema.tables[table_name]
 
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         matching: list[EdgeDefinition] = [e for e in mapping.edges if e.from_collection == table_name]
         if not matching:
             raise ValueError(
@@ -332,6 +336,7 @@ def transform_all(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         in_dir = Path(input_dir)
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -510,6 +515,7 @@ def generate_csv_import(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
         gen = CsvImportGenerator(
             mapping,
             schema,
@@ -564,15 +570,81 @@ def _report_curated_plan(plan) -> bool:
     return not plan.problems
 
 
+_PROJECT_EXPORT_HELP = (
+    "Export this catalog project's mapping against its source's latest snapshot, to the "
+    "project's directory, where the Studio reads it. Replaces --config and --schema."
+)
+
+
+class _MissingOption(typer.BadParameter):
+    """A required option, now that ``--project`` can stand in for it."""
+
+    def format_message(self) -> str:
+        return f"Missing option {self.param_hint}."
+
+
+def _check_export_inputs(
+    project: Optional[str],
+    config_path: Optional[str],
+    schema_file: Optional[str],
+    *,
+    schema_required: bool = False,
+) -> None:
+    """Exactly one of ``--project`` or the path options. Before the command's try, like
+    every other usage error."""
+    if project is not None:
+        if config_path is not None or schema_file is not None:
+            console.print("[red]--project cannot be combined with --config or --schema.[/red]")
+            raise typer.Exit(code=2)
+    elif config_path is None:
+        raise _MissingOption("", param_hint="'--config' / '-c'")
+    elif schema_required and schema_file is None:
+        raise _MissingOption("", param_hint="'--schema' / '-s'")
+
+
+def _write_export(published, kind: str, output: Optional[str], default: str, text: str,
+                  generated_at: str, options: dict[str, Any]) -> str:
+    """Publish to the project's directory, or write where ``--output`` says as always."""
+    from r2g.project_exports import publish_export
+
+    if published is None or output is not None:
+        target = default if output is None else output
+        Path(target).write_text(text, encoding="utf-8")
+        if published is not None:
+            console.print("[yellow]--output given: the Studio's copy was not updated.[/yellow]")
+        return target
+    path, warnings = publish_export(published, kind, text, generated_at, options)
+    console.print(f"  [dim]catalog {escape(str(published.directory.parent.parent))}"
+                  f"{f', tenant {escape(published.tenant)}' if published.tenant else ''}[/dim]")
+    for warning in warnings:
+        console.print(f"[yellow]Warning: {escape(warning)}.[/yellow]")
+    return str(path)
+
+
+def _read_export_labels(published, path: Optional[str]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """The curated labels, and for a project export the hash its receipt records."""
+    from r2g.curated_labels import load_curated_labels
+    from r2g.project_exports import read_curated_labels
+
+    if not path:
+        return None, None
+    return read_curated_labels(path) if published is not None else (load_curated_labels(path), None)
+
+
 @app.command("export-csi")
 def export_csi(
-    config_path: str = typer.Option(..., "--config", "-c", help="Mapping config YAML"),
+    config_path: Optional[str] = typer.Option(None, "--config", "-c", help="Mapping config YAML"),
     schema_file: Optional[str] = typer.Option(
         None, "--schema", "-s", help="Path to schema.json (enriches entity properties)"
     ),
-    output: str = typer.Option("mapping.csi.json", "--output", "-o", help="Output CSI v1 JSON path"),
-    source_type: str = typer.Option(
-        "relational", "--source-type", help="provenance.source.kind (e.g. postgresql, mysql, mssql)"
+    output: Optional[str] = typer.Option(
+        None, "--output", "-o", help="Output CSI v1 JSON path [default: mapping.csi.json]"
+    ),
+    source_type: Optional[str] = typer.Option(
+        None,
+        "--source-type",
+        help="provenance.source.kind (e.g. postgresql, mysql, mssql) [default: relational, "
+        "or the source's type with --project]",
     ),
     source_ref: str = typer.Option(
         "", "--source-ref", help="provenance.source.ref (database/schema pointer; defaults to config source_schema)"
@@ -596,6 +668,7 @@ def export_csi(
     allow_unapplied_labels: bool = typer.Option(
         False, "--allow-unapplied-labels", help=_ALLOW_UNAPPLIED_HELP
     ),
+    project: Optional[str] = typer.Option(None, "--project", help=_PROJECT_EXPORT_HELP),
     publisher_uri: Optional[str] = typer.Option(
         None,
         "--publisher-uri",
@@ -645,8 +718,10 @@ def export_csi(
         carries_identity,
         require_identity_integrity,
     )
-    from r2g.curated_labels import CuratedPlan, load_curated_labels
+    from r2g.curated_labels import CuratedPlan
+    from r2g.project_exports import ProjectExportError, resolve_project_export
 
+    _check_export_inputs(project, config_path, schema_file)
     # Validated before the try: typer.Exit is an Exception, so raising it inside
     # would be swallowed by the generic handler below and reported as an empty
     # "Failed to export CSI:".
@@ -658,8 +733,16 @@ def export_csi(
         raise typer.Exit(code=2)
 
     try:
-        mapping = ConfigManager.load_config(config_path)
-        schema = Schema.load_from_file(schema_file) if schema_file else None
+        published = resolve_project_export(project) if project is not None else None
+        schema: Optional[Schema]
+        if published is not None:
+            mapping, schema = published.config, published.schema
+        else:
+            assert config_path is not None  # _check_export_inputs
+            mapping = ConfigManager.load_config(config_path)
+            schema = Schema.load_from_file(schema_file) if schema_file else None
+        kind = source_type if source_type is not None else (
+            published.source_type if published is not None else "relational")
         if schema is None:
             # Class names read the schema's foreign keys (P12.13); export-r2rml
             # always has them, so without --schema the two can name a class apart.
@@ -667,7 +750,7 @@ def export_csi(
                 "[yellow]No --schema: class names use the singularizer only, without the "
                 "schema's foreign-key evidence, and can differ from export-r2rml's.[/yellow]"
             )
-        curated = load_curated_labels(curated_labels_file) if curated_labels_file else None
+        curated, curated_sha256 = _read_export_labels(published, curated_labels_file)
         generated_at = datetime.now(timezone.utc).isoformat()
         # Forward the bitemporal stamps RSA >= 0.8.0 records on the physical schema
         # (DESIGN-ADDENDUM-bitemporal): r2g neither mints nor reshapes them.
@@ -680,7 +763,7 @@ def export_csi(
             doc = mapping_to_csi(
                 mapping,
                 schema,
-                source_type=source_type,
+                source_type=kind,
                 source_ref=source_ref,
                 generated_at=generated_at,
                 label_policy=label_policy,
@@ -719,8 +802,18 @@ def export_csi(
                     f"(--allow-unapplied-labels to write anyway).[/red]"
                 )
                 raise typer.Exit(code=1)
-        Path(output).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-        console.print(f"[green]Wrote CSI v1 document:[/green] [bold]{output}[/bold]")
+        written = _write_export(
+            published, "csi", output, "mapping.csi.json", json.dumps(doc, indent=2) + "\n",
+            generated_at,
+            {"label_policy": label_policy, "source_type": doc["provenance"]["source"]["kind"],
+             "source_ref": doc["provenance"]["source"].get("ref"), "validated": validate,
+             "curated_labels_sha256": curated_sha256,
+             "allow_unapplied_labels": allow_unapplied_labels,
+             # As the document records it, already normalized by mapping_to_csi (#122).
+             "publisher_uri": doc["provenance"].get("publisher", {}).get("uri"),
+             "allow_collapsed_names": allow_collapsed_names},
+        )
+        console.print(f"[green]Wrote CSI v1 document:[/green] [bold]{written}[/bold]")
         for message in collapsed:
             console.print(f"[yellow]Warning:[/yellow] {escape(message)}")
         console.print(
@@ -772,6 +865,9 @@ def export_csi(
                 )
     except typer.Exit:
         raise
+    except ProjectExportError as e:
+        console.print(f"[red]Not exported:[/red] {escape(str(e))}")
+        raise typer.Exit(code=1)
     except Exception as e:
         log.exception("export_csi_failed", output=output)
         console.print(f"[red]Failed to export CSI:[/red] {e}")
@@ -780,17 +876,22 @@ def export_csi(
 
 @app.command("export-r2rml")
 def export_r2rml(
-    config_path: str = typer.Option(..., "--config", "-c", help="Mapping config YAML"),
-    schema_file: str = typer.Option(..., "--schema", "-s", help="Path to schema.json"),
-    output: str = typer.Option("mapping.r2rml.ttl", "--output", "-o", help="Output R2RML Turtle path"),
+    config_path: Optional[str] = typer.Option(None, "--config", "-c", help="Mapping config YAML"),
+    schema_file: Optional[str] = typer.Option(None, "--schema", "-s", help="Path to schema.json"),
+    output: Optional[str] = typer.Option(
+        None, "--output", "-o", help="Output R2RML Turtle path [default: mapping.r2rml.ttl]"
+    ),
     concept_base: str = typer.Option(
         "urn:arango-sparql:concept#", "--concept-base", help="IRI namespace for classes/properties"
     ),
     resource_base: str = typer.Option(
         "http://r2g.example/resource/", "--resource-base", help="IRI namespace for row subject IRIs"
     ),
-    source_type: str = typer.Option(
-        "relational", "--source-type", help="Source system kind (recorded in the header)"
+    source_type: Optional[str] = typer.Option(
+        None,
+        "--source-type",
+        help="Source system kind (recorded in the header) [default: relational, or the "
+        "source's type with --project]",
     ),
     curated_labels_file: Optional[str] = typer.Option(
         None, "--curated-labels", help=_CURATED_LABELS_HELP
@@ -798,6 +899,7 @@ def export_r2rml(
     allow_unapplied_labels: bool = typer.Option(
         False, "--allow-unapplied-labels", help=_ALLOW_UNAPPLIED_HELP
     ),
+    project: Optional[str] = typer.Option(None, "--project", help=_PROJECT_EXPORT_HELP),
     csi_file: Optional[str] = typer.Option(
         None,
         "--csi",
@@ -815,14 +917,30 @@ def export_r2rml(
     two legs will name concepts differently. ``--csi`` makes the predicates
     follow that CSI's label-collision renames (r2g-arango#17).
     """
+    from datetime import datetime, timezone
+
     from r2g.csi import curated_plan_for_mapping, is_entity_collection
-    from r2g.curated_labels import load_curated_labels
+    from r2g.project_exports import ProjectExportError, resolve_project_export
     from r2g.r2rml import mapping_to_r2rml
 
+    _check_export_inputs(project, config_path, schema_file, schema_required=True)
+    if project is not None and csi_file is not None:
+        # The receipt does not record a CSI input, so the Studio could not show which one
+        # shaped the published predicates. Project-mode --csi is tracked separately.
+        console.print("[red]--project cannot be combined with --csi; export with --config, "
+                      "--schema and --csi instead.[/red]")
+        raise typer.Exit(code=2)
     try:
-        mapping = ConfigManager.load_config(config_path)
-        schema = Schema.load_from_file(schema_file)
-        curated = load_curated_labels(curated_labels_file) if curated_labels_file else None
+        published = resolve_project_export(project) if project is not None else None
+        if published is not None:
+            mapping, schema = published.config, published.schema
+        else:
+            assert config_path is not None and schema_file is not None  # _check_export_inputs
+            mapping = ConfigManager.load_config(config_path)
+            schema = Schema.load_from_file(schema_file)
+        kind = source_type if source_type is not None else (
+            published.source_type if published is not None else "relational")
+        curated, curated_sha256 = _read_export_labels(published, curated_labels_file)
         if curated is not None:
             plan = curated_plan_for_mapping(mapping, schema, curated)
             if not _report_curated_plan(plan) and not allow_unapplied_labels:
@@ -837,18 +955,27 @@ def export_r2rml(
             schema,
             concept_base=concept_base,
             resource_base=resource_base,
-            source_type=source_type,
+            source_type=kind,
             curated_labels=curated,
             csi=csi,
         )
-        Path(output).write_text(ttl, encoding="utf-8")
+        written = _write_export(
+            published, "r2rml", output, "mapping.r2rml.ttl", ttl,
+            datetime.now(timezone.utc).isoformat(),
+            {"concept_base": concept_base, "resource_base": resource_base, "source_type": kind,
+             "curated_labels_sha256": curated_sha256,
+             "allow_unapplied_labels": allow_unapplied_labels},
+        )
         n_entities = sum(1 for cm in mapping.collections.values() if is_entity_collection(cm))
-        console.print(f"[green]Wrote R2RML mapping:[/green] [bold]{output}[/bold]")
+        console.print(f"[green]Wrote R2RML mapping:[/green] [bold]{written}[/bold]")
         console.print(
             f"  [dim]{n_entities} TriplesMaps, {len(mapping.edges)} FK relationships[/dim]"
         )
     except typer.Exit:
         raise
+    except ProjectExportError as e:
+        console.print(f"[red]Not exported:[/red] {escape(str(e))}")
+        raise typer.Exit(code=1)
     except Exception as e:
         log.exception("export_r2rml_failed", output=output)
         console.print(f"[red]Failed to export R2RML:[/red] {e}")
@@ -1051,6 +1178,15 @@ def stream(
         None, "--since-column",
         help="Column to use for --since filtering (default: auto-detect updated_at/created_at)"
     ),
+    r2rml_file: Optional[str] = typer.Option(
+        None, "--r2rml",
+        help="The R2RML a consumer federates this copy through. Checked before anything "
+        "is written: every table, column and foreign-key join this run loads must be in "
+        "it, or the run stops naming each one. The run then replaces each loaded "
+        "collection's _cdf_ingest record: the time loading began, and the file's SHA-256 "
+        "as mapping_sha256 where the file covers every write into the collection. Not "
+        "with --since, which does not apply deletes",
+    ),
 ) -> None:
     """Stream data directly from a relational source to ArangoDB (no intermediate files).
 
@@ -1074,6 +1210,35 @@ def stream(
     if not pg_conn and not source_name:
         console.print("[red]Specify either --source <name> or --pg-conn <url>.[/red]")
         raise typer.Exit(code=2)
+    r2rml_ref = None
+    if r2rml_file is not None:
+        if since is not None:
+            console.print(
+                "[red]--r2rml cannot be used with --since:[/red] an incremental load does "
+                "not apply deletes, so the copy would not be current as of this run. Run a "
+                "full load, or keep the copy current with `r2g cdc-start --r2rml`."
+            )
+            raise typer.Exit(code=2)
+        # The fingerprint vouches for everything in a collection, so a checked load
+        # must replace it whole: no document from an earlier load or a since-deleted
+        # row may survive (found in the review of #149).
+        if not dry_run and (
+            not drop_collections or on_duplicate not in ("replace", "error") or skip_existing
+        ):
+            console.print(
+                "[red]--r2rml needs a load that replaces each collection whole:[/red] pass "
+                "--drop-collections with --on-duplicate replace (or error), and not "
+                "--skip-existing. Otherwise documents this load did not write would sit "
+                "under its fingerprint."
+            )
+            raise typer.Exit(code=2)
+        from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+
+        try:
+            r2rml_ref = read_r2rml(r2rml_file)
+        except MappingProvenanceError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(code=1)
     snapshot_schema: Schema | None = None
     if not schema_file:
         if not source_name:
@@ -1095,6 +1260,7 @@ def stream(
     try:
         schema = snapshot_schema or Schema.load_from_file(str(schema_file))
         mapping = ConfigManager.load_config(config_path)
+        refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -1146,6 +1312,11 @@ def stream(
             since_column=since_column,
         )
 
+        provenance = (
+            _stream_provenance(pipeline, mapping, schema, r2rml_ref)
+            if r2rml_ref is not None else None
+        )
+
         mode_label = "[yellow]DRY RUN[/yellow] — " if dry_run else ""
         console.print(
             f"{mode_label}[green]Streaming from source → ArangoDB[/green]\n"
@@ -1190,6 +1361,18 @@ def stream(
             elif event == "done":
                 progress_ctx.update(progress_tasks[name], completed=total or current)
 
+        load_started = datetime.now(timezone.utc)
+        if provenance is not None and not dry_run:
+            # Before any write: a reload in progress, or one that fails, must not keep
+            # the record of the load it replaces.
+            writer.ensure_database()
+            cleared = clear_stamps(writer.connect(), provenance.physical)
+            writer.close()
+            if cleared:
+                console.print(
+                    f"  [dim]Cleared the _cdf_ingest record of {len(cleared)} collection(s) "
+                    f"until this load finishes[/dim]"
+                )
         with progress_ctx:
             results = pipeline.run(graph_name=graph_name, on_progress=on_progress)
 
@@ -1252,11 +1435,123 @@ def stream(
             )
             if graph_name:
                 console.print(f"[green]Named graph '{graph_name}' created.[/green]")
+            if results.get("fingerprints_cleared"):
+                console.print(
+                    f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                    f"{', '.join(results['fingerprints_cleared'])}: this load was not checked "
+                    f"against an R2RML (pass --r2rml to record one)"
+                )
+            if provenance is not None and r2rml_ref is not None:
+                _stamp_stream(writer, provenance, r2rml_ref, results, load_started)
 
+    except typer.Exit:
+        raise
     except Exception as e:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        if isinstance(e, MappingProvenanceError):
+            # A refusal that names what is missing, not a crash: no traceback.
+            console.print(f"[red]Stream refused:[/red] {e}")
+            raise typer.Exit(code=1)
         log.exception("stream_failed")
         console.print(f"[red]Streaming pipeline failed:[/red] {e}")
         raise typer.Exit(code=1)
+
+
+@dataclass(frozen=True)
+class _StreamProvenance:
+    """What ``stream --r2rml`` checked: the physical collections the run writes into
+    or empties, those whose every write the R2RML covers, and the physical
+    collections each mapping name writes into."""
+
+    physical: frozenset[str]
+    hashed: frozenset[str]
+    physical_of: dict[str, frozenset[str]]
+
+
+def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> _StreamProvenance:
+    """Check the R2RML covers this run's writes; raise MappingProvenanceError if not."""
+    from r2g.mapping_provenance import check_coverage, hashed_collections
+
+    planned = pipeline.planned_writes()
+    coverage = check_coverage(
+        r2rml, mapping, schema, collections={p.collection for p in planned},
+    )
+    writes: dict[str, set[str]] = {}
+    for p in planned:
+        writes.setdefault(p.table, set()).add(p.physical)
+    # Everything the run writes into or empties: under LPG the drop empties both
+    # shared collections whatever the table filter.
+    physical = frozenset(pipeline.collections_touched())
+    # A checked load drops each collection it touches, so under a table filter it
+    # would empty content of tables outside the run that share a collection with
+    # it (the LPG pair, or one edge collection two edge definitions share). That
+    # destroys data the run cannot reload, so it is refused before any write.
+    in_run = {(p.table, p.collection) for p in planned}
+    outside: dict[str, set[str]] = {}
+    for p in pipeline.planned_writes(ignore_filters=True):
+        if p.physical in physical and (p.table, p.collection) not in in_run:
+            outside.setdefault(p.physical, set()).add(p.table)
+    if outside:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        raise MappingProvenanceError(
+            "--r2rml with a table filter would empty collections that tables outside "
+            "the run also write into: "
+            + "; ".join(f"{c} (also {', '.join(sorted(t))})" for c, t in sorted(outside.items()))
+            + ". Load every table that writes into them, or run without --r2rml."
+        )
+    hashed = frozenset(hashed_collections(coverage, mapping, writes))
+    console.print(
+        f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run"
+    )
+    missed = sorted(physical - hashed)
+    if missed:
+        console.print(
+            f"  [yellow]No mapping_sha256 on {', '.join(missed)}:[/yellow] the R2RML does "
+            f"not cover every write into them (an edge to or from a non-entity collection, "
+            f"or a collection the run only empties)"
+        )
+    physical_of: dict[str, set[str]] = {}
+    for p in planned:
+        physical_of.setdefault(p.collection, set()).add(p.physical)
+    return _StreamProvenance(
+        physical=physical, hashed=hashed,
+        physical_of={k: frozenset(v) for k, v in physical_of.items()},
+    )
+
+
+def _stamp_stream(
+    writer: Any, provenance: _StreamProvenance, r2rml: Any, results: dict, started: datetime,
+) -> None:
+    """Write the _cdf_ingest record of each collection the run loaded without error."""
+    # The pipeline keys some errors by the mapping's name (a delegation error under
+    # LPG is keyed by the label, not the shared collection): map each name to every
+    # physical collection it writes into (a node label and an edge type may share a
+    # name), so an error anywhere in a collection withholds its record.
+    reported = set(results.get("errors") or {}) | set(results.get("skipped") or [])
+    failed: set[str] = set()
+    for name in reported:
+        failed |= provenance.physical_of.get(name, frozenset({name}))
+    loaded = provenance.physical - failed
+    writer.ensure_database()
+    try:
+        stamps = write_load_stamps(
+            writer.connect(), loaded, ingested_at=started, written_by="r2g stream",
+            mapping_sha256=r2rml.sha256, hashed=provenance.hashed,
+        )
+    finally:
+        writer.close()
+    hashed = sorted(c for c in stamps if c in provenance.hashed)
+    console.print(
+        f"[green]Recorded freshness[/green] for {len(stamps)} collection(s) in _cdf_ingest"
+        f" [dim](mapping_sha256 on {len(hashed)})[/dim]"
+    )
+    if failed & provenance.physical:
+        console.print(
+            f"  [yellow]No record for {', '.join(sorted(failed & provenance.physical))}:[/yellow] "
+            f"they were skipped or had errors in this run"
+        )
 
 
 @app.command("diff-schema")
@@ -1599,7 +1894,10 @@ def _govern_cdc_mapping(schema, mapping, *, govern: bool, allow_sensitive: bool,
     subsequent CDC/temporal row changes do not launder newly sensitive columns
     into the graph. No-op (returns ``mapping`` unchanged) when ``govern`` is off
     or the schema carries no classifications. Returns the possibly-gated mapping.
+    Either way, a mapping whose edges would point at no document is refused first
+    (#154), since CDC writes edges as a load does.
     """
+    refuse_unreachable_edges(schema, mapping)  # #154: CDC writes edges as a load does
     if not govern:
         return mapping
     from r2g.classification import SENSITIVITY_ORDER
@@ -1659,7 +1957,7 @@ def _print_cdc_session(handler, policy) -> None:
 def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
 ) -> None:
     """Drive the Snowflake stream listener for ``cdc-start --source``."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
@@ -1669,7 +1967,37 @@ def _run_snowflake_cdc(
         source_schema=namespace, stream_schema=stream_schema,
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
+        r2rml=r2rml,
     )
+    # Before any stream is read: which stamps keep the mapping fingerprint, and
+    # which have it removed (change capture keeps one, never grants one; #144).
+    kept = listener.recorder.settle_mapping_hashes()
+    if listener.recorder.cleared:
+        console.print(
+            f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+            f"{', '.join(sorted(listener.recorder.cleared))}: this run writes into them "
+            f"and does not keep that fingerprint"
+        )
+    if r2rml is not None and listener.coverage is not None:
+        console.print(
+            f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run; "
+            f"the fingerprint is kept on {len(kept)} collection(s)"
+        )
+        writes = set().union(*listener.recorder.collections_by_object.values())
+        uncovered = sorted(writes - listener.hashed)
+        if uncovered:
+            console.print(
+                f"  [yellow]No fingerprint on {', '.join(uncovered)}:[/yellow] the R2RML does "
+                f"not cover every write into them (unchecked: "
+                f"{', '.join(listener.coverage.unchecked) or 'a table that shares them'})"
+            )
+        not_granted = sorted(listener.recorder.not_granted)
+        if not_granted:
+            console.print(
+                f"  [yellow]No fingerprint on {', '.join(not_granted)}:[/yellow] their records do "
+                f"not already carry it, and change capture never grants one. Load them with "
+                f"`r2g stream --r2rml` first."
+            )
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
@@ -1791,6 +2119,14 @@ def cdc_start(
         False, "--once",
         help="Snowflake: run one cycle and exit (for scheduled batches)",
     ),
+    r2rml_file: Optional[str] = typer.Option(
+        None, "--r2rml",
+        help="Snowflake: the R2RML a consumer federates this copy through. Checked, "
+        "both ways, before ArangoDB is touched; the run stops naming each difference. "
+        "A collection whose _cdf_ingest record already carries this file's SHA-256 "
+        "(from a checked bulk load, `r2g stream --r2rml`) keeps it as mapping_sha256; "
+        "change capture never grants it. Not with --temporal",
+    ),
 ) -> None:
     """Start the CDC listener (continuous polling for source changes).
 
@@ -1867,6 +2203,27 @@ def cdc_start(
         raise typer.Exit(code=1)
     if poll_interval is None:
         poll_interval = 60.0 if is_snowflake else 1.0
+    r2rml_ref = None
+    if r2rml_file is not None:
+        if not is_snowflake:
+            console.print(
+                "[red]--r2rml needs a Snowflake --source:[/red] PostgreSQL change "
+                "capture writes no _cdf_ingest stamp to record the hash on."
+            )
+            raise typer.Exit(code=1)
+        if temporal:
+            console.print(
+                "[red]--r2rml cannot be used with --temporal:[/red] a temporal copy holds "
+                "versioned documents and proxy edges, not the rows the R2RML describes."
+            )
+            raise typer.Exit(code=1)
+        from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+
+        try:
+            r2rml_ref = read_r2rml(r2rml_file)
+        except MappingProvenanceError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(code=1)
 
     temporal_config = (
         TemporalConfig(ttl_retain_seconds=ttl_seconds, smart_field=smart_field or None)
@@ -1881,6 +2238,12 @@ def cdc_start(
             govern=govern, allow_sensitive=allow_sensitive,
             threshold=sensitivity_threshold,
         )
+
+        if r2rml_ref is not None:
+            # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
+            from r2g.cdc.snowflake_streams import plan_r2rml
+
+            plan_r2rml(schema, mapping, r2rml_ref)
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -1909,10 +2272,22 @@ def cdc_start(
                 stream_prefix=stream_prefix, create_streams=create_streams,
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
+                r2rml=r2rml_ref,
             )
             _print_cdc_session(handler, policy)
             writer.close()
             return
+
+        # Not checked against an R2RML: a fingerprint a checked load left on these
+        # collections must not vouch for what this run writes (#144).
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
+        if cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(sorted(cleared))}"
+            )
 
         listener = PGReplicationListener(
             pg_conn_string=source_conn,
@@ -1941,6 +2316,12 @@ def cdc_start(
     except typer.Exit:
         raise
     except Exception as e:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        if isinstance(e, MappingProvenanceError):
+            # A refusal that names what is missing, not a crash: no traceback.
+            console.print(f"[red]CDC start refused:[/red] {e}")
+            raise typer.Exit(code=1)
         log.exception("cdc_start_failed")
         console.print(f"[red]CDC start failed:[/red] {e}")
         raise typer.Exit(code=1)
@@ -2088,6 +2469,17 @@ def kafka_start(
             console.print("[red]No topics specified.[/red]")
             raise typer.Exit(code=1)
 
+        # Not checked against an R2RML: a fingerprint a checked load left on these
+        # collections must not vouch for what this run writes (#144).
+        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+
+        cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
+        if cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(sorted(cleared))}"
+            )
+
         consumer = KafkaConsumer(
             handler=handler,
             brokers=brokers,
@@ -2125,6 +2517,8 @@ def kafka_start(
 
         writer.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("kafka_start_failed")
         console.print(f"[red]Kafka consumer failed:[/red] {e}")
@@ -2209,6 +2603,7 @@ def selective_reload_cmd(
         old = ConfigManager.load_config(old_config)
         new = ConfigManager.load_config(new_config)
         schema = Schema.load_from_file(schema_file)
+        refuse_unreachable_edges(schema, new)  # #154: no edge to no document
         plan = diff_mappings(old, new, schema)
 
         if not plan.changes:
@@ -2241,7 +2636,13 @@ def selective_reload_cmd(
             batch_size=batch_size,
             on_duplicate=on_duplicate,
         )
+        # execute() removes mapping fingerprints before it writes (#144).
         report = reloader.execute(dry_run=dry_run)
+        if report.fingerprints_cleared:
+            console.print(
+                f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                f"{', '.join(report.fingerprints_cleared)}"
+            )
 
         report_table = RichTable(title="Reload Report" + (" (dry run)" if dry_run else ""))
         report_table.add_column("Action", style="magenta")

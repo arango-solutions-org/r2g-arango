@@ -110,6 +110,55 @@ r2g export-r2rml --config mapping.yaml --schema schema.json --output analytics.r
 > same introspect → shape → validate workflow yields both a migration and a
 > federation mapping from one source.
 
+### Reviewing what a project exported
+
+To see what a federation will actually run, export a catalog project's mapping and open it in the
+Studio with **View exported mapping** in the project or canvas menu:
+
+```bash
+r2g export-csi   --project NAME
+r2g export-r2rml --project NAME
+```
+
+Both use the project's mapping and the latest snapshot of its source, and write to
+`<catalog>/projects/NAME/`. They refuse a mapping that names a table or column the snapshot lacks.
+For expressions, that covers declared sources, pass-through targets and AQL `@column` references.
+A column named only inside KSQL or Python text is not checked.
+`--project` replaces `--config` and `--schema`. With `--output`, the file goes only there and the
+Studio's copy is not updated. The view is read-only and never generates an export, and it says when
+an export is missing, out of date or damaged. `R2G_EXPORT_MAX_BYTES` limits the size it will read
+(default 10 MiB).
+
+The commands write four files to `<catalog>/projects/NAME/`:
+
+- `mapping.csi.json`: the exported CSI document.
+- `mapping.csi.export.json`: the CSI export receipt, with its provenance and integrity hashes.
+- `mapping.r2rml.ttl`: the exported R2RML document.
+- `mapping.r2rml.export.json`: the R2RML export receipt, with its provenance and integrity hashes.
+
+Each export has its own receipt because each exporter has its own options and generation details.
+
+Under a control plane, the Studio has no export action. An administrator runs these commands as
+a non-root user in the tenant's Studio environment, with the same `R2G_CATALOG_DIR`, `R2G_TENANT`
+and secret key as the Studio. `/data` must persist and be shared by every Studio replica.
+
+So that the administrator who publishes these files and the Studio that reads them can share them,
+they are written with mode `0640` and the project directory's group. A replaced file keeps its
+group and mode. If the group cannot be set and the writer owns the directory, the file falls back
+to owner-only `0600` and the command warns. If the writer does not own the directory, the command
+refuses instead. This does not guarantee access in every deployment: that still depends on the
+Studio user's group membership and the volume's permissions.
+
+`export-r2rml --csi`, which makes R2RML name a collided column as the CSI does
+([#17](https://github.com/arango-solutions-org/r2g-arango/issues/17)), works in path mode only:
+`export-r2rml --project` refuses `--csi`, because its receipt would not record which CSI shaped the
+predicates. A project's two exports can therefore still name a collided column differently, and the
+view shows where they do. `export-csi --project` takes `--publisher-uri` and
+`--allow-collapsed-names` as path mode does, and its receipt records both. A catalog snapshot does not keep CSI's bitemporal stamps, so a
+project export reports them as unavailable.
+Two tables mapped to one collection produce R2RML that R2RML itself does not allow, and the view
+reports that export as malformed instead of merging the tables.
+
 ## Prerequisites
 
 - **Python 3.10+**
@@ -514,6 +563,43 @@ Options:
 - `--exclude-tables audit_log` -- skip specified tables
 - `--drop-collections` -- drop and recreate target collections before import
 - `--skip-existing` -- skip collections that already have data (for resuming partial runs)
+- `--r2rml mapping.r2rml.ttl` -- record which mapping loaded the copy, for a consumer that answers
+  from it (see below)
+
+**Recording which mapping loaded the copy (`--r2rml`).** A consumer such as the contextual data
+fabric answers from this copy only if it was loaded through the R2RML its live queries use. The
+fingerprint vouches for everything in a collection, so `--r2rml` needs a load that replaces each
+collection whole: `--drop-collections` with `--on-duplicate replace` (or `error`), and not
+`--skip-existing`; anything else is refused, since documents this load did not write would survive
+under its fingerprint. Give the file:
+
+```bash
+r2g stream --source crm --config mapping.yaml --r2rml crm.r2rml.ttl --drop-collections
+```
+
+and r2g:
+
+1. checks, before writing anything, that the load and the file agree both ways, and stops naming
+   each difference;
+2. deletes the `_cdf_ingest` record of every collection it is about to load, so a reload in progress,
+   or one that fails, is never read as current;
+3. drops each target collection once, then loads it;
+4. after the load, writes a new record for each collection that loaded without errors:
+   `ingested_at` (when loading began, in UTC; the collection now holds only rows read since) and,
+   where the file covers every write into the collection, `mapping_sha256`, the file's SHA-256.
+
+A collection that had errors gets no record, whether the error is reported under the collection or
+under a label it holds (LPG). With `--include-tables` or `--exclude-tables`, a checked load whose
+drop would empty a collection that tables outside the run also write into (the shared LPG pair,
+which the drop always empties together, or one edge collection two edge definitions share) is
+refused before anything is written, naming the collection and the tables: their content would be
+destroyed and not reloaded. `--dry-run` runs the check without `--drop-collections`. A load
+**without** `--r2rml` writes no records, but it removes `mapping_sha256` from the record of every
+collection it will load before it writes, since nothing checked what it adds; so does every other
+load through the same pipeline (the Studio's load, the MCP server's `start_load`, a selective
+reload). `--r2rml` cannot be combined with `--since`, which does not apply deletes; keep a copy
+current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check runs and nothing is cleared
+or written.
 
 Add `--dry-run` to preview row counts and sample documents without writing to ArangoDB:
 
@@ -554,8 +640,8 @@ r2g stream --dry-run \
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
 | `selective-reload` | Compute and execute a selective reload based on mapping changes |
 | `history` | Show load history (`--project`, `--limit`) |
-| `export-csi` | Emit a **CSI v1** conceptual-schema-interchange document (conceptual model + ArangoDB physical mapping) for federation; drives the fabric's Arango leg (`--config`, `--schema`, `--output`, `--source-type`, `--source-ref`, `--label-policy`, `--curated-labels`, `--allow-unapplied-labels`, `--publisher-uri` (publisher-scoped mapping ids; refused when two physical sources would share one conceptual name), `--allow-collapsed-names` (without a publisher URI, write a CSI that keeps only one of two sources sharing a conceptual name, which is otherwise refused), `--validate/--no-validate`) |
-| `export-r2rml` | Emit an **R2RML** mapping (relational → RDF) for SPARQL→SQL pushdown via Ontop — the federation relational leg (`--config`, `--schema`, `--output`, `--concept-base`, `--resource-base`, `--source-type`, `--curated-labels`, `--allow-unapplied-labels`, `--csi`: take collided labels' names from the CSI exported from the same mapping, so the two exports agree) |
+| `export-csi` | Emit a **CSI v1** conceptual-schema-interchange document (conceptual model + ArangoDB physical mapping) for federation; drives the fabric's Arango leg (`--config`, `--schema`, `--output`, `--source-type`, `--source-ref`, `--label-policy`, `--curated-labels`, `--allow-unapplied-labels`, `--publisher-uri` (publisher-scoped mapping ids; refused when two physical sources would share one conceptual name), `--allow-collapsed-names` (without a publisher URI, write a CSI that keeps only one of two sources sharing a conceptual name, which is otherwise refused), `--validate/--no-validate`); `--project NAME` exports a catalog project's mapping for the Studio's read-only view |
+| `export-r2rml` | Emit an **R2RML** mapping (relational → RDF) for SPARQL→SQL pushdown via Ontop — the federation relational leg (`--config`, `--schema`, `--output`, `--concept-base`, `--resource-base`, `--source-type`, `--curated-labels`, `--allow-unapplied-labels`, `--csi`: take collided labels' names from the CSI exported from the same mapping, so the two exports agree); `--project NAME` exports a catalog project's mapping for the Studio's read-only view |
 | `ui` | Start the Relational-to-Graph Studio web UI (requires the `ui` extra) |
 | `mcp` | Start the R2G MCP server for AI agent integration (requires the `mcp` extra) |
 
@@ -720,13 +806,46 @@ feed, how far the copy is current:
 
 | Collection | Document | Field |
 | :--- | :--- | :--- |
-| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through |
+| `_cdf_ingest` (system) | `_key` = the ArangoDB collection's name | `ingested_at`: ISO 8601 with offset, the source time the collection's changes are applied through; `mapping_sha256` with `--r2rml` (below) |
 | `_r2g_cdc_streams` (system) | `_key` = the stream's name when that is a legal ArangoDB key; otherwise a readable form of it ending in a digest (`R2G_Order_Items.<16 hex digits>`) | `stream` (the name as Snowflake has it), `applied_through`, `basis`, and the last cycle's counts |
 
 `ingested_at` is the **oldest** watermark among the streams that write to that collection, and a
 lower bound: the Snowflake clock read before the stream was read, or a dynamic table's
 `data_timestamp` when older. contextual-data-fabric reads `_cdf_ingest` to cite how fresh an answer
 is.
+
+**Which mapping loaded the copy (`--r2rml`).** A consumer that serves a concept from this copy needs
+to know it was loaded through the R2RML its live query uses. Give that file:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+```
+
+Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
+object's table is in the file, the columns loaded as properties are exactly the ones the file maps,
+no mapped property is replaced by a computed value or converted by `type_overrides`, the subject IRI
+is built from the primary key, and each foreign-key edge matches one reference in the file with
+exactly its join columns. If they disagree, the run stops and names each difference.
+
+**Change capture keeps the fingerprint; it never grants it.** Before the first stream is read, a
+collection keeps `mapping_sha256` only if the file covers every write into it **and** its
+`_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
+a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
+other record of a collection the run writes has the fingerprint removed first, with or without
+`--r2rml`: the run may write into the collection before its record is next rewritten (a batch that
+fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
+long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
+fingerprint on one another writer replaced without it. Writers that are never checked against an
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, a selective reload from the CLI or the Studio's
+migrate, and any bulk load without `--r2rml`, including the Studio's and MCP's) remove the
+fingerprint from every collection they can write before they write. So load the copy with
+`r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
+
+An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
+out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
+and one edge collection, a shared collection keeps it only when every table writing to it is
+covered. `--r2rml` needs a Snowflake source, since PostgreSQL change capture writes no record, and it
+cannot be combined with `--temporal`, whose versioned documents are not the rows the file describes.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every

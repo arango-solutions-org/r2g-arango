@@ -39,8 +39,8 @@ mcp = FastMCP(
 def _get_catalog():
     from r2g.catalog import CatalogManager
 
-    catalog_dir = os.environ.get("R2G_CATALOG_DIR")
-    return CatalogManager(catalog_dir)
+    # The same directory the CLI and Studio use: R2G_CATALOG_DIR trimmed and ~-expanded, else ~/.r2g.
+    return CatalogManager()
 
 
 def _resolve_conn_string(raw: str) -> str:
@@ -692,6 +692,9 @@ def start_load(
 
     try:
         config = ConfigManager.load_config(project.mapping_config_path)
+        from r2g.config import refuse_unreachable_edges
+
+        refuse_unreachable_edges(snap.schema_data, config)  # #154: no edge to no document
         conn_str = _resolve_conn_string(source.connection_string)
 
         writer = ArangoWriter(
