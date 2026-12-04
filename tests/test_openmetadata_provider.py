@@ -310,8 +310,16 @@ class TestClassificationCapture:
 
     def test_a_repeated_page_cursor_fails_instead_of_looping(self):
         p = _provider()
-        p._get = lambda path, params=None: {  # type: ignore[method-assign]
-            "data": [{"name": "t"}], "paging": {"after": "same"}}
+        calls = []
+
+        def _same_cursor(path, params=None):
+            # Bounded, so a regressed guard fails this test instead of hanging it.
+            calls.append(path)
+            if len(calls) > 3:
+                raise AssertionError("the repeated cursor was followed past the second page")
+            return {"data": [{"name": "t"}], "paging": {"after": "same"}}
+
+        p._get = _same_cursor  # type: ignore[method-assign]
         with pytest.raises(RuntimeError, match="repeated page cursor"):
             p._get_all("/tables", {})
 
