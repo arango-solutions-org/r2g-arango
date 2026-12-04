@@ -421,6 +421,17 @@ class TestRunPipeline:
         args = mock_writer.create_named_graph.call_args
         assert args[0][0] == "test_graph"
 
+    def test_a_shared_edge_collection_gets_one_graph_definition(
+        self, mock_writer, shared_edge_collection
+    ):
+        """r2g-arango#160: ``stream --graph-name`` gave ArangoDB one definition per
+        relationship, and it refuses two for one collection (ERR 1920)."""
+        schema, config, expected = shared_edge_collection
+        connector = FakeConnector({"users": [], "products": [], "orders": []})
+        _pipeline(source_connector=connector, arango_writer=mock_writer,
+                  schema=schema, config=config).run(graph_name="g")
+        mock_writer.create_named_graph.assert_called_once_with("g", expected)
+
     def test_pg_session_backed_run_sets_repeatable_read(
         self, simple_schema, simple_config, mock_writer, monkeypatch
     ):

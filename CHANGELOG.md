@@ -9,14 +9,24 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
+  because 1.46.0 made `get_logger`'s `version` keyword-only and FastAPI's request telemetry, which
+  passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
+  arguments (opentelemetry-python#6018), so the Studio now installs with 1.46.1 and later; only
+  1.46.0 is excluded.
 - **What polled change capture shares has its own module (#145).** The freshness recorder, the
   per-target state document, the mapping-fingerprint check and the resync helpers move from
   `r2g.cdc.snowflake_streams` to `r2g.cdc.polled_capture`, so the Delta Lake listener (PRD P6.19)
-  uses the same code. Snowflake change capture behaves as before: the same stamps, state documents,
-  errors and log events. Import `FreshnessRecorder`, `StreamWatermark`, `CycleResult`,
-  `STREAM_STATE_COLLECTION`, `plan_r2rml` and `clear_mapping_fingerprints` from
-  `r2g.cdc.polled_capture`. PostgreSQL change capture, `kafka-start` and `selective-reload` now log
-  `cdc_mapping_hashes_settled` where they logged `snowflake_cdc_mapping_hashes_settled`.
+  can use the same code. Snowflake change capture behaves as before: the same stamps, state
+  documents, errors and log events. Import `STREAM_STATE_COLLECTION`, `ARANGO_MAX_KEY_LENGTH` and
+  `clear_mapping_fingerprints` from `r2g.cdc.polled_capture`, and `FRESHNESS_COLLECTION` from
+  `r2g.freshness`; `r2g.cdc.snowflake_streams` no longer has them. `FreshnessRecorder`,
+  `StreamWatermark`, `CycleResult` and `plan_r2rml` live in `r2g.cdc.polled_capture` and still import
+  from `r2g.cdc.snowflake_streams`. A `FreshnessRecorder` built without a label now writes
+  `written_by: "r2g change capture"` on its stamps, where it wrote the Snowflake listener's label;
+  the Snowflake listener passes its own. PostgreSQL change capture, `kafka-start` and
+  `selective-reload` now log `cdc_mapping_hashes_settled` where they logged
+  `snowflake_cdc_mapping_hashes_settled`.
 
 ## [0.18.0] — 2026-12-04
 
@@ -379,6 +389,28 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
+  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
+  run left the first run's extra chunk files beside a manifest that did not list them. A run that
+  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
+  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
+  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
+  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
+  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
+  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
+  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
+  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
+  kept, except one at a path the new run writes, which is overwritten as before, and anything at
+  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
+  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
+  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
+  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
+  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
+  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
+  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
+  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
+  which the next run removes.
+
 - **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
   PostgreSQL put the driver's error text in their message and chained the driver's exception,
   which any traceback prints raw. Snowflake masked its message, but only the password as given,
@@ -491,27 +523,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load wrote documents and edge endpoints that a later stream or CDC run could not
   find. A separator containing `[` or `]`, which `--merge-attributes` cannot express,
   is now refused with a pointer to JSONL mode.
-- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
-  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
-  run left the first run's extra chunk files beside a manifest that did not list them. A run that
-  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
-  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
-  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
-  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
-  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
-  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
-  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
-  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
-  kept, except one at a path the new run writes, which is overwritten as before, and anything at
-  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
-  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
-  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
-  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
-  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
-  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
-  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
-  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
-  which the next run removes.
 
 ### Security
 
