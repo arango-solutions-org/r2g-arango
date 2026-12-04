@@ -46,10 +46,23 @@ def edge_collection_name(from_table: str, to_table: str) -> str:
     roundtrip failing on a confusing relationship mismatch rather than at the
     line that changed.
 
-    Callers that must disambiguate a collision append their own suffix (Auto-Map
-    appends the FK's columns); this returns the undisambiguated base.
+    This returns the undisambiguated base; :func:`unique_edge_collection_name`
+    adds Auto-Map's collision suffix.
     """
     return f"{from_table}_to_{to_table}"
+
+
+def unique_edge_collection_name(from_table: str, to_table: str, fk_columns: list[str], taken: set[str]) -> str:
+    """Auto-Map's edge collection for a foreign key, unique among ``taken``, which it joins.
+
+    A second foreign key between the same two tables gets ``_<its columns>`` appended,
+    so ``orders`` to ``users`` by ``buyer_id`` and by ``seller_id`` stay two collections.
+    """
+    name = edge_collection_name(from_table, to_table)
+    if name in taken:
+        name = f"{name}_{'_'.join(fk_columns)}"
+    taken.add(name)
+    return name
 
 
 def split_identifier(name: str) -> list[str]:

@@ -433,6 +433,18 @@ class TestLpgPipelineRouting:
         dropped = [c.args[0] for c in writer.drop_collection.call_args_list]
         assert sorted(dropped) == ["edges", "nodes"]
 
+    def test_a_dropped_shared_collection_gets_its_indexes_back_before_it_is_written(self, writer):
+        """Each shared collection is dropped by its first writer, after the up-front index
+        provisioning, so the drop takes the indexes with it unless they are provisioned
+        again."""
+        _run("lpg", writer, drop_collections=True)
+        calls = [(c[0], c.args[0]) for c in writer.mock_calls
+                 if c[0] in ("drop_collection", "ensure_indexes", "import_batch")]
+        for name in ("nodes", "edges"):
+            dropped = calls.index(("drop_collection", name))
+            after = calls[dropped + 1:]
+            assert after.index(("ensure_indexes", name)) < after.index(("import_batch", name))
+
     def test_partial_run_keeps_the_shared_lpg_collections(self, writer):
         """A reload of one table dropped the shared node and edge collections and wrote back
         only that table: every other label was erased."""

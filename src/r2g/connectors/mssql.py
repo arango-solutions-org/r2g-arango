@@ -51,12 +51,12 @@ a clean message.
 
 from __future__ import annotations
 
-import csv
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
+from r2g.connectors.base import execute_since, fetch_in_batches, write_rows_csv
 from r2g.log import get_logger
 from r2g.security import connection_error, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
@@ -354,17 +354,10 @@ class SQLServerSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> int:
-        q = self._qualified(table)
-        conn = self.connection
-        cur = conn.cursor()
+        cur = self.connection.cursor()
         try:
-            if since_column and since_value is not None:
-                cur.execute(
-                    f"SELECT COUNT(*) FROM {q} WHERE {_quote_ident(since_column)} >= %s",  # noqa: S608
-                    (since_value,),
-                )
-            else:
-                cur.execute(f"SELECT COUNT(*) FROM {q}")  # noqa: S608
+            select = f"SELECT COUNT(*) FROM {self._qualified(table)}"  # noqa: S608
+            execute_since(cur, select, _quote_ident, since_column, since_value)
             row = cur.fetchone()
             return int(row[0]) if row else 0
         finally:
@@ -379,23 +372,10 @@ class SQLServerSession:
         since_value: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream rows in ``batch_size`` chunks via ``fetchmany``."""
-        q = self._qualified(table)
-        conn = self.connection
-        cur = conn.cursor(as_dict=True)
+        cur = self.connection.cursor(as_dict=True)
         try:
-            if since_column and since_value is not None:
-                cur.execute(
-                    f"SELECT * FROM {q} WHERE {_quote_ident(since_column)} >= %s",  # noqa: S608
-                    (since_value,),
-                )
-            else:
-                cur.execute(f"SELECT * FROM {q}")  # noqa: S608
-            fetch = max(1, batch_size)
-            while True:
-                rows = cur.fetchmany(fetch)
-                if not rows:
-                    break
-                yield from rows
+            execute_since(cur, f"SELECT * FROM {self._qualified(table)}", _quote_ident, since_column, since_value)  # noqa: S608
+            yield from fetch_in_batches(cur, batch_size)
         finally:
             cur.close()
 
@@ -407,29 +387,13 @@ class SQLServerSession:
         header: bool = True,
     ) -> int:
         """Export *table* as CSV through the cursor."""
-        q = self._qualified(table)
-        out_path = Path(out_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self.connection
-        cur = conn.cursor()
-        total = 0
+        cur = self.connection.cursor()
         try:
-            cur.execute(f"SELECT * FROM {q}")  # noqa: S608
-            col_names = [d[0] for d in (cur.description or [])]
-            with out_path.open("w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f, lineterminator="\n")
-                if header:
-                    writer.writerow(col_names)
-                while True:
-                    rows = cur.fetchmany(10_000)
-                    if not rows:
-                        break
-                    for row in rows:
-                        writer.writerow(["" if v is None else v for v in row])
-                        total += 1
+            cur.execute(f"SELECT * FROM {self._qualified(table)}")  # noqa: S608
+            columns = [d[0] for d in (cur.description or [])]
+            return write_rows_csv(out_path, columns, fetch_in_batches(cur, 10_000), header=header)
         finally:
             cur.close()
-        return total
 
 
 __all__ = ["SQLServerConnector", "SQLServerSession"]

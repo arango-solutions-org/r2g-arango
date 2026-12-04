@@ -182,7 +182,7 @@ Each landed with tests that fail without its fix, after six independent reviews.
     `CatalogManager.resolve_target` and share one load function, keeping 0.12.0's
     control-plane checks (target binding, the gate on migrations, the key check).
     *Test.* **After PR #106**, which edits these functions.
-15. **The Snowflake URL parser moves to RSA.** r2g's (`connectors/snowflake.py:376`) and
+15. **The Snowflake URL parser moves to RSA.** r2g's (`connectors/snowflake.py:382`) and
     RSA's (`connectors/snowflake.py:463`) have drifted both ways: r2g refuses
     `authenticator=externalbrowser` without a password and validates `include_views`;
     RSA accepts the first and ignores the second. `suggest-keys` uses RSA's, snapshot /
