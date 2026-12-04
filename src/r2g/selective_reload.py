@@ -12,6 +12,8 @@ logger = get_logger(__name__)
 
 _RELOADS = {"reload_collection", "reload_edge"}
 _CHANGES_COLLECTIONS = _RELOADS | {"drop_collection", "drop_edge", "rename_collection"}
+#: The ``action`` of the one error a plan refused before any change carries.
+REFUSED = "plan"
 
 
 @dataclass
@@ -98,15 +100,20 @@ class SelectiveReloader:
             return report
 
         types = {a.action_type for a in self.plan.actions}
-        if types & _RELOADS and not (
-            self._has_source() and self.schema is not None and self.config is not None
-        ):
+        missing = [
+            what for what, given in (
+                ("source connection", self._has_source()),
+                ("schema", self.schema is not None),
+                ("mapping config", self.config is not None),
+            ) if not given
+        ]
+        if types & _RELOADS and missing:
             # Refuse before any change: dropping and then skipping the reload loses the data.
             report.errors.append({
-                "action": "plan",
+                "action": REFUSED,
                 "collection": "",
-                "error": "the plan reloads data but no source connection, schema and config "
-                "were given; nothing was changed",
+                "error": f"the plan reloads data but no {' or '.join(missing)} was given; "
+                "nothing was changed",
             })
             return report
 
@@ -170,12 +177,19 @@ class SelectiveReloader:
             }
             if has(d["edge_collection"]) and all(ends.values()):
                 defs.append({"edge_collection": d["edge_collection"], **ends})
+        left_out = [d["edge_collection"] for d in saved if d not in defs]
+        reason = (
+            f"the plan did not finish; restored {len(defs)} of {len(saved)} edge definitions "
+            "of the graph it dropped"
+        )
+        if left_out:
+            reason += f" (left out, a collection is gone: {', '.join(left_out)})"
         try:
             self.writer.create_named_graph(graph, defs)
             report.actions_executed.append({
                 "action": "restore_graph",
                 "collection": graph,
-                "reason": "the plan did not finish; the graph it dropped is restored",
+                "reason": reason,
             })
         except Exception as e:
             report.errors.append({"action": "restore_graph", "collection": graph, "error": str(e)})

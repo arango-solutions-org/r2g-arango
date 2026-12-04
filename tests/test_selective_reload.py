@@ -249,6 +249,21 @@ class TestSelectiveReloader:
         assert len(report.errors) == 1
         assert "nothing was changed" in report.errors[0]["error"]
 
+    def test_the_refusal_names_only_what_is_missing(self):
+        """The CLI always passes a schema and a config, so its refusal is about the source."""
+        from r2g.selective_reload import REFUSED
+        from r2g.types import MappingConfig, Schema
+
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="reload_collection", collection="X", reason="changed"),
+        ])
+        report = SelectiveReloader(writer=_mock_writer(), plan=plan, schema=Schema(),
+                                   config=MappingConfig()).execute()
+        assert report.errors == [{
+            "action": REFUSED, "collection": "",
+            "error": "the plan reloads data but no source connection was given; nothing was changed",
+        }]
+
     def test_plan_stops_at_the_first_failed_action(self):
         writer = _mock_writer()
         writer.drop_collection.side_effect = [RuntimeError("boom"), True]
@@ -349,6 +364,9 @@ class TestSelectiveReloader:
              "to_vertex_collections": ["a"]},
         ])
         assert report.actions_executed[-1]["action"] == "restore_graph"
+        # It said "restored" while leaving a definition out (review of #158, minor 7).
+        assert "restored 1 of 2 edge definitions" in report.actions_executed[-1]["reason"]
+        assert "left out, a collection is gone: e)" in report.actions_executed[-1]["reason"]
 
     def test_a_failed_rebuild_lands_in_the_report(self):
         """The rebuild ran outside the error handling, so its exception escaped execute()."""

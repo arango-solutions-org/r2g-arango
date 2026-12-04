@@ -2623,7 +2623,7 @@ def selective_reload_cmd(
     """Compute and execute a selective reload based on mapping changes."""
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.mapping_diff import diff_mappings
-    from r2g.selective_reload import SelectiveReloader
+    from r2g.selective_reload import REFUSED, SelectiveReloader
 
     try:
         old = ConfigManager.load_config(old_config)
@@ -2702,6 +2702,12 @@ def selective_reload_cmd(
 
         if report.rows_reloaded:
             console.print(f"[green]Rows reloaded:[/green] {report.rows_reloaded:,}")
+        if report.errors and report.errors[0].get("action") == REFUSED:
+            console.print(
+                "[red]Selective reload refused; nothing was changed.[/red] Pass the source "
+                "to reload from with --pg-conn (or PG_CONN)."
+            )
+            raise typer.Exit(code=1)
         if report.errors:
             console.print("[red]Selective reload stopped at the first error; see above.[/red]")
             raise typer.Exit(code=1)

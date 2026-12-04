@@ -697,6 +697,27 @@ class TestUncheckedWritersClearFingerprints:
         assert result.exit_code == 0, plain_output(result)
         assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
 
+    def test_selective_reload_refusal_names_the_missing_flag(self, schema_file, config_file, tmp_path,
+                                                             monkeypatch):
+        """A refusal changed nothing, but the footer said the reload stopped at the first
+        error and never said which flag was missing (review of #158, minor 6)."""
+        from r2g.config import ConfigManager
+
+        monkeypatch.delenv("PG_CONN", raising=False)
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file])
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "no source connection was given" in out
+        assert "refused; nothing was changed" in out and "--pg-conn" in out
+        assert "stopped at the first error" not in out
+        writer_cls.return_value.drop_collection.assert_not_called()
+
     def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
