@@ -36,6 +36,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The column check covers declared expression sources, pass-through targets and AQL `@column`
   references. KSQL and Python text is opaque, so a column named only there is not checked.
 
+### Fixed
+
+- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
+  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
+  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
+  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
+  without a view keeps its bytes and fingerprint. No new snapshot format.
+- **`source suggest-keys` and Snowflake views are now documented and tested (PRD P6.10).** The
+  behavior is unchanged since 0.16.0: with `include_views=true`, which is off by default, a
+  recognized view is reported as not evaluated and gets no proposed key, and a table that refers
+  to it gets no suggested relationship, because the view has no key to point at. A reviewed key
+  overlay declaring the view's key and the reference restores both.
+
 ## [0.17.0] — 2026-12-03
 
 ### Added
