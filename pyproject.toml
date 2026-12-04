@@ -118,6 +118,11 @@ kafka = ["confluent-kafka>=2.3.0,<3.0"]
 delta = ["deltalake>=1.6.6,<2.0", "pyarrow>=21"]
 ui = [
   "fastapi>=0.110.0,<1.0",
+  # Workaround for an upstream break, not a requirement of r2g's: opentelemetry-api
+  # 1.46.0 makes get_logger's version keyword-only, and FastAPI 0.165.1's request
+  # telemetry still passes it positionally, so every request fails with a TypeError.
+  # Remove once FastAPI releases a fix (r2g-arango#168).
+  "opentelemetry-api<1.46",
   "uvicorn[standard]>=0.27.0,<1.0",
   "httpx>=0.27.0,<1.0",
   "python-multipart>=0.0.9,<1.0",
