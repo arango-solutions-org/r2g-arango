@@ -68,8 +68,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection, schema and mapping are given; it used to drop, skip the reload and report no error.
   It stops at the first failed action, treats row errors as a failed reload, and refuses a rename
   when the new name already holds documents.
-- `catalog resync-classifications` exits 1 and keeps the stored classifications when the catalog
-  could not be read for them.
+- A selective reload's refusal names what is missing (the CLI: pass `--pg-conn`), and a graph
+  restored after a failed plan reports how many of its saved edge definitions came back.
+- `catalog resync-classifications` exits 1, with the catalog's error, and keeps the stored
+  classifications when the catalog could not be read for them. `catalog import-source` in that case
+  exits 1 and stores no source; it used to store an empty map, which read every column as public.
+- **Partial runs replace shared collections in place.** A run limited to some tables (a table
+  filter or a selective reload) no longer drops a collection that tables outside the run also
+  write. Its rows are replaced in place only with `--on-duplicate replace`, the default; rows
+  deleted at the source stay until a full load; and in a shared edge collection, an edge whose
+  foreign key changed keeps its old edge beside the new one.
+- **A padded `CHAR(n)` foreign key no longer matches an unpadded key.** Edge endpoints are no
+  longer trimmed (see Fixed), so a padded `CHAR(n)` foreign key that references an unpadded
+  `VARCHAR` key, which used to match after trimming, now gives an edge to no document. Pad or trim
+  the two columns alike in the source.
 
 ### Fixed
 
@@ -86,6 +98,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A selective reload drops the named graph before dropping its collections (ArangoDB refused
     every such drop) and restores it afterwards, including after a failed plan.
   - `transform-all` appends when two mappings share a target collection instead of overwriting.
+  - A named graph over an edge collection that several relationships share gets one edge
+    definition with the union of their endpoints; two definitions of one collection made ArangoDB
+    refuse the graph (ERR 1920), so a successful selective reload then failed its rebuild.
 - **Wrong values loaded silently.**
   - CSV dumps read the table's text columns as text (`00789` stays `00789`, `007` stays `007`).
   - An edge's endpoint keeps a padded key as the target's `_key` does.
