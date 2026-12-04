@@ -57,6 +57,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The Studio no longer fails every request on a fresh install (#168).** opentelemetry-api
+  1.46.0 changed a function FastAPI 0.165.1 calls on each request, so every request failed with a
+  `TypeError`. The `ui` extra now caps `opentelemetry-api` below 1.46. This works around the
+  upstream break and will be removed once FastAPI fixes it.
 - **`stream --drop-collections` drops each target collection once, before any job writes.** Two
   edge definitions sharing one collection each dropped it before, so the second erased the first's
   edges. With `--skip-existing` the per-job drop stays, so a skipped collection keeps its documents.
