@@ -1222,7 +1222,9 @@ def stream(
         # The fingerprint vouches for everything in a collection, so a checked load
         # must replace it whole: no document from an earlier load or a since-deleted
         # row may survive (found in the review of #149).
-        if not drop_collections or on_duplicate not in ("replace", "error") or skip_existing:
+        if not dry_run and (
+            not drop_collections or on_duplicate not in ("replace", "error") or skip_existing
+        ):
             console.print(
                 "[red]--r2rml needs a load that replaces each collection whole:[/red] pass "
                 "--drop-collections with --on-duplicate replace (or error), and not "
@@ -1458,14 +1460,13 @@ def stream(
 
 @dataclass(frozen=True)
 class _StreamProvenance:
-    """What ``stream --r2rml`` checked: the physical collections the run writes, those
-    other tables also write into (no record), those whose every write the R2RML
-    covers, and each mapping name's physical collection."""
+    """What ``stream --r2rml`` checked: the physical collections the run writes into
+    or empties, those whose every write the R2RML covers, and the physical
+    collections each mapping name writes into."""
 
     physical: frozenset[str]
     hashed: frozenset[str]
-    shared_outside_run: frozenset[str]
-    physical_of: dict[str, str]
+    physical_of: dict[str, frozenset[str]]
 
 
 def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> _StreamProvenance:
@@ -1479,33 +1480,44 @@ def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> 
     writes: dict[str, set[str]] = {}
     for p in planned:
         writes.setdefault(p.table, set()).add(p.physical)
-    physical = frozenset(p.physical for p in planned)
-    # A table filter leaves other tables' content in a collection they share with
-    # this run (LPG, or two edge definitions on one collection): that content is
-    # neither checked nor current, so the collection gets no record at all.
+    # Everything the run writes into or empties: under LPG the drop empties both
+    # shared collections whatever the table filter.
+    physical = frozenset(pipeline.collections_touched())
+    # A checked load drops each collection it touches, so under a table filter it
+    # would empty content of tables outside the run that share a collection with
+    # it (the LPG pair, or one edge collection two edge definitions share). That
+    # destroys data the run cannot reload, so it is refused before any write.
     in_run = {(p.table, p.collection) for p in planned}
-    shared_outside_run = frozenset(
-        p.physical for p in pipeline.planned_writes(ignore_filters=True)
-        if p.physical in physical and (p.table, p.collection) not in in_run
-    )
-    hashed = frozenset(hashed_collections(coverage, mapping, writes)) - shared_outside_run
+    outside: dict[str, set[str]] = {}
+    for p in pipeline.planned_writes(ignore_filters=True):
+        if p.physical in physical and (p.table, p.collection) not in in_run:
+            outside.setdefault(p.physical, set()).add(p.table)
+    if outside:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        raise MappingProvenanceError(
+            "--r2rml with a table filter would empty collections that tables outside "
+            "the run also write into: "
+            + "; ".join(f"{c} (also {', '.join(sorted(t))})" for c, t in sorted(outside.items()))
+            + ". Load every table that writes into them, or run without --r2rml."
+        )
+    hashed = frozenset(hashed_collections(coverage, mapping, writes))
     console.print(
         f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run"
     )
-    if shared_outside_run:
-        console.print(
-            f"  [yellow]No record for {', '.join(sorted(shared_outside_run))}:[/yellow] "
-            f"tables this run filters out also write into them"
-        )
-    missed = sorted(physical - hashed - shared_outside_run)
+    missed = sorted(physical - hashed)
     if missed:
         console.print(
             f"  [yellow]No mapping_sha256 on {', '.join(missed)}:[/yellow] the R2RML does "
-            f"not cover every write into them (an edge to or from a non-entity collection)"
+            f"not cover every write into them (an edge to or from a non-entity collection, "
+            f"or a collection the run only empties)"
         )
+    physical_of: dict[str, set[str]] = {}
+    for p in planned:
+        physical_of.setdefault(p.collection, set()).add(p.physical)
     return _StreamProvenance(
-        physical=physical, hashed=hashed, shared_outside_run=shared_outside_run,
-        physical_of={p.collection: p.physical for p in planned},
+        physical=physical, hashed=hashed,
+        physical_of={k: frozenset(v) for k, v in physical_of.items()},
     )
 
 
@@ -1514,11 +1526,14 @@ def _stamp_stream(
 ) -> None:
     """Write the _cdf_ingest record of each collection the run loaded without error."""
     # The pipeline keys some errors by the mapping's name (a delegation error under
-    # LPG is keyed by the label, not the shared collection): map them to physical
-    # names, so an error anywhere in a collection withholds its record.
+    # LPG is keyed by the label, not the shared collection): map each name to every
+    # physical collection it writes into (a node label and an edge type may share a
+    # name), so an error anywhere in a collection withholds its record.
     reported = set(results.get("errors") or {}) | set(results.get("skipped") or [])
-    failed = {provenance.physical_of.get(name, name) for name in reported}
-    loaded = provenance.physical - failed - provenance.shared_outside_run
+    failed: set[str] = set()
+    for name in reported:
+        failed |= provenance.physical_of.get(name, frozenset({name}))
+    loaded = provenance.physical - failed
     writer.ensure_database()
     try:
         stamps = write_load_stamps(

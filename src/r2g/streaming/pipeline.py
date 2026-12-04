@@ -626,6 +626,19 @@ class StreamingPipeline:
             jobs.append((edge_def,))
         return jobs
 
+    def collections_touched(self) -> set[str]:
+        """Every physical collection a run writes into or empties.
+
+        The planned writes, plus, under LPG with ``drop_collections``, both shared
+        collections: :meth:`_prepare_lpg_collections` drops them whatever the table
+        filter, so a filtered run can empty one it plans no write to (found in the
+        re-check of #149). A fingerprint must leave every one of them.
+        """
+        touched = {p.physical for p in self.planned_writes()}
+        if self.drop_collections and self._lpg is not None:
+            touched |= {self._lpg.node_collection, self._lpg.edge_collection}
+        return touched
+
     def planned_writes(self, *, ignore_filters: bool = False) -> list[PlannedWrite]:
         """What a run of this pipeline writes: one entry per document or edge job.
 
@@ -742,7 +755,7 @@ class StreamingPipeline:
             # collection this run writes must not vouch for it (r2g-arango#144).
             # Before any write, for every caller: the CLI, the Studio, MCP, reloads.
             self.fingerprints_cleared = strip_fingerprints(
-                self.writer.db, {p.physical for p in self.planned_writes()},
+                self.writer.db, self.collections_touched(),
             )
 
         # Drop the existing named graph before any collections: ArangoDB will
@@ -761,7 +774,12 @@ class StreamingPipeline:
         # definitions sharing one collection would otherwise each drop it, and
         # the second would erase the first's edges (found in the review of #149).
         # The LPG layout already drops its shared pair once, above.
-        if not self.dry_run and self.drop_collections and self._lpg is None:
+        # With --skip-existing the per-job drop stays, so a collection that is
+        # skipped keeps its documents (dropping it up front would empty it first).
+        if (
+            not self.dry_run and self.drop_collections and self._lpg is None
+            and not self.skip_existing
+        ):
             for physical in sorted({p.physical for p in self.planned_writes()}):
                 self.writer.drop_collection(physical)
             self._dropped_upfront = True

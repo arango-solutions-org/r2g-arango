@@ -589,9 +589,11 @@ and r2g:
    where the file covers every write into the collection, `mapping_sha256`, the file's SHA-256.
 
 A collection that had errors gets no record, whether the error is reported under the collection or
-under a label it holds (LPG). With `--include-tables` or `--exclude-tables`, a collection that tables
-outside the run also write into (the shared LPG collections, or one edge collection two edge
-definitions share) gets no record either: its other content was not loaded by this run. A load
+under a label it holds (LPG). With `--include-tables` or `--exclude-tables`, a checked load whose
+drop would empty a collection that tables outside the run also write into (the shared LPG pair,
+which the drop always empties together, or one edge collection two edge definitions share) is
+refused before anything is written, naming the collection and the tables: their content would be
+destroyed and not reloaded. `--dry-run` runs the check without `--drop-collections`. A load
 **without** `--r2rml` writes no records, but it removes `mapping_sha256` from the record of every
 collection it will load before it writes, since nothing checked what it adds; so does every other
 load through the same pipeline (the Studio's load, the MCP server's `start_load`, a selective

@@ -254,28 +254,62 @@ def test_a_load_that_does_not_replace_every_collection_whole_is_refused(tmp_path
     assert _db().colls == {}
 
 
-def test_lpg_with_a_table_filter_records_nothing_on_the_shared_collections(tmp_path):
+def test_lpg_with_a_table_filter_is_refused_before_anything_is_dropped(tmp_path):
+    # The drop would empty the shared nodes/edges, which orders also writes into.
     schema = _schema()
     config = ConfigManager.generate_default_config(schema).model_copy(update={"graph_layout": "lpg"})
     sp, cp, rp = _files(tmp_path, schema, config)
+    _db().colls["nodes"] = {"orders:10": {"_key": "orders:10"}}
     code, out = _run(["--schema", sp, "--config", cp, "--r2rml", rp, *FULL,
                       "--include-tables", "users"])
-    assert code == 0, out
-    assert "nodes" not in _records()
-    assert "No record for nodes" in out
+    assert code == 1
+    assert "Stream refused" in out and "would empty collections" in out and "orders" in out
+    assert _db().colls["nodes"] == {"orders:10": {"_key": "orders:10"}}
 
 
-def test_a_shared_edge_collection_under_a_table_filter_gets_no_record(tmp_path):
+def test_a_shared_edge_collection_under_a_table_filter_is_refused(tmp_path):
     schema = _schema(with_payments=True)
     config = ConfigManager.generate_default_config(schema)
     for edge in config.edges:
         edge.edge_collection = "user_activity"
     sp, cp, rp = _files(tmp_path, schema, config)
+    _db().colls["user_activity"] = {"from-payments": {"_key": "from-payments"}}
     code, out = _run(["--schema", sp, "--config", cp, "--r2rml", rp, *FULL,
                       "--include-tables", "users,orders"])
+    assert code == 1
+    assert "user_activity (also payments)" in out
+    assert _db().colls["user_activity"] == {"from-payments": {"_key": "from-payments"}}
+
+
+def test_an_unchecked_filtered_lpg_load_strips_the_collection_its_drop_empties(tmp_path):
+    schema = _schema()
+    config = ConfigManager.generate_default_config(schema).model_copy(update={"graph_layout": "lpg"})
+    sp, cp, _ = _files(tmp_path, schema, config)
+    _db().colls["_cdf_ingest"] = {n: {"_key": n, "mapping_sha256": "ab" * 32} for n in ("nodes", "edges")}
+    code, out = _run(["--schema", sp, "--config", cp, "--drop-collections", "--include-tables", "users"])
     assert code == 0, out
-    assert "user_activity" not in _records()
-    assert "users" in _records() and "orders" in _records()
+    assert all("mapping_sha256" not in r for r in _records().values())  # edges too
+
+
+def test_a_node_label_and_an_edge_type_sharing_a_name_withhold_both_records(tmp_path):
+    schema = _schema()
+    config = ConfigManager.generate_default_config(schema).model_copy(update={"graph_layout": "lpg"})
+    config.edges[0].edge_collection = "users"  # the edge type is named like the users label
+    config.collections["users"].field_expressions.append(
+        FieldExpression(target="name_sx", sources=["name"], expression="SOUNDEX(name)"))
+    sp, cp, rp = _files(tmp_path, schema, config)
+    _Writer.aql_fails = True
+    code, out = _run(["--schema", sp, "--config", cp, "--r2rml", rp, *FULL])
+    # The error is reported under "users", which names both a node label and an
+    # edge type: neither collection may be stamped as loaded without errors.
+    assert "nodes" not in _records() and "edges" not in _records(), out
+
+
+def test_a_dry_run_checks_without_needing_drop_collections(tmp_path):
+    sp, cp, rp = _files(tmp_path, _schema())
+    code, out = _run(["--schema", sp, "--config", cp, "--r2rml", rp, "--dry-run"])
+    assert code == 0, out
+    assert "covers this run" in out
 
 
 def test_a_shared_edge_collection_is_dropped_once_and_keeps_every_writers_edges(tmp_path):

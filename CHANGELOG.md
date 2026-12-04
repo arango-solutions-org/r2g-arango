@@ -41,7 +41,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as current. After the load, each collection that loaded without errors gets a new record:
   `ingested_at` (when loading began) and, where the file covers every write into it,
   `mapping_sha256`. Collections with errors get none, including errors reported under an LPG
-  label, and under a table filter so do collections that tables outside the run also write into.
+  label or a name an edge type shares. Under a table filter, a checked load whose drop would empty
+  a collection that tables outside the run also write into is refused before anything is written.
+  An unchecked load also removes the fingerprint from a collection its drop only empties (LPG).
+  `--dry-run` runs the check without `--drop-collections`.
   `--r2rml` needs a load that replaces each collection whole (`--drop-collections` with
   `--on-duplicate replace` or `error`, not `--skip-existing`) and is refused with `--since`, which
   does not apply deletes. Without `--r2rml`, `stream` writes no records, but
@@ -56,7 +59,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`stream --drop-collections` drops each target collection once, before any job writes.** Two
   edge definitions sharing one collection each dropped it before, so the second erased the first's
-  edges.
+  edges. With `--skip-existing` the per-job drop stays, so a skipped collection keeps its documents.
 
 ## [0.17.0] — 2026-12-03
 
