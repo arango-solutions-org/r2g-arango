@@ -35,6 +35,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output is separate work.
   The column check covers declared expression sources, pass-through targets and AQL `@column`
   references. KSQL and Python text is opaque, so a column named only there is not checked.
+
+## [0.17.0] — 2026-12-03
+
+### Added
+
 - **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
   `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
   hashes the file) and indexes each table's property columns, subject columns and foreign-key
@@ -68,6 +73,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The MCP server opens the catalog the CLI and Studio open.** It read `R2G_CATALOG_DIR` raw, so
+  `~/tenant` created a literal `./~/tenant` directory and an empty or blank value used the working
+  directory: a different, empty catalog with its own `secret.key`. The variable is now trimmed and
+  `~`-expanded, falling back to `~/.r2g`, as everywhere else.
 - **A mapping whose edges would point at no document is refused on every load path (#154, PRD
   P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
   documents are keyed by their primary key in key order (or every column without one). An edge to
@@ -1716,7 +1725,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
