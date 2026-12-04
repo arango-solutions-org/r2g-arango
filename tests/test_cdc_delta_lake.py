@@ -6,7 +6,11 @@ contract is checked against the library's actual behaviour, not a model of it.
 
 from __future__ import annotations
 
+import glob
+import json
+import os
 import sys
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -20,7 +24,9 @@ from r2g.cdc.delta_lake import (  # noqa: E402
     CHANGE_INSERT,
     CHANGE_POSTIMAGE,
     CHANGE_PREIMAGE,
+    COMMIT_ORDER,
     ChangeFeedUnavailable,
+    DeltaReadError,
     DeltaRsReader,
     DeltaTableMissing,
 )
@@ -50,6 +56,38 @@ def table(tmp_path):
 
 def _all(batches):
     return [item for batch in batches for item in batch]
+
+
+def _logged_commit_times(path):
+    """Each version's commit time as the log records it (``commitInfo.timestamp``, ms)."""
+    times = {}
+    for name in glob.glob(os.path.join(path, "_delta_log", "*.json")):
+        version = int(os.path.basename(name).split(".")[0])
+        with open(name) as log:
+            for line in log:
+                action = json.loads(line)
+                if "commitInfo" in action:
+                    ms = action["commitInfo"]["timestamp"]
+                    times[version] = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    return times
+
+
+@pytest.fixture
+def local_time_not_utc(monkeypatch):
+    """Run under a zone west of UTC, so a naive time read as local time is caught."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+needs_unprivileged_user = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root reads files whatever their permissions",
+)
 
 
 # -- describe ------------------------------------------------------------------
@@ -120,12 +158,13 @@ def test_changes_come_in_commit_order_without_feed_columns(table):
         assert not any(k.startswith("_c") for k in c.row)
 
 
-def test_commit_times_are_utc_and_follow_the_versions(table):
-    changes = _all(DeltaRsReader().read_changes(table, 1, 3))
-    times = [c.commit_timestamp for c in changes]
-    assert times == sorted(times)
-    assert all(t.tzinfo == timezone.utc for t in times)
-    assert abs((times[-1] - datetime.now(timezone.utc)).total_seconds()) < 600
+def test_commit_times_are_the_logged_commit_times_in_utc(table, local_time_not_utc):
+    logged = _logged_commit_times(table)
+    reader = DeltaRsReader()
+    for change in _all(reader.read_changes(table, 1, 3)):
+        assert change.commit_timestamp.tzinfo == timezone.utc
+        assert change.commit_timestamp == logged[change.commit_version]
+    assert reader.describe(table).timestamp == logged[3]
 
 
 def test_an_overwrite_deletes_before_it_inserts(tmp_path):
@@ -141,8 +180,50 @@ def test_an_overwrite_deletes_before_it_inserts(tmp_path):
     }
 
 
+def test_many_keys_rewritten_in_one_commit_come_removals_first(tmp_path):
+    # delta-rs returns a version's rows in no fixed order; with 200 keys deleted and
+    # re-inserted, an unordered read is all but certain to interleave them.
+    path = str(tmp_path / "many")
+    ids = list(range(200))
+    deltalake.write_deltalake(path, _rows(ids, ["a"] * 200), configuration=FEED_ON)
+    deltalake.write_deltalake(path, _rows(ids, ["b"] * 200), mode="overwrite")
+    deltalake.DeltaTable(path).update(updates={"name": "'c'"}, predicate="id < 100")
+    for version in (1, 2):
+        kinds = [c.change_type for c in _all(DeltaRsReader().read_changes(path, version, version))]
+        assert kinds == sorted(kinds, key=COMMIT_ORDER.index)
+        assert len(kinds) in (400, 200)
+
+
+def test_an_update_that_changes_the_key_reports_the_old_key_first(tmp_path):
+    # The listener removes a preimage's key before it writes postimages (PRD P6.19), so
+    # the old document goes when an update moves a row to a new key.
+    path = str(tmp_path / "rekey")
+    deltalake.write_deltalake(path, _rows([1, 2], ["a", "b"]), configuration=FEED_ON)
+    deltalake.DeltaTable(path).update(updates={"id": "id + 10"}, predicate="id = 1")
+    changes = _all(DeltaRsReader().read_changes(path, 1, 1))
+    assert [(c.change_type, c.row["id"]) for c in changes] == [
+        (CHANGE_PREIMAGE, 1), (CHANGE_POSTIMAGE, 11),
+    ]
+
+
+def test_delta_rs_alone_returns_file_contents_for_a_feed_off_version(tmp_path):
+    # Why the reader refuses these versions: with no change files, delta-rs reports
+    # every row of each removed file as a delete and of each added file as an insert.
+    path = str(tmp_path / "plain")
+    deltalake.write_deltalake(path, _rows([1, 2, 3], ["a", "b", "c"]))  # v0, feed off
+    deltalake.write_deltalake(path, _rows([9], ["z"]), mode="append")  # v1
+    deltalake.DeltaTable(path).update(updates={"name": "'a2'"}, predicate="id = 1")  # v2
+    stream = deltalake.DeltaTable(path).load_cdf(starting_version=2, ending_version=2)
+    raw = pa.RecordBatchReader.from_stream(stream).read_all().to_pylist()
+    assert sorted((r["_change_type"], r["id"], r["name"]) for r in raw) == [
+        ("delete", 1, "a"), ("delete", 2, "b"), ("delete", 3, "c"),
+        ("insert", 1, "a2"), ("insert", 2, "b"), ("insert", 3, "c"),
+    ]
+    with pytest.raises(ChangeFeedUnavailable, match="file contents, not row changes"):
+        list(DeltaRsReader().read_changes(path, 2, 2))
+
+
 def test_a_version_written_with_the_feed_off_is_refused(tmp_path):
-    # delta-rs alone would return this append as inserts, and an update as nothing.
     path = str(tmp_path / "plain")
     deltalake.write_deltalake(path, _rows([1], ["a"]))
     deltalake.write_deltalake(path, _rows([2], ["b"]), mode="append")
@@ -181,8 +262,86 @@ def test_vacuumed_history_is_refused(tmp_path):
     deltalake.DeltaTable(path).vacuum(
         retention_hours=0, enforce_retention_duration=False, dry_run=False,
     )
-    with pytest.raises(ChangeFeedUnavailable, match="cannot be read"):
+    with pytest.raises(ChangeFeedUnavailable, match="history is gone"):
         list(DeltaRsReader().read_changes(path, 0, 1))
+
+
+def test_a_version_whose_log_was_cleaned_up_is_refused(tmp_path):
+    path = str(tmp_path / "cleaned")
+    deltalake.write_deltalake(path, _rows([1], ["a"]), configuration=FEED_ON)  # v0
+    for i in (2, 3, 4):
+        deltalake.write_deltalake(path, _rows([i], ["x"]), mode="append")  # v1..v3
+    deltalake.DeltaTable(path).create_checkpoint()
+    for version in (0, 1):
+        os.remove(os.path.join(path, "_delta_log", f"{version:020d}.json"))
+    reader = DeltaRsReader()
+    with pytest.raises(ChangeFeedUnavailable, match="history is gone"):
+        list(reader.read_changes(path, 1, 3))
+    assert [c.row["id"] for c in _all(reader.read_changes(path, 3, 3))] == [4]
+
+
+@needs_unprivileged_user
+def test_an_unreadable_change_file_is_an_error_not_a_reason_to_resnapshot(table):
+    for name in glob.glob(os.path.join(table, "_change_data", "*")):
+        os.chmod(name, 0)
+    with pytest.raises(DeltaReadError, match="cannot be read") as raised:
+        list(DeltaRsReader().read_changes(table, 1, 1))
+    assert not isinstance(raised.value, ChangeFeedUnavailable)
+
+
+def test_a_corrupt_data_file_is_an_error_not_a_reason_to_resnapshot(table):
+    for name in glob.glob(os.path.join(table, "*.parquet")):
+        with open(name, "wb") as data:
+            data.write(b"not parquet")
+    with pytest.raises(DeltaReadError) as raised:
+        list(DeltaRsReader().read_changes(table, 0, 0))
+    assert not isinstance(raised.value, ChangeFeedUnavailable)
+
+
+@needs_unprivileged_user
+def test_an_unreadable_log_is_a_delta_read_error(table):
+    log = os.path.join(table, "_delta_log")
+    os.chmod(log, 0)
+    try:
+        reader = DeltaRsReader()
+        for call in (
+            lambda: reader.describe(table),
+            lambda: list(reader.read_snapshot(table, 0)),
+            lambda: list(reader.read_changes(table, 0, 0)),
+        ):
+            with pytest.raises(DeltaReadError, match="cannot open the table"):
+                call()
+    finally:
+        os.chmod(log, 0o755)
+
+
+def test_a_snapshot_past_the_latest_version_is_an_error(table):
+    with pytest.raises(DeltaReadError, match="at version 99") as raised:
+        list(DeltaRsReader().read_snapshot(table, 99))
+    assert not isinstance(raised.value, ChangeFeedUnavailable)
+
+
+def test_changes_stream_one_type_at_a_time(tmp_path, monkeypatch):
+    # The first batch arrives before the commit's inserts are read at all, so memory
+    # follows batch_size, not the size of the commit.
+    path = str(tmp_path / "stream")
+    deltalake.write_deltalake(path, _rows(list(range(50)), ["a"] * 50), configuration=FEED_ON)
+    deltalake.write_deltalake(path, _rows(list(range(50)), ["b"] * 50), mode="overwrite")
+    asked = []
+    real = deltalake.DeltaTable.load_cdf
+
+    def recording(self, *args, **kwargs):
+        asked.append(kwargs.get("predicate"))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(deltalake.DeltaTable, "load_cdf", recording)
+    batches = DeltaRsReader().read_changes(path, 1, 1, batch_size=10)
+    first = next(batches)
+    assert [c.change_type for c in first] == [CHANGE_DELETE] * 10
+    assert asked == ["_change_type = 'delete'"]
+    rest = _all(batches)
+    assert len(first) + len(rest) == 100
+    assert asked == [f"_change_type = '{kind}'" for kind in COMMIT_ORDER]
 
 
 def test_a_commit_larger_than_the_batch_is_split(tmp_path):
