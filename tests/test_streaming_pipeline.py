@@ -779,3 +779,132 @@ class TestSinceFiltering:
         )
         results = pipeline.run()
         assert results is not None
+
+
+# ── planned_writes (stream --r2rml, r2g-arango#144) ─────────────────
+
+
+class TestPlannedWrites:
+    def test_lists_each_document_and_edge_job(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=simple_config,
+        )
+        planned = {(p.table, p.collection, p.physical) for p in pipeline.planned_writes()}
+        assert planned == {
+            ("users", "users", "users"),
+            ("orders", "orders", "orders"),
+            ("orders", "orders_to_users", "orders_to_users"),
+        }
+
+    def test_follows_the_table_filter(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=simple_config, exclude_tables={"orders"},
+        )
+        assert [p.collection for p in pipeline.planned_writes()] == ["users"]
+
+    def test_lpg_writes_land_in_the_shared_collections(self, simple_schema, simple_config, mock_writer):
+        config = simple_config.model_copy(update={"graph_layout": "lpg"})
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=config,
+        )
+        physical = {p.collection: p.physical for p in pipeline.planned_writes()}
+        assert physical == {"users": "nodes", "orders": "nodes", "orders_to_users": "edges"}
+
+
+class TestRunRemovesFingerprints:
+    """An unchecked load removes mapping fingerprints before it writes (#144)."""
+
+    @staticmethod
+    def _stamp_db(names):
+        class Coll:
+            def __init__(self, docs):
+                self.docs = docs
+
+            def get(self, document):
+                return self.docs.get(document)
+
+            def insert_many(self, documents, overwrite=False, raise_on_document_error=False):
+                for d in documents:
+                    self.docs[d["_key"]] = dict(d)
+
+        class DB:
+            def __init__(self):
+                self.docs = {n: {"_key": n, "mapping_sha256": "ab" * 32} for n in names}
+
+            def has_collection(self, name):
+                return name == "_cdf_ingest"
+
+            def collection(self, name):
+                return Coll(self.docs)
+
+        return DB()
+
+    def _pipeline(self, simple_schema, simple_config, mock_writer, db, **kw):
+        mock_writer.db = db
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        return _pipeline(source_connector=connector, arango_writer=mock_writer,
+                         schema=simple_schema, config=simple_config, **kw)
+
+    def test_fingerprints_go_before_the_first_write(self, simple_schema, simple_config, mock_writer):
+        db = self._stamp_db(["users", "orders", "orders_to_users", "elsewhere"])
+        seen = []
+        mock_writer.ensure_collection.side_effect = lambda name, **kw: seen.append(
+            "mapping_sha256" in db.docs.get(name, {})
+        )
+        pipeline = self._pipeline(simple_schema, simple_config, mock_writer, db)
+        result = pipeline.run()
+        assert seen and not any(seen)
+        assert result["fingerprints_cleared"] == ["orders", "orders_to_users", "users"]
+        assert db.docs["elsewhere"]["mapping_sha256"] == "ab" * 32
+
+    def test_a_dry_run_removes_nothing(self, simple_schema, simple_config, mock_writer):
+        db = self._stamp_db(["users"])
+        pipeline = self._pipeline(simple_schema, simple_config, mock_writer, db, dry_run=True)
+        result = pipeline.run()
+        assert "fingerprints_cleared" not in result
+        assert db.docs["users"]["mapping_sha256"] == "ab" * 32
+
+
+class TestDropOrder:
+    """Drops happen in the order ArangoDB needs, after fingerprints go (#149)."""
+
+    def test_fingerprints_go_before_the_first_drop(self, simple_schema, simple_config, mock_writer):
+        db = TestRunRemovesFingerprints._stamp_db(["users", "orders", "orders_to_users"])
+        mock_writer.db = db
+        seen = []
+        mock_writer.drop_collection.side_effect = lambda name: seen.append(
+            "mapping_sha256" in db.docs.get(name, {})
+        ) or True
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        _pipeline(source_connector=connector, arango_writer=mock_writer, schema=simple_schema,
+                  config=simple_config, drop_collections=True).run()
+        assert seen and not any(seen)
+
+    def test_the_graph_is_dropped_before_its_collections(self, simple_schema, simple_config, mock_writer):
+        calls = []
+        mock_writer.drop_named_graph.side_effect = lambda name: calls.append(("graph", name)) or True
+        mock_writer.drop_collection.side_effect = lambda name: calls.append(("collection", name)) or True
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        _pipeline(source_connector=connector, arango_writer=mock_writer, schema=simple_schema,
+                  config=simple_config, drop_collections=True).run(graph_name="g")
+        assert calls[0] == ("graph", "g")
+        assert {c for k, c in calls[1:] if k == "collection"} == {"users", "orders", "orders_to_users"}
+
+    def test_skip_existing_keeps_per_job_drops(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(source_connector=MagicMock(), arango_writer=mock_writer, schema=simple_schema,
+                             config=simple_config, drop_collections=True, skip_existing=True)
+        mock_writer.drop_collection.reset_mock()
+        connector = pipeline.source_connector
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        pipeline.run()
+        assert pipeline._dropped_upfront is False

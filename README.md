@@ -563,6 +563,43 @@ Options:
 - `--exclude-tables audit_log` -- skip specified tables
 - `--drop-collections` -- drop and recreate target collections before import
 - `--skip-existing` -- skip collections that already have data (for resuming partial runs)
+- `--r2rml mapping.r2rml.ttl` -- record which mapping loaded the copy, for a consumer that answers
+  from it (see below)
+
+**Recording which mapping loaded the copy (`--r2rml`).** A consumer such as the contextual data
+fabric answers from this copy only if it was loaded through the R2RML its live queries use. The
+fingerprint vouches for everything in a collection, so `--r2rml` needs a load that replaces each
+collection whole: `--drop-collections` with `--on-duplicate replace` (or `error`), and not
+`--skip-existing`; anything else is refused, since documents this load did not write would survive
+under its fingerprint. Give the file:
+
+```bash
+r2g stream --source crm --config mapping.yaml --r2rml crm.r2rml.ttl --drop-collections
+```
+
+and r2g:
+
+1. checks, before writing anything, that the load and the file agree both ways, and stops naming
+   each difference;
+2. deletes the `_cdf_ingest` record of every collection it is about to load, so a reload in progress,
+   or one that fails, is never read as current;
+3. drops each target collection once, then loads it;
+4. after the load, writes a new record for each collection that loaded without errors:
+   `ingested_at` (when loading began, in UTC; the collection now holds only rows read since) and,
+   where the file covers every write into the collection, `mapping_sha256`, the file's SHA-256.
+
+A collection that had errors gets no record, whether the error is reported under the collection or
+under a label it holds (LPG). With `--include-tables` or `--exclude-tables`, a checked load whose
+drop would empty a collection that tables outside the run also write into (the shared LPG pair,
+which the drop always empties together, or one edge collection two edge definitions share) is
+refused before anything is written, naming the collection and the tables: their content would be
+destroyed and not reloaded. `--dry-run` runs the check without `--drop-collections`. A load
+**without** `--r2rml` writes no records, but it removes `mapping_sha256` from the record of every
+collection it will load before it writes, since nothing checked what it adds; so does every other
+load through the same pipeline (the Studio's load, the MCP server's `start_load`, a selective
+reload). `--r2rml` cannot be combined with `--since`, which does not apply deletes; keep a copy
+current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check runs and nothing is cleared
+or written.
 
 Add `--dry-run` to preview row counts and sample documents without writing to ArangoDB:
 
@@ -799,8 +836,9 @@ other record of a collection the run writes has the fingerprint removed first, w
 fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
 long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
 fingerprint on one another writer replaced without it. Writers that are never checked against an
-R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
-Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, a selective reload from the CLI or the Studio's
+migrate, and any bulk load without `--r2rml`, including the Studio's and MCP's) remove the
+fingerprint from every collection they can write before they write. So load the copy with
 `r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
 
 An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it

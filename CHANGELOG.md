@@ -35,6 +35,31 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output is separate work.
   The column check covers declared expression sources, pass-through targets and AQL `@column`
   references. KSQL and Python text is opaque, so a column named only there is not checked.
+- **`r2g stream --r2rml FILE` records which mapping loaded the copy, and when (#144, PRD P6.18).**
+  The run is checked against the R2RML before anything is written. The `_cdf_ingest` record of each
+  collection it will load is deleted first, so a reload in progress or a failed one is never read
+  as current. After the load, each collection that loaded without errors gets a new record:
+  `ingested_at` (when loading began) and, where the file covers every write into it,
+  `mapping_sha256`. Collections with errors get none, including errors reported under an LPG
+  label or a name an edge type shares. Under a table filter, a checked load whose drop would empty
+  a collection that tables outside the run also write into is refused before anything is written.
+  An unchecked load also removes the fingerprint from a collection its drop only empties (LPG).
+  `--dry-run` runs the check without `--drop-collections`.
+  `--r2rml` needs a load that replaces each collection whole (`--drop-collections` with
+  `--on-duplicate replace` or `error`, not `--skip-existing`) and is refused with `--since`, which
+  does not apply deletes. Without `--r2rml`, `stream` writes no records, but
+  `StreamingPipeline.run` now removes `mapping_sha256` from the record of every collection a load
+  will write, before writing, for every caller (the CLI, the Studio's load, MCP's `start_load`, a
+  selective reload): an unchecked load must not keep a checked load's fingerprint.
+- `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
+  `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
+  write.
+
+### Fixed
+
+- **`stream --drop-collections` drops each target collection once, before any job writes.** Two
+  edge definitions sharing one collection each dropped it before, so the second erased the first's
+  edges. With `--skip-existing` the per-job drop stays, so a skipped collection keeps its documents.
 
 ## [0.17.0] — 2026-12-03
 

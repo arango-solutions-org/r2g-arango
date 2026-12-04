@@ -101,6 +101,7 @@ from r2g.connectors.snowflake import (
     _load_snowflake_connector,
     _parse_snowflake_url,
 )
+from r2g.freshness import FRESHNESS_COLLECTION, ensure_system_collection, strip_fingerprints
 from r2g.log import get_logger
 from r2g.mapping_provenance import (
     Coverage,
@@ -114,11 +115,10 @@ from r2g.types import MappingConfig, Schema
 
 logger = get_logger(__name__)
 
-#: Per-collection freshness: ``{_key: <collection>, ingested_at: <ISO time>}``.
-#: Read by contextual-data-fabric (``cdf.adapters.arango.INGEST_COLLECTION``).
-#: A system collection, so schema analyzers skip it and it never becomes a
-#: concept in a reverse-engineered CSI.
-FRESHNESS_COLLECTION = "_cdf_ingest"
+#: Per-collection freshness goes to ``FRESHNESS_COLLECTION`` (``r2g.freshness``):
+#: ``{_key: <collection>, ingested_at: <ISO time>}``, read by contextual-data-fabric
+#: (``cdf.adapters.arango.INGEST_COLLECTION``). A system collection, so schema
+#: analyzers skip it and it never becomes a concept in a reverse-engineered CSI.
 
 #: Per-stream watermark and the counts of its last cycle.
 STREAM_STATE_COLLECTION = "_r2g_cdc_streams"
@@ -380,25 +380,14 @@ class FreshnessRecorder:
             name for name in self.hashed
             if existing.get(name, {}).get("mapping_sha256") == self.mapping_sha256
         }
-        def without_hash(doc: dict[str, Any]) -> dict[str, Any]:
-            # Replaced whole: keep _key and the stamp's own fields; drop the hash and
-            # the server's _id / _rev.
-            return {
-                k: v for k, v in doc.items()
-                if k == "_key" or (k != "mapping_sha256" and not k.startswith("_"))
-            }
-
         stale = [
-            without_hash(doc) for name, doc in sorted(existing.items())
+            name for name, doc in sorted(existing.items())
             if "mapping_sha256" in doc and name not in kept
         ]
-        if stale:
-            self._ensure(FRESHNESS_COLLECTION).insert_many(
-                stale, overwrite=True, raise_on_document_error=True,
-            )
+        cleared = strip_fingerprints(self.db, stale) if stale else []
         self.kept = frozenset(kept)
         self.not_granted = frozenset(self.hashed - kept)
-        self.cleared = frozenset(d["_key"] for d in stale)
+        self.cleared = frozenset(cleared)
         self._settled = True
         if self.kept or self.not_granted or self.cleared:  # nothing to say otherwise
             logger.info(
@@ -408,14 +397,7 @@ class FreshnessRecorder:
         return self.kept
 
     def _ensure(self, name: str) -> Any:
-        if not self.db.has_collection(name):
-            try:
-                self.db.create_collection(name, system=True)
-            except Exception:
-                # Another writer may have created it in between.
-                if not self.db.has_collection(name):
-                    raise
-        return self.db.collection(name)
+        return ensure_system_collection(self.db, name)
 
     def record(
         self,
