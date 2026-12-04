@@ -18,6 +18,7 @@ from r2g.cdc.polled_capture import (
     STREAM_STATE_COLLECTION,
     BatchNotAppliedError,
     ChangeCaptureError,
+    CycleLoop,
     FreshnessRecorder,
     StreamWatermark,
     apply_rows_as_inserts,
@@ -251,3 +252,130 @@ class TestPlanR2rmlLogPrefix:
             _, hashed, writes = plan_r2rml(schema, mapping, read_r2rml(path), log_prefix="delta_cdc")
         assert log.info.call_args.args == ("delta_cdc_mapping_checked",)
         assert (hashed, writes) == ({"Account"}, {"ACCOUNT": {"Account"}})
+
+
+# ── positions ───────────────────────────────────────────────────────────────
+
+
+class TestPositions:
+    def test_a_target_has_no_state_before_its_first_cycle(self):
+        assert FreshnessRecorder(FakeDB(), {}).state(_Target("T", "DELTA TABLE", "loc")) is None
+
+    def test_a_watermark_position_goes_into_the_state_document(self):
+        db = FakeDB()
+        rec = FreshnessRecorder(db, {"T": {"Thing"}})
+        target = _Target("T", "DELTA TABLE", "s3://lake/T")
+        rec.record([target], {"s3://lake/T": StreamWatermark(T0, "b", position={"cursor_version": 7})})
+        assert rec.state(target)["cursor_version"] == 7
+
+    def test_saving_a_position_keeps_the_rest_of_the_state_and_ends_a_pending_resync(self):
+        db = FakeDB()
+        rec = FreshnessRecorder(db, {"T": {"Thing"}})
+        target = _Target("T", "DELTA TABLE", "s3://lake/T")
+        rec.record([target], {"s3://lake/T": StreamWatermark(T0, "b", events=3)})
+        db.docs[STREAM_STATE_COLLECTION][state_key("s3://lake/T")].update(
+            {"_id": "x/y", "_rev": "r1"},
+        )
+        rec.mark_resync_pending(target, "history vacuumed")
+        rec.save_position(target, {"cursor_version": 12})
+
+        doc = rec.state(target)
+        assert doc["cursor_version"] == 12
+        assert (doc["stream"], doc["source_object"], doc["object_kind"]) == (
+            "s3://lake/T", "T", "DELTA TABLE",
+        )
+        assert "resync_pending" not in doc and "resync_reason" not in doc
+        assert "_id" not in doc and "_rev" not in doc
+
+    def test_saving_a_position_keeps_fields_an_earlier_cycle_wrote(self):
+        db = FakeDB()
+        rec = FreshnessRecorder(db, {"T": {"Thing"}})
+        target = _Target("T", "DELTA TABLE", "loc")
+        rec.record([target], {"loc": StreamWatermark(T0, "b", events=3, position={"cursor_version": 1})})
+        rec.save_position(target, {"cursor_version": 2})
+        doc = rec.state(target)
+        assert (doc["cursor_version"], doc["last_cycle_events"], doc["applied_through"]) == (
+            2, 3, iso_utc(T0),
+        )
+
+
+# ── the poll loop ───────────────────────────────────────────────────────────
+
+
+class TestCycleLoop:
+    def _loop(self, outcomes, closed):
+        """A loop whose cycles return or raise *outcomes* in turn, then stop it."""
+        calls = iter(outcomes)
+
+        def poll_once():
+            outcome = next(calls, None)
+            if outcome is None:
+                loop.stop()
+                return None
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        loop = CycleLoop(poll_once, lambda: closed.append(True), poll_interval=0.0,
+                         log_prefix="delta_cdc")
+        return loop
+
+    def test_once_runs_one_cycle_and_closes(self):
+        closed: list[bool] = []
+        ran = []
+        CycleLoop(lambda: ran.append(1), lambda: closed.append(True), poll_interval=0.0,
+                  log_prefix="x").run(once=True)
+        assert (ran, closed) == ([1], [True])
+
+    def test_once_closes_even_when_the_cycle_fails(self):
+        closed: list[bool] = []
+
+        def fail():
+            raise ChangeCaptureError("refused")
+
+        with pytest.raises(ChangeCaptureError):
+            CycleLoop(fail, lambda: closed.append(True), poll_interval=0.0,
+                      log_prefix="x").run(once=True)
+        assert closed == [True]
+
+    def test_a_batch_not_applied_is_retried(self):
+        closed: list[bool] = []
+        loop = self._loop([BatchNotAppliedError("again"), "ok"], closed)
+        loop.run()
+        assert closed == [True]  # only the final close
+
+    def test_any_other_capture_error_stops_the_loop(self):
+        closed: list[bool] = []
+        loop = self._loop([ChangeCaptureError("feed is off"), "never"], closed)
+        with pytest.raises(ChangeCaptureError, match="feed is off"):
+            loop.run()
+        assert closed == [True]
+
+    def test_an_unexpected_error_is_logged_and_the_connection_reopened(self):
+        closed: list[bool] = []
+        loop = self._loop([OSError("network"), "ok"], closed)
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            loop.run()
+        assert log.error.call_args.args == ("delta_cdc_cycle_error",)
+        assert closed == [True, True]  # after the error, and at the end
+
+    def test_the_retried_classes_are_the_listeners_to_choose(self):
+        class Transient(Exception):
+            pass
+
+        closed: list[bool] = []
+        calls = iter([Transient(), None])
+
+        def poll_once():
+            outcome = next(calls)
+            if outcome is None:
+                loop.stop()
+                return
+            raise outcome
+
+        loop = CycleLoop(poll_once, lambda: closed.append(True), poll_interval=0.0,
+                         log_prefix="x", retry=(Transient,))
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            loop.run()
+        log.error.assert_not_called()
+        assert closed == [True]
