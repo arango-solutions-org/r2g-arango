@@ -1373,6 +1373,26 @@ class TestSharedErrorClasses:
         assert issubclass(StreamStaleError, polled_capture.ChangeCaptureError)
         assert issubclass(BatchNotAppliedError, polled_capture.BatchNotAppliedError)
 
+    def test_a_shared_batch_failure_is_reported_after_a_fault_no_retry_fixes(
+        self, schema, mapping, writer,
+    ):
+        from r2g.cdc import polled_capture
+
+        lst = _listener(schema, mapping, writer, _tables_conn())
+        lst.discover()
+        raised = iter([
+            polled_capture.BatchNotAppliedError("read again next cycle"),
+            polled_capture.ChangeCaptureError("refused"),
+        ])
+
+        def cycle(target):
+            raise next(raised)
+
+        lst._cycle = cycle  # type: ignore[method-assign]
+        with pytest.raises(polled_capture.ChangeCaptureError, match="refused") as caught:
+            lst.poll_once()
+        assert not isinstance(caught.value, polled_capture.BatchNotAppliedError)
+
     @pytest.mark.parametrize("error, stops", [
         ("ChangeCaptureError", True),
         ("BatchNotAppliedError", False),

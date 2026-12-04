@@ -237,6 +237,7 @@ class TestRecorderLabels:
             rec.settle_mapping_hashes()
         assert log.info.call_args.args == ("delta_cdc_mapping_hashes_settled",)
         assert rec.cleared == {"Account"}
+        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
 
     def test_a_fingerprint_another_writer_removed_is_logged_under_the_listeners_prefix(self):
         db = FakeDB({FRESHNESS_COLLECTION: {"Account": {
@@ -249,7 +250,6 @@ class TestRecorderLabels:
         with patch("r2g.cdc.polled_capture.logger") as log:
             rec.record([_Target("ACCOUNT", "TABLE", "s")], {"s": StreamWatermark(T0, "b")})
         assert log.warning.call_args.args == ("delta_cdc_mapping_hash_dropped",)
-        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
         assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
 
 
