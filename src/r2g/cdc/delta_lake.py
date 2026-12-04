@@ -72,12 +72,12 @@ COMMIT_ORDER: Tuple[str, ...] = (CHANGE_DELETE, CHANGE_PREIMAGE, CHANGE_POSTIMAG
 _FEED_COLUMNS = ("_change_type", "_commit_version", "_commit_timestamp")
 
 #: How delta-rs says that history is gone: a file ``VACUUM`` removed ("Object at
-#: location ... not found"), or a log entry that cleanup removed ("Table version N is
-#: missing or unavailable" and "No table version found" on 1.7, "No files in log
-#: segment" on 1.6). Anything else is not a reason to re-snapshot, so a message a later
+#: location ... not found", where the location may hold spaces), or a log entry that
+#: cleanup removed ("Table version N is missing or unavailable" and "No table version
+#: found" on 1.7, "No files in log segment" on 1.6). Anything else is not a reason to re-snapshot, so a message a later
 #: delta-rs words differently fails loudly as a DeltaReadError rather than reloading.
 _HISTORY_GONE = re.compile(
-    r"Object at location \S+ not found|version \d+ is missing|No table version found"
+    r"Object at location .+? not found|version \d+ is missing|No table version found"
     r"|No files in log segment",
     re.IGNORECASE,
 )

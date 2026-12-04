@@ -255,8 +255,9 @@ def test_a_malformed_range_is_refused(table, start, end):
         list(DeltaRsReader().read_changes(table, start, end))
 
 
-def test_vacuumed_history_is_refused(tmp_path):
-    path = str(tmp_path / "vac")
+@pytest.mark.parametrize("folder", ["vac", "dir with space/vac", "tablé ü/vac"])
+def test_vacuumed_history_is_refused(tmp_path, folder):
+    path = str(tmp_path / folder)
     deltalake.write_deltalake(path, _rows([1, 2], ["a", "b"]), configuration=FEED_ON)
     deltalake.write_deltalake(path, _rows([3], ["c"]), mode="overwrite")
     deltalake.DeltaTable(path).vacuum(
@@ -350,6 +351,11 @@ def test_a_commit_larger_than_the_batch_is_split(tmp_path):
     deltalake.write_deltalake(path, _rows(list(range(2, 9)), ["x"] * 7), mode="append")
     batches = list(DeltaRsReader().read_changes(path, 1, 1, batch_size=3))
     assert [len(b) for b in batches] == [3, 3, 1]
+
+
+def test_a_batch_never_holds_two_versions(table):
+    batches = list(DeltaRsReader().read_changes(table, 0, 3, batch_size=4))
+    assert [{c.commit_version for c in b} for b in batches] == [{0}, {1}, {2}, {3}]
 
 
 # -- configuration ---------------------------------------------------------------
