@@ -210,6 +210,8 @@ class TestEveryBuilder:
             source_table="person", target_collection="person")})
         [line] = key_remedies(key_exposures(config, schema), schema, config=config)
         assert "key_fields" in line and "(pid)" in line
+        # Following it refuses an edge that points at the table by its primary key.
+        assert "points at it by its primary key is then refused" in line
 
 
 def _calls(name: str):
@@ -254,3 +256,228 @@ class TestIdentityConsumers:
         assert ("contacts_v", "contact_id") in pk
         pk, _ = _structural_columns(_config(), _schema())
         assert ("contacts_v", "contact_id") not in pk
+
+
+# --- the review of #165 ------------------------------------------------------------------
+
+
+class TestLoadable:
+    def test_validate_config_does_not_call_a_keyed_view_keyless(self):
+        """The Studio refuses a load on any validate_config issue, so the false "no primary
+        key" warning refused the PR's own case (review of #165, must-fix 1)."""
+        from r2g.config import validate_config
+
+        def keyless(issues):
+            return [i for i in issues if "no primary key" in i]
+
+        assert keyless(validate_config(_schema(), _config(["contact_id"]))) == []
+        assert keyless(validate_config(_schema(), _config()))
+
+    def test_the_studio_loads_a_view_keyed_by_its_identity(self, tmp_path):
+        from unittest.mock import patch
+
+        from starlette.testclient import TestClient
+
+        from r2g.catalog import CatalogManager
+        from r2g.config import ConfigManager
+        from r2g.ui.server import create_app
+
+        cat = tmp_path / "catalog"
+        cat.mkdir()
+        mapping = str(tmp_path / "m.yaml")
+        ConfigManager.save_config(_config(["contact_id"]), mapping)
+        mgr = CatalogManager(str(cat))
+        mgr.add_source("src", "postgresql", "postgresql://localhost/db")
+        mgr.create_snapshot("src", _schema())
+        mgr.create_project("proj", "src", mapping)
+        with patch("r2g.ui.server.StreamingPipeline"), patch("r2g.ui.server.ArangoWriter"):
+            r = TestClient(create_app(catalog_dir=str(cat)), base_url="http://localhost").post(
+                "/api/projects/proj/load", json={})
+        detail = r.json().get("detail")
+        # Past validation: what stops it now is only that no target database is set up.
+        assert not (isinstance(detail, dict) and "validation_errors" in detail), detail
+
+
+def _with_pk() -> Schema:
+    """``contacts_v`` with a primary key ``row_id``, and its UNIQUE ``contact_id`` selected."""
+    schema = _schema()
+    view = schema.tables["contacts_v"]
+    view.primary_key = ["row_id"]
+    view.columns.insert(0, Column(name="row_id", data_type="int", is_primary_key=True))
+    return schema
+
+
+class TestCdc:
+    @staticmethod
+    def _handler(schema, config):
+        from unittest.mock import MagicMock
+
+        from r2g.cdc.handler import CDCHandler
+        from r2g.connectors.arango_writer import ArangoWriter
+
+        return CDCHandler(MagicMock(spec=ArangoWriter), schema, config)
+
+    def test_a_delete_that_lacks_the_identity_is_a_failure_not_nothing(self):
+        """Under the default REPLICA IDENTITY a DELETE carries only the primary key, so a
+        document keyed by contact_id cannot be found; it was dropped without a word."""
+        from r2g.cdc.models import ChangeEvent, ChangeOperation
+
+        handler = self._handler(_with_pk(), _config(["contact_id"]))
+        deltas = handler.handle_event(ChangeEvent(
+            operation=ChangeOperation.DELETE, table_name="contacts_v", old_row={"row_id": 1}))
+        assert deltas == [] and handler.stats.deltas_failed == 1
+
+    def test_a_null_identity_in_a_change_is_a_failure_and_the_stream_goes_on(self):
+        from r2g.cdc.models import ChangeEvent, ChangeOperation
+
+        handler = self._handler(_schema(), _config(["contact_id"]))
+        handler.handle_event(ChangeEvent(operation=ChangeOperation.INSERT, table_name="contacts_v",
+                                         new_row={**ROW, "contact_id": None}))
+        assert handler.stats.deltas_failed == 1
+        deltas = handler.handle_event(ChangeEvent(operation=ChangeOperation.INSERT,
+                                                  table_name="contacts_v", new_row=ROW))
+        assert deltas[0].key == "C-9"
+
+    def test_cdc_start_refuses_a_keyed_table_without_full_replica_identity(
+            self, tmp_path, monkeypatch, _cli_logging):
+        from typer.testing import CliRunner
+
+        from r2g.config import ConfigManager
+        from r2g.main import app
+
+        asked: list[list[str]] = []
+
+        def short(conn, tables):
+            asked.append([t.name for t in tables])
+            return ["contacts_v"]
+
+        monkeypatch.setattr("r2g.cdc.pg_listener.tables_without_full_replica_identity", short)
+
+        def no_writer(*a, **k):
+            raise AssertionError("nothing may be written before the refusal")
+
+        monkeypatch.setattr("r2g.connectors.arango_writer.ArangoWriter", no_writer)
+        schema_file, config_file = tmp_path / "s.json", tmp_path / "m.yaml"
+        schema_file.write_text(_with_pk().model_dump_json(), encoding="utf-8")
+        ConfigManager.save_config(_config(["contact_id"]), str(config_file))
+        result = CliRunner().invoke(app, ["cdc-start", str(schema_file), str(config_file),
+                                          "--pg-conn", "postgresql://localhost/db"],
+                                    env={"TERM": "dumb"})
+        assert result.exit_code == 1, result.output
+        assert "REPLICA IDENTITY FULL" in result.output and asked == [["contacts_v"]]
+
+    def test_the_replica_identity_check_reads_relreplident(self, monkeypatch):
+        from r2g.cdc import pg_listener
+
+        seen: list[str] = []
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params):
+                seen.append(params[0])
+                full = params[0] == '"sales"."b"'
+                return type("R", (), {"fetchone": lambda self: ("f",) if full else ("d",)})()
+
+        monkeypatch.setattr(pg_listener.psycopg, "connect", lambda *a, **k: Conn())
+        tables = [Table(name="a", columns=[]), Table(name="b", schema_name="sales", columns=[])]
+        assert pg_listener.tables_without_full_replica_identity("dsn", tables) == ["a"]
+        assert seen == ['"public"."a"', '"sales"."b"']
+
+
+class TestNullIdentity:
+    """SQL UNIQUE allows any number of NULLs, so a row's identity can be NULL: the row is
+    reported and the load goes on (review of #165, must-fix 3, option b)."""
+
+    def test_the_stream_reports_the_row_and_loads_the_rest(self):
+        from unittest.mock import MagicMock
+
+        from r2g.connectors.arango_writer import ArangoWriter
+        from r2g.streaming.pipeline import StreamingPipeline
+
+        rows = {"accounts": [{"account_id": "A-1", "contact_id": "C-9"}],
+                "contacts_v": [ROW, {**ROW, "contact_id": None}]}
+        connector = MagicMock()
+        session = connector.open_session.return_value
+        session.count_rows.side_effect = lambda t, **_: len(rows[t])
+        session.stream_rows.side_effect = lambda t, **_: iter(rows[t])
+        written: dict[str, list[dict]] = {}
+        writer = MagicMock(spec=ArangoWriter)
+        writer.import_batch.side_effect = lambda c, docs, *a, **k: written.setdefault(
+            c, []).extend(docs) or {"created": len(docs), "errors": 0}
+        result = StreamingPipeline(source_connector=connector, arango_writer=writer,
+                                   schema=_schema(), config=_config(["contact_id"])).run()
+        assert [d["_key"] for d in written["Contact"]] == ["C-9"]
+        assert "contact_id" in result["errors"]["Contact"][0]
+
+    def test_transform_all_writes_the_rest_and_exits_1(self, tmp_path, _cli_logging):
+        from typer.testing import CliRunner
+
+        from r2g.config import ConfigManager
+        from r2g.main import app
+
+        dumps = tmp_path / "dumps"
+        dumps.mkdir()
+        (dumps / "contacts_v.csv").write_text(
+            "contact_id,email,region\nC-9,a@x,EU\n,b@x,EU\n", encoding="utf-8")
+        (dumps / "accounts.csv").write_text("account_id,contact_id\nA-1,C-9\n", encoding="utf-8")
+        schema_file, config_file = tmp_path / "s.json", tmp_path / "m.yaml"
+        schema_file.write_text(_schema().model_dump_json(), encoding="utf-8")
+        ConfigManager.save_config(_config(["contact_id"]), str(config_file))
+        result = CliRunner().invoke(app, [
+            "transform-all", "-s", str(schema_file), "-c", str(config_file),
+            "--input-dir", str(dumps), "--output-dir", str(tmp_path / "out"),
+            "--file-pattern", "*.csv"], env={"TERM": "dumb"})
+        assert result.exit_code == 1, result.output
+        assert "1 row(s) not written" in result.output
+        assert (tmp_path / "out" / "Contact.jsonl").read_text().count("\n") == 1
+
+
+class TestReloadAndAgreement:
+    def test_changing_the_identity_reloads_the_table_and_its_edges(self):
+        """diff_mappings had no detector for key_fields, so selective-reload said "No
+        changes detected" and old documents kept old keys (review of #165, must-fix 4)."""
+        from r2g.mapping_diff import diff_mappings
+
+        plan = diff_mappings(_config(), _config(["contact_id"]), _schema())
+        assert [c.change_type for c in plan.changes] == ["key_fields_changed"]
+        assert {(a.action_type, a.collection) for a in plan.actions} == {
+            ("reload_collection", "Contact"), ("reload_edge", "hasContact")}
+        assert diff_mappings(_config(["contact_id"]), _config(["contact_id"]), _schema()).actions == []
+
+    def test_a_second_mapping_without_the_identity_disagrees(self):
+        """Only mappings that set key_fields were compared, so a copy keyed by every column
+        passed, and its edges pointed at no document (review of #165, should-fix 5)."""
+        config = _config(["contact_id"])
+        config.collections["contacts_copy"] = CollectionMapping(
+            source_table="contacts_v", target_collection="ContactCopy")
+        [issue] = key_field_issues(_schema(), config)
+        assert "one table has one identity" in issue and "default key" in issue
+        with pytest.raises(UnreachableEdgeError):
+            refuse_unreachable_edges(_schema(), config)
+
+
+@pytest.fixture
+def _cli_logging(monkeypatch):
+    """Keep r2g's logger off CliRunner's stream, which closes after the invocation."""
+    import sys
+
+    import structlog
+
+    def _stderr(*_args, **_kwargs) -> None:
+        structlog.configure(
+            wrapper_class=structlog.make_filtering_bound_logger(0),
+            logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+            cache_logger_on_first_use=False,
+        )
+
+    monkeypatch.setattr("r2g.log.setup_logging", _stderr)
+    monkeypatch.setattr("r2g.main.setup_logging", _stderr)
+    _stderr()
+    monkeypatch.setattr("r2g.main.log", structlog.get_logger("r2g.main"))
+    yield
+    structlog.reset_defaults()

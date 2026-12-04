@@ -315,7 +315,8 @@ def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
 
     for key, cm in config.collections.items():
         src = cm.source_table
-        if src in schema.tables and not schema.tables[src].primary_key:
+        # A selected identity (key_fields, #157) keys the documents instead.
+        if src in schema.tables and not schema.tables[src].primary_key and not cm.key_fields:
             issues.append(
                 f"Collection '{key}': source table '{src}' has no primary key; "
                 f"documents are keyed by all column values; identical rows "
@@ -404,11 +405,20 @@ def key_field_issues(schema: Schema, config: MappingConfig) -> list[str]:
                 f"Collection '{name}' keys {cm.source_table} by ({', '.join(key)}), which is "
                 f"not its primary key or one of its UNIQUE keys (approved: {choices}); rows "
                 "sharing a value would collapse into one document")
+    # Every document mapping of one table keys it alike. A mapping without key_fields
+    # keys it by its primary key, or every column, so it disagrees with one that selects
+    # another identity: edges would point at one collection's keys and miss the other's.
+    for name, cm in config.collections.items():
+        if cm.collection_type != "document" or cm.source_table not in schema.tables:
+            continue
+        key = list(cm.key_fields)
         earlier = chosen.setdefault(cm.source_table, (name, key))
         if earlier[1] != key:
+            def shown(k: list[str]) -> str:
+                return f"({', '.join(k)})" if k else "its default key (no key_fields)"
             out.append(
                 f"Collections '{earlier[0]}' and '{name}' key {cm.source_table} by "
-                f"({', '.join(earlier[1])}) and ({', '.join(key)}); one table has one identity")
+                f"{shown(earlier[1])} and {shown(key)}; one table has one identity")
     return out
 
 

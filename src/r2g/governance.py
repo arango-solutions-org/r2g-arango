@@ -369,7 +369,9 @@ def key_remedies(
             instead = (
                 "; or key its documents by a unique key with no sensitive or nullable column "
                 "instead, with key_fields in the mapping: "
-                + ", ".join(f"({', '.join(k)})" for k in candidates) if candidates else "")
+                + ", ".join(f"({', '.join(k)})" for k in candidates)
+                + " (an edge that points at it by its primary key is then refused)"
+                if candidates else "")
             lines.append(
                 f"{name}: its declared primary key ({', '.join(table.primary_key)}) holds "
                 f"{', '.join(held)}, and a key overlay cannot replace a declared primary key; "

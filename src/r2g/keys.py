@@ -63,6 +63,13 @@ _NULL_COMPONENT = "%null"
 _MAX_ROW_KEY = 200
 
 
+class UnkeyableRowError(ValueError):
+    """A row cannot be keyed by its table's selected identity (``key_fields``, #157): an
+    identity column is missing from the row or holds a NULL, which a UNIQUE key allows.
+    Its document cannot be built or addressed, so each loader reports the row as failed
+    and goes on, rather than stopping the load or dropping it unseen."""
+
+
 def approved_keys(table: Any) -> list[list[str]]:
     """The keys ``table``'s documents may be keyed by, in column order: its primary key,
     its UNIQUE constraints, and each column declared unique on its own. Nothing else is
@@ -105,7 +112,8 @@ def row_key(
         for col in identity:
             val = row.get(col)
             if val is None:
-                raise ValueError(f"Row missing key value for column '{col}': {row}")
+                error = UnkeyableRowError if key_fields else ValueError
+                raise error(f"Row missing key value for column '{col}': {row}")
             parts.append(sanitize_key_component(val))
         return separator.join(parts)
     # shortcut: identical rows of a key-less table share one key and collapse to one

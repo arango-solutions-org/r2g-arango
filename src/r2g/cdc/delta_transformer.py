@@ -16,7 +16,7 @@ from r2g.cdc.models import (
     ChangeEvent,
     ChangeOperation,
 )
-from r2g.keys import row_key
+from r2g.keys import UnkeyableRowError, row_key
 from r2g.log import get_logger
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
@@ -205,6 +205,10 @@ class DeltaTransformer:
             return None
         try:
             key = row_key(table_def, row, self.config.key_separator, key_fields=key_fields)
+        except UnkeyableRowError as exc:  # the old row lacks the selected identity
+            raise UnkeyableRowError(
+                f"{table_name}: the old row does not carry its identity "
+                f"({', '.join(key_fields or ())}): {exc}") from None
         except ValueError:  # a key column missing from the old row
             return None
         if self._lpg is not None:
@@ -248,7 +252,7 @@ class DeltaTransformer:
             if node_xform is None:
                 return deltas
             row = event.new_row or {}
-            doc = node_xform.transform_row(row)
+            doc = node_xform.transform_row(row)  # UnkeyableRowError: a NULL identity
             deltas.append(ArangoDelta(
                 operation=arango_op,
                 collection=self._node_collection(cm),

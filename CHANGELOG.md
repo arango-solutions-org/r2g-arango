@@ -69,9 +69,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sensitive-key check follow it, and edges into a view by its identity load. A load refuses an
   identity that is not the table's primary key or one of its UNIQUE keys, or two that disagree
   for one table; the ontology import refuses such a declared key (`identity-not-approved`), and
-  CSV-direct import refuses a mapping that selects one (use JSONL mode). The Studio keeps it
-  when it saves a mapping. For a sensitive declared primary key, `entitlements report` and a
-  refused load now name the unique keys it could be keyed by instead.
+  CSV-direct import refuses a mapping that selects one (use JSONL mode). Every document mapping
+  of one table must key it alike, a mapping without `key_fields` included. The Studio keeps it
+  when it saves a mapping, and no longer reports such a view as keyless. A UNIQUE identity may
+  hold a NULL: such a row is reported as not loaded (`stream`, `transform-all` and
+  `transform-nodes` exit 1) and the rest load. Changing `key_fields` reloads the table and the
+  edges into and out of it (`selective-reload`). `cdc-start` refuses a PostgreSQL table keyed by
+  a selected identity unless it has `REPLICA IDENTITY FULL`, since a DELETE otherwise carries
+  only the primary key, and a change whose identity cannot be read counts as failed rather than
+  being dropped. For a sensitive declared primary key, `entitlements report` and a refused load
+  now name the unique keys it could be keyed by instead.
+- `transform-nodes` finds a table's mapping by its source table when the mapping names the
+  collection otherwise, so it applies that mapping's renames as `transform-all` does; it used
+  to write the table's columns unrenamed.
 
 ## [0.17.0] — 2026-12-03
 

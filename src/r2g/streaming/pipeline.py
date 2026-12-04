@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 from r2g.connectors.base import SourceConnector
 from r2g.connectors.session import SourceSession
 from r2g.freshness import strip_fingerprints
+from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -409,7 +410,7 @@ class StreamingPipeline:
                 w.drop_collection(target)
             w.ensure_collection(target, edge=False)
 
-        if not table_def.primary_key:
+        if not table_def.primary_key and not cm.key_fields:
             logger.warning(
                 "table_has_no_primary_key",
                 table=table_name,
@@ -453,7 +454,14 @@ class StreamingPipeline:
             since_column=since_col,
             since_value=self.since if since_col else None,
         ):
-            doc = transformer.transform_row(row)
+            try:
+                doc = transformer.transform_row(row)
+            except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
+                with self._lock:
+                    errs = self.errors.setdefault(target, [])
+                    if len(errs) < 50:
+                        errs.append(f"row not loaded: {exc}")
+                continue
             if len(samples) < self.PREVIEW_LIMIT:
                 samples.append(doc)
             batch.append(doc)
