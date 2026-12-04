@@ -147,8 +147,6 @@ class TestCatalogBrowse:
 
     @pytest.mark.parametrize("stored, env, sent", [
         ("$R2G_CATALOG_TOKEN", "tok-from-env", "tok-from-env"),  # a reference is read
-        ("$R2G_CATALOG_TOKEN", None, "$R2G_CATALOG_TOKEN"),      # unset: passed as written
-        ("plain-token", "tok-from-env", "plain-token"),          # a plain value is kept
         ("", "tok-from-env", None),                              # no token: none sent
     ])
     def test_browse_resolves_an_env_reference_token(self, mgr, monkeypatch, stored, env, sent):

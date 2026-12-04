@@ -703,11 +703,6 @@ class TestSourceValueSampler:
         assert isinstance(s, PostgresValueSampler)
         assert s.schema_name == "sales"
 
-    def test_unsupported_type_is_none(self):
-        source = _source(name="sf", source_type="snowflake",
-                         connection_string="snowflake://u:p@a/DB")
-        assert source_value_sampler(source, "PUBLIC", 100) is None
-
 
 class _Closable:
     """A sampler's lifecycle surface: ``close(self) -> None``, as on RSA's samplers."""

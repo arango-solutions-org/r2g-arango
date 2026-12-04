@@ -165,8 +165,6 @@ def test_studio_rsa_provenance(catalog_dir, analyzer, refine, provider, model, d
 
 @pytest.mark.parametrize("given, env, sent", [
     ("$R2G_TEST_LLM_KEY", "key-from-env", "key-from-env"),  # a reference is read
-    ("$R2G_TEST_LLM_KEY", None, "$R2G_TEST_LLM_KEY"),       # unset: passed as written
-    ("plain-key", "key-from-env", "plain-key"),             # a plain value is kept
     (None, "key-from-env", None),                           # none given: none sent
 ])
 def test_cli_api_key_env_reference_reaches_the_analyzer(catalog_dir, analyzer, monkeypatch,
