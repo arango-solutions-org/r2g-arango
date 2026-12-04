@@ -7,7 +7,26 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A Delta Lake change-capture listener (#145, PRD P6.19).** `r2g.cdc.delta_listener.DeltaLakeListener`
+  keeps an ArangoDB copy current from Delta tables under one root (mapped table `T` is read from
+  `<root>/T`). Its first cycle takes a snapshot of each table at its latest version and removes
+  what the copy holds that the snapshot does not. Later cycles apply the change data feed from the
+  table's cursor: within a version, deletes and update preimages remove their key before update
+  postimages and inserts are written. The cursor is saved after each version, so a failure replays
+  at most one version. History that is gone (vacuumed, log cleaned up, a version written with the
+  feed off, a recreated table) is resynced from a snapshot, unless recovery is off. Each cycle
+  stamps `_cdf_ingest` like Snowflake capture, with r2g's clock read before the table is listed. A
+  table without the feed or without a key, and `--temporal`, are refused by name. `cdc-start` does
+  not run it yet; that, with `--r2rml`, comes next.
+
 ### Changed
+
+- **The Snowflake listener's poll loop is shared.** `r2g.cdc.polled_capture.CycleLoop` runs both
+  listeners: a batch that failed is retried, any other change-capture error stops the run, and
+  anything else is logged and reconnected, as Snowflake capture did. The Delta listener also retries
+  a table it could not read.
 
 - **What polled change capture shares has its own module (#145).** The freshness recorder, the
   per-target state document, the mapping-fingerprint check and the resync helpers move from

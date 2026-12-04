@@ -1,0 +1,687 @@
+"""Tests for Delta Lake change capture (PRD P6.19, r2g-arango#145).
+
+Real Delta tables written with delta-rs in a temporary directory; ArangoDB is an
+in-memory stand-in whose writer is autospecced from :class:`ArangoWriter`, so the copy
+can be compared with the table after each cycle.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from unittest.mock import create_autospec
+
+import pytest
+from arango.exceptions import DocumentInsertError
+
+pa = pytest.importorskip("pyarrow")
+deltalake = pytest.importorskip("deltalake")
+
+from r2g.cdc.conflict import ConflictPolicy  # noqa: E402
+from r2g.cdc.delta_lake import (  # noqa: E402
+    CHANGE_DELETE,
+    CHANGE_INSERT,
+    CHANGE_POSTIMAGE,
+    CHANGE_PREIMAGE,
+    DeltaChange,
+    DeltaReadError,
+    DeltaRsReader,
+)
+from r2g.cdc.delta_listener import (  # noqa: E402
+    BASIS_READER_CLOCK,
+    CURSOR_FIELD,
+    KIND_DELTA_TABLE,
+    WRITTEN_BY,
+    DeltaCaptureError,
+    DeltaLakeListener,
+    DeltaTarget,
+    TableReadFailed,
+    changes_to_events,
+    table_location,
+)
+from r2g.cdc.handler import CDCHandler  # noqa: E402
+from r2g.cdc.models import ChangeOperation  # noqa: E402
+from r2g.cdc.polled_capture import (  # noqa: E402
+    STREAM_STATE_COLLECTION,
+    BatchNotAppliedError,
+    state_key,
+)
+from r2g.connectors.arango_writer import ArangoWriter  # noqa: E402
+from r2g.freshness import FRESHNESS_COLLECTION  # noqa: E402
+from r2g.types import (  # noqa: E402
+    CollectionMapping,
+    Column,
+    EdgeDefinition,
+    ForeignKey,
+    MappingConfig,
+    Schema,
+    Table,
+)
+
+FEED_ON = {"delta.enableChangeDataFeed": "true"}
+T0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+
+# ── source tables ───────────────────────────────────────────────────────────
+
+
+def _customers(ids, names):
+    return pa.table({"id": pa.array(ids, pa.int64()), "name": pa.array(names, pa.string())})
+
+
+def _orders(ids, customer_ids, statuses):
+    return pa.table({
+        "id": pa.array(ids, pa.int64()),
+        "customer_id": pa.array(customer_ids, pa.int64()),
+        "status": pa.array(statuses, pa.string()),
+    })
+
+
+@pytest.fixture
+def root(tmp_path):
+    """customers 1, 2 and orders 10 (of 1), 20 (of 2), each at version 0, feed on."""
+    base = tmp_path / "lake"
+    deltalake.write_deltalake(str(base / "customers"), _customers([1, 2], ["Ann", "Bo"]),
+                              configuration=FEED_ON)
+    deltalake.write_deltalake(str(base / "orders"), _orders([10, 20], [1, 2], ["open", "open"]),
+                              configuration=FEED_ON)
+    return str(base)
+
+
+def _table(root, name):
+    return deltalake.DeltaTable(os.path.join(root, name))
+
+
+def _append(root, name, data):
+    deltalake.write_deltalake(os.path.join(root, name), data, mode="append")
+
+
+@pytest.fixture
+def schema() -> Schema:
+    return Schema(tables={
+        "customers": Table(
+            name="customers",
+            columns=[Column(name="id", data_type="BIGINT", is_primary_key=True),
+                     Column(name="name", data_type="TEXT")],
+            primary_key=["id"],
+        ),
+        "orders": Table(
+            name="orders",
+            columns=[Column(name="id", data_type="BIGINT", is_primary_key=True),
+                     Column(name="customer_id", data_type="BIGINT"),
+                     Column(name="status", data_type="TEXT")],
+            primary_key=["id"],
+            foreign_keys=[ForeignKey(column="customer_id", foreign_table="customers",
+                                     foreign_column="id")],
+        ),
+    })
+
+
+@pytest.fixture
+def mapping() -> MappingConfig:
+    return MappingConfig(
+        collections={
+            "customers": CollectionMapping(source_table="customers", target_collection="Customer"),
+            "orders": CollectionMapping(source_table="orders", target_collection="Order"),
+        },
+        edges=[EdgeDefinition(
+            edge_collection="placedBy", from_collection="orders", to_collection="customers",
+            from_field="customer_id", to_field="id",
+        )],
+    )
+
+
+# ── in-memory ArangoDB ──────────────────────────────────────────────────────
+
+
+def _duplicate_error(collection: str, key: str) -> DocumentInsertError:
+    """What python-arango raises for an insert over an existing key (HTTP 409, 1210)."""
+    err = DocumentInsertError.__new__(DocumentInsertError)
+    err.error_code = 1210
+    err.http_code = 409
+    err.args = (f"[HTTP 409][ERR 1210] unique constraint violated - in index primary of "
+                f"type primary over '_key'; conflicting key: {key} ({collection})",)
+    return err
+
+
+class MemoryDB:
+    """The slice of python-arango's ``StandardDatabase`` the recorder and sweep use."""
+
+    def __init__(self) -> None:
+        self.docs: dict[str, dict[str, dict]] = {}
+        db = self
+
+        class _Aql:
+            def execute(self, query, bind_vars, stream=False):
+                docs = db.docs.get(bind_vars["@c"], {})
+                if "f" in bind_vars:
+                    return iter([k for k, d in docs.items() if d.get(bind_vars["f"]) == bind_vars["v"]])
+                return iter(list(docs))
+
+        self.aql = _Aql()
+
+    def has_collection(self, name):
+        return name in self.docs
+
+    def create_collection(self, name, system=False):
+        self.docs.setdefault(name, {})
+
+    def collection(self, name):
+        db = self
+
+        class _C:
+            def insert_many(self, docs, overwrite, raise_on_document_error):
+                assert overwrite and raise_on_document_error
+                for d in docs:
+                    db.docs.setdefault(name, {})[d["_key"]] = dict(d)
+
+            def get(self, key):
+                return db.docs.get(name, {}).get(key)
+
+        return _C()
+
+
+def _writer(db: MemoryDB):
+    w = create_autospec(ArangoWriter, instance=True)
+    w.db = db
+
+    def ensure_collection(name, edge=False):
+        db.docs.setdefault(name, {})
+
+    def insert_document(collection_name, document):
+        coll = db.docs.setdefault(collection_name, {})
+        if document["_key"] in coll:
+            raise _duplicate_error(collection_name, document["_key"])
+        coll[document["_key"]] = dict(document)
+        return {"_key": document["_key"]}
+
+    def replace_document(collection_name, document):
+        db.docs.setdefault(collection_name, {})[document["_key"]] = dict(document)
+        return {"_key": document["_key"]}
+
+    def delete_document(collection_name, key):
+        db.docs.get(collection_name, {}).pop(key, None)
+        return True
+
+    w.ensure_collection.side_effect = ensure_collection
+    w.insert_document.side_effect = insert_document
+    w.replace_document.side_effect = replace_document
+    w.delete_document.side_effect = delete_document
+    return w
+
+
+class Clock:
+    """A clock that advances a minute per reading and logs each reading."""
+
+    def __init__(self, log: list[str] | None = None) -> None:
+        self.now = T0
+        self.log = log if log is not None else []
+
+    def __call__(self) -> datetime:
+        self.log.append("clock")
+        self.now += timedelta(minutes=1)
+        return self.now
+
+
+def _listener(root, schema, mapping, db=None, *, reader=None, clock=None,
+              policy=ConflictPolicy.SOURCE_WINS, temporal=False, **kw):
+    db = db or MemoryDB()
+    handler = CDCHandler(_writer(db), schema, mapping, conflict_policy=policy, temporal=temporal)
+    return DeltaLakeListener(root, handler, schema, mapping, reader=reader,
+                             clock=clock or Clock(), poll_interval=0.0, **kw)
+
+
+def _copy(db: MemoryDB, collection: str) -> dict[str, dict[str, Any]]:
+    return {k: {f: v for f, v in d.items() if not f.startswith("_")}
+            for k, d in db.docs.get(collection, {}).items()}
+
+
+def _edges(db: MemoryDB) -> set[tuple[str, str]]:
+    return {(d["_from"], d["_to"]) for d in db.docs.get("placedBy", {}).values()}
+
+
+def _state(db: MemoryDB, root: str, table: str) -> dict[str, Any]:
+    return db.docs[STREAM_STATE_COLLECTION][state_key(table_location(root, table))]
+
+
+# ── pure pieces ─────────────────────────────────────────────────────────────
+
+
+class TestTableLocation:
+    def test_a_table_is_read_under_the_root(self):
+        assert table_location("s3://lake/crm/", "orders") == "s3://lake/crm/orders"
+        assert table_location("/data/lake", "orders") == "/data/lake/orders"
+
+    @pytest.mark.parametrize("name", ["", ".", "..", "a/b", "a\\b", "a\0b"])
+    def test_a_name_that_is_not_one_path_segment_is_refused(self, name):
+        with pytest.raises(DeltaCaptureError, match="not one path segment"):
+            table_location("/data/lake", name)
+
+    def test_an_empty_root_is_refused(self):
+        with pytest.raises(DeltaCaptureError, match="no root"):
+            table_location("  ", "orders")
+
+    def test_the_state_is_kept_under_the_location(self):
+        t = DeltaTarget("orders", "s3://lake/orders")
+        assert (t.stream_name, t.kind) == ("s3://lake/orders", KIND_DELTA_TABLE)
+
+
+class TestChangesToEvents:
+    def _change(self, kind, **row):
+        return DeltaChange(row=row, change_type=kind, commit_version=3, commit_timestamp=T0)
+
+    def test_removals_come_before_writes_whatever_the_input_order(self):
+        events = changes_to_events([
+            self._change(CHANGE_INSERT, id=3),
+            self._change(CHANGE_POSTIMAGE, id=11),
+            self._change(CHANGE_DELETE, id=2),
+            self._change(CHANGE_PREIMAGE, id=1),
+        ], "orders")
+        assert [(e.operation, (e.old_row or e.new_row)["id"]) for e in events] == [
+            (ChangeOperation.DELETE, 2), (ChangeOperation.DELETE, 1),
+            (ChangeOperation.INSERT, 3), (ChangeOperation.INSERT, 11),
+        ]
+        assert all(e.table_name == "orders" for e in events)
+
+    def test_a_removal_carries_the_old_row_and_a_write_the_new_one(self):
+        delete, insert = changes_to_events(
+            [self._change(CHANGE_DELETE, id=1), self._change(CHANGE_INSERT, id=2)], "orders",
+        )
+        assert (delete.old_row, delete.new_row) == ({"id": 1}, None)
+        assert (insert.old_row, insert.new_row) == (None, {"id": 2})
+
+    def test_an_unknown_change_type_is_refused(self):
+        with pytest.raises(DeltaCaptureError, match="'truncate'"):
+            changes_to_events([self._change("truncate", id=1)], "orders")
+
+
+# ── first sync ──────────────────────────────────────────────────────────────
+
+
+class TestFirstSync:
+    def test_takes_a_snapshot_at_the_latest_version_and_keeps_it_as_the_cursor(
+        self, root, schema, mapping,
+    ):
+        db = MemoryDB()
+        _append(root, "orders", _orders([30], [1], ["new"]))  # orders now at version 1
+        result = _listener(root, schema, mapping, db).poll_once()
+
+        assert _copy(db, "Customer") == {"1": {"id": 1, "name": "Ann"}, "2": {"id": 2, "name": "Bo"}}
+        assert set(_copy(db, "Order")) == {"10", "20", "30"}
+        assert _edges(db) == {("Order/10", "Customer/1"), ("Order/20", "Customer/2"),
+                              ("Order/30", "Customer/1")}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 1
+        assert _state(db, root, "customers")[CURSOR_FIELD] == 0
+        assert "resync_pending" not in _state(db, root, "orders")
+        orders = result.watermarks[table_location(root, "orders")]
+        assert (orders.resynced, orders.rows_read, orders.swept) == (True, 3, 0)
+
+    def test_removes_what_an_earlier_load_left_and_the_table_no_longer_holds(
+        self, root, schema, mapping,
+    ):
+        db = MemoryDB()
+        db.docs["Order"] = {"99": {"_key": "99", "id": 99, "customer_id": 1, "status": "gone"}}
+        db.docs["placedBy"] = {"99_1": {"_key": "99_1", "_from": "Order/99", "_to": "Customer/1"}}
+        result = _listener(root, schema, mapping, db).poll_once()
+
+        assert set(_copy(db, "Order")) == {"10", "20"}
+        assert ("Order/99", "Customer/1") not in _edges(db)
+        assert result.watermarks[table_location(root, "orders")].swept == 2
+
+    def test_stamps_each_collection_with_the_clock_read_before_the_table_is_listed(
+        self, root, schema, mapping,
+    ):
+        calls: list[str] = []
+        real = DeltaRsReader()
+
+        class Spy:
+            def describe(self, location):
+                calls.append(f"describe {os.path.basename(location)}")
+                return real.describe(location)
+
+            def read_snapshot(self, *a, **k):
+                return real.read_snapshot(*a, **k)
+
+            def read_changes(self, *a, **k):
+                return real.read_changes(*a, **k)
+
+            def close(self):
+                real.close()
+
+        db = MemoryDB()
+        clock = Clock(calls)
+        lst = _listener(root, schema, mapping, db, reader=Spy(), clock=clock)
+        lst.discover()
+        calls.clear()
+        lst.poll_once()
+
+        assert calls == ["clock", "describe customers", "clock", "describe orders"]
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        # Customer is fed by customers only (T0 + 1 min); Order by orders (+2);
+        # placedBy by orders, whose edges it holds.
+        assert stamps["Customer"]["ingested_at"] == "2026-12-04T12:01:00+00:00"
+        assert stamps["Order"]["ingested_at"] == "2026-12-04T12:02:00+00:00"
+        assert stamps["Order"]["written_by"] == WRITTEN_BY
+        state = _state(db, root, "orders")
+        assert (state["basis"], state["object_kind"]) == (BASIS_READER_CLOCK, KIND_DELTA_TABLE)
+
+
+# ── later cycles ────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def synced(root, schema, mapping):
+    """A listener whose first cycle has run, and its database."""
+    db = MemoryDB()
+    lst = _listener(root, schema, mapping, db)
+    lst.poll_once()
+    return lst, db
+
+
+class TestLaterCycles:
+    def test_updates_deletes_and_inserts_reach_the_copy(self, root, synced):
+        lst, db = synced
+        orders = _table(root, "orders")
+        orders.update(updates={"status": "'shipped'"}, predicate="id = 10")   # v1
+        orders.delete("id = 20")                                              # v2
+        _append(root, "orders", _orders([30], [2], ["open"]))                 # v3
+
+        result = lst.poll_once()
+
+        assert _copy(db, "Order") == {
+            "10": {"id": 10, "customer_id": 1, "status": "shipped"},
+            "30": {"id": 30, "customer_id": 2, "status": "open"},
+        }
+        assert _edges(db) == {("Order/10", "Customer/1"), ("Order/30", "Customer/2")}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 3
+        wm = result.watermarks[table_location(root, "orders")]
+        assert (wm.resynced, wm.rows_read) == (False, 4)  # pre + post, delete, insert
+
+    def test_an_update_that_changes_the_key_removes_the_old_document(self, root, synced):
+        lst, db = synced
+        _table(root, "orders").update(updates={"id": "id + 1000"}, predicate="id = 10")
+        lst.poll_once()
+        assert set(_copy(db, "Order")) == {"1010", "20"}
+        assert ("Order/10", "Customer/1") not in _edges(db)
+        assert ("Order/1010", "Customer/1") in _edges(db)
+
+    def test_an_edge_moves_when_its_foreign_key_changes(self, root, synced):
+        lst, db = synced
+        _table(root, "orders").update(updates={"customer_id": "2"}, predicate="id = 10")
+        lst.poll_once()
+        assert _edges(db) == {("Order/10", "Customer/2"), ("Order/20", "Customer/2")}
+
+    def test_a_cycle_with_no_new_version_writes_nothing_and_moves_the_stamp(
+        self, root, schema, mapping, synced,
+    ):
+        lst, db = synced
+        before = dict(db.docs["Order"])
+        lst.handler.writer.reset_mock()
+        lst.poll_once()
+        lst.handler.writer.insert_document.assert_not_called()
+        lst.handler.writer.delete_document.assert_not_called()
+        assert db.docs["Order"] == before
+        assert db.docs[FRESHNESS_COLLECTION]["Order"]["ingested_at"] == "2026-12-04T12:04:00+00:00"
+
+    def test_a_version_with_no_row_changes_moves_the_cursor(self, root, synced):
+        lst, db = synced
+        _append(root, "orders", _orders([30], [1], ["open"]))  # v1
+        _table(root, "orders").optimize.compact()               # v2: no row changes
+        lst.poll_once()
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 2
+        assert set(_copy(db, "Order")) == {"10", "20", "30"}
+
+    def test_a_failed_write_keeps_the_cursor_at_the_last_applied_version(self, root, synced):
+        lst, db = synced
+        orders = _table(root, "orders")
+        _append(root, "orders", _orders([30], [1], ["a"]))   # v1
+        _append(root, "orders", _orders([40], [1], ["b"]))   # v2
+        orders.delete("id = 10")                              # v3
+
+        real_insert = lst.handler.writer.insert_document.side_effect
+
+        def failing(collection_name, document):
+            if document.get("id") == 40:
+                raise RuntimeError("arango down")
+            return real_insert(collection_name, document)
+
+        lst.handler.writer.insert_document.side_effect = failing
+        with pytest.raises(BatchNotAppliedError, match="version 2 failed to apply; the cursor stays at version 1"):
+            lst.poll_once()
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 1
+        assert "10" in _copy(db, "Order")  # version 3 not reached
+
+        lst.handler.writer.insert_document.side_effect = real_insert
+        lst.poll_once()
+        assert set(_copy(db, "Order")) == {"20", "30", "40"}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 3
+
+    def test_a_table_that_fails_keeps_its_stamp_and_does_not_stop_the_others(
+        self, root, synced,
+    ):
+        lst, db = synced
+        stamp_before = db.docs[FRESHNESS_COLLECTION]["Order"]["ingested_at"]
+        _append(root, "customers", _customers([3], ["Cy"]))
+        real = lst.reader
+
+        class Broken:
+            def describe(self, location):
+                if location.endswith("/orders"):
+                    raise DeltaReadError("object store timed out")
+                return real.describe(location)
+
+            def read_snapshot(self, *a, **k):
+                return real.read_snapshot(*a, **k)
+
+            def read_changes(self, *a, **k):
+                return real.read_changes(*a, **k)
+
+            def close(self):
+                real.close()
+
+        lst.reader = Broken()
+        with pytest.raises(TableReadFailed, match="orders: cannot read the Delta table"):
+            lst.poll_once()
+        assert "3" in _copy(db, "Customer")
+        assert db.docs[FRESHNESS_COLLECTION]["Order"]["ingested_at"] == stamp_before
+        assert db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"] > stamp_before
+
+
+# ── lost history ────────────────────────────────────────────────────────────
+
+
+def _overwrite_and_vacuum(path, data):
+    """Overwrite the table with *data*, then VACUUM. An overwrite's changes are read
+    from the files it replaced, and VACUUM deletes those, so the feed can no longer
+    serve the overwrite (as ``tests/test_cdc_delta_lake.py`` shows for the reader)."""
+    deltalake.write_deltalake(path, data, mode="overwrite")
+    deltalake.DeltaTable(path).vacuum(retention_hours=0, enforce_retention_duration=False,
+                                      dry_run=False)
+
+
+class TestLostHistory:
+    def test_vacuumed_history_resyncs_the_table(self, root, synced):
+        lst, db = synced
+        _table(root, "orders").delete("id = 20")                       # v1
+        _overwrite_and_vacuum(os.path.join(root, "orders"),             # v2, history gone
+                              _orders([10, 30], [1, 1], ["open", "x"]))
+
+        result = lst.poll_once()
+
+        wm = result.watermarks[table_location(root, "orders")]
+        assert wm.resynced
+        assert set(_copy(db, "Order")) == {"10", "30"}
+        assert _edges(db) == {("Order/10", "Customer/1"), ("Order/30", "Customer/1")}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == _table(root, "orders").version()
+
+    def test_with_recovery_off_the_run_stops_naming_the_table(self, root, schema, mapping):
+        db = MemoryDB()
+        lst = _listener(root, schema, mapping, db, recover=False)
+        lst.poll_once()
+        _overwrite_and_vacuum(os.path.join(root, "orders"), _orders([10], [1], ["open"]))
+        with pytest.raises(DeltaCaptureError, match="orders: the change feed at .* recovery is off"):
+            lst.poll_once()
+        assert "20" in _copy(db, "Order")  # nothing applied
+
+    def test_a_cursor_ahead_of_a_recreated_table_resyncs_it(self, root, synced):
+        lst, db = synced
+        _append(root, "orders", _orders([30], [1], ["x"]))
+        _append(root, "orders", _orders([40], [1], ["y"]))
+        lst.poll_once()  # cursor 2
+        # Recreated: the table's directory is dropped and written again at version 0.
+        path = os.path.join(root, "orders")
+        shutil.rmtree(path)
+        deltalake.write_deltalake(path, _orders([50], [2], ["new"]), configuration=FEED_ON)
+
+        result = lst.poll_once()
+
+        assert result.watermarks[table_location(root, "orders")].resynced
+        assert set(_copy(db, "Order")) == {"50"}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 0
+
+    def test_a_failed_resync_stays_pending_and_resumes_next_cycle(self, root, schema, mapping):
+        db = MemoryDB()
+        lst = _listener(root, schema, mapping, db)
+        real_insert = lst.handler.writer.insert_document.side_effect
+        lst.handler.writer.insert_document.side_effect = RuntimeError("arango down")
+        with pytest.raises(BatchNotAppliedError, match="stays pending"):
+            lst.poll_once()
+        assert _state(db, root, "orders")["resync_pending"] is True
+        assert CURSOR_FIELD not in _state(db, root, "orders")
+        assert "Order" not in db.docs.get(FRESHNESS_COLLECTION, {})
+
+        lst.handler.writer.insert_document.side_effect = real_insert
+        result = lst.poll_once()
+        assert result.watermarks[table_location(root, "orders")].resynced
+        assert set(_copy(db, "Order")) == {"10", "20"}
+        assert "resync_pending" not in _state(db, root, "orders")
+
+    @pytest.mark.parametrize("policy", [ConflictPolicy.LOG_AND_SKIP, ConflictPolicy.FAIL])
+    def test_a_first_sync_under_another_policy_is_refused_naming_the_table(
+        self, root, schema, mapping, policy,
+    ):
+        db = MemoryDB()
+        with pytest.raises(DeltaCaptureError, match="customers: its copy must be rebuilt"):
+            _listener(root, schema, mapping, db, policy=policy).poll_once()
+        assert "Customer" not in db.docs
+
+
+# ── refusals ────────────────────────────────────────────────────────────────
+
+
+class TestRefusals:
+    def test_a_table_without_the_change_feed_is_refused_by_name(self, tmp_path, schema, mapping):
+        base = tmp_path / "lake"
+        deltalake.write_deltalake(str(base / "customers"), _customers([1], ["Ann"]))
+        deltalake.write_deltalake(str(base / "orders"), _orders([10], [1], ["open"]),
+                                  configuration=FEED_ON)
+        with pytest.raises(DeltaCaptureError, match="customers: .* delta.enableChangeDataFeed"):
+            _listener(str(base), schema, mapping).discover()
+
+    def test_a_missing_table_is_refused_by_name(self, tmp_path, schema, mapping):
+        base = tmp_path / "lake"
+        deltalake.write_deltalake(str(base / "customers"), _customers([1], ["Ann"]),
+                                  configuration=FEED_ON)
+        with pytest.raises(DeltaCaptureError, match="orders: no Delta table at .*/orders"):
+            _listener(str(base), schema, mapping).discover()
+
+    def test_a_table_without_a_key_is_refused_by_name(self, root, schema, mapping):
+        schema.tables["orders"].primary_key = []
+        for c in schema.tables["orders"].columns:
+            c.is_primary_key = False
+        with pytest.raises(DeltaCaptureError, match="orders has no primary key .* no key_fields"):
+            _listener(root, schema, mapping).discover()
+
+    def test_a_selected_identity_is_a_key(self, root, schema, mapping):
+        schema.tables["customers"].primary_key = []
+        schema.tables["customers"].unique_constraints = [["id"]]
+        mapping.collections["customers"].key_fields = ["id"]
+        assert [t.source_object for t in _listener(root, schema, mapping).discover()] == [
+            "customers", "orders",
+        ]
+
+    def test_temporal_mode_is_refused(self, root, schema, mapping):
+        with pytest.raises(DeltaCaptureError, match="without --temporal"):
+            _listener(root, schema, mapping, temporal=True)
+
+    def test_a_feed_turned_off_later_stops_the_run(self, root, synced):
+        lst, db = synced
+        _table(root, "orders").alter.set_table_properties({"delta.enableChangeDataFeed": "false"})
+        cycles = 0
+        poll_once = lst.poll_once
+
+        def counted():
+            nonlocal cycles
+            cycles += 1
+            if cycles > 3:
+                lst.stop()  # without the refusal the loop would not end on its own
+            return poll_once()
+
+        lst.poll_once = counted  # type: ignore[method-assign]
+        with pytest.raises(DeltaCaptureError, match="orders: .* delta.enableChangeDataFeed"):
+            lst.run()
+        assert cycles == 1
+
+    def test_a_refusal_is_raised_ahead_of_a_failure_the_next_cycle_retries(self, root, synced):
+        lst, db = synced
+        _table(root, "orders").alter.set_table_properties({"delta.enableChangeDataFeed": "false"})
+        real = lst.reader
+
+        class FlakyCustomers:
+            def describe(self, location):
+                if location.endswith("/customers"):  # read first: tables run in name order
+                    raise DeltaReadError("object store timed out")
+                return real.describe(location)
+
+            def read_snapshot(self, *a, **k):
+                return real.read_snapshot(*a, **k)
+
+            def read_changes(self, *a, **k):
+                return real.read_changes(*a, **k)
+
+            def close(self):
+                real.close()
+
+        lst.reader = FlakyCustomers()
+        # The run must stop for the refusal; a retry would never clear it.
+        with pytest.raises(DeltaCaptureError, match="orders: .* delta.enableChangeDataFeed") as caught:
+            lst.poll_once()
+        assert not isinstance(caught.value, BatchNotAppliedError)
+
+    def test_a_cursor_that_is_not_a_version_is_refused(self, root, synced):
+        lst, db = synced
+        _state(db, root, "orders")[CURSOR_FIELD] = "7"
+        with pytest.raises(DeltaCaptureError, match="cursor_version='7'"):
+            lst.poll_once()
+
+
+# ── the loop ────────────────────────────────────────────────────────────────
+
+
+class TestRun:
+    def test_once_runs_one_cycle_and_closes_the_reader(self, root, schema, mapping):
+        db = MemoryDB()
+        lst = _listener(root, schema, mapping, db)
+        closed = []
+        lst.reader.close = lambda: closed.append(True)  # type: ignore[method-assign]
+        lst.run(once=True)
+        assert set(_copy(db, "Order")) == {"10", "20"} and closed == [True]
+
+    def test_a_table_read_failure_is_retried_next_cycle(self, root, synced):
+        lst, db = synced
+        cycles = 0
+        poll_once = lst.poll_once
+
+        def flaky():
+            nonlocal cycles
+            cycles += 1
+            if cycles == 1:
+                raise TableReadFailed("object store timed out")
+            lst.stop()
+            return poll_once()
+
+        lst.poll_once = flaky  # type: ignore[method-assign]
+        lst.run()
+        assert cycles == 2

@@ -5,8 +5,9 @@ its contract, with no loader wired to it yet. A change-capture source snapshots 
 table once at its latest version, then reads only the commits after the version it
 last applied, from the table's change data feed.
 
-:class:`DeltaTableReader` is the contract the listener will use, so a second backend
-(Databricks SQL, ``table_changes()``) can implement it and pass the same tests.
+:class:`DeltaTableReader` is the contract the listener (:mod:`r2g.cdc.delta_listener`)
+uses, so a second backend (Databricks SQL, ``table_changes()``) can implement it and
+pass the same tests.
 :class:`DeltaRsReader` implements it with delta-rs (``deltalake``), on a local path or
 any URI delta-rs opens (``s3://``, ``abfss://``, ``gs://``) given ``storage_options``.
 
