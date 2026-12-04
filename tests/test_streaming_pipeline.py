@@ -1006,3 +1006,72 @@ class TestDropOrder:
         assert sorted(drops) == ["orders", "orders_to_users", "users"]
         for name in drops:
             assert events.index(("drop", name)) < events.index(("write", name))
+
+
+class TestDropsAgainstRealSessions:
+    """The review's live cases (#158), on the real CSV and ClickHouse sessions rather than a
+    mock: neither touches its source until a table is read, so only a drop that follows the
+    read keeps the collections of the tables not yet reached."""
+
+    @staticmethod
+    def _schema_and_config() -> tuple[Schema, MappingConfig]:
+        def table(name: str, fk: bool) -> Table:
+            cols = [Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True)]
+            fks = []
+            if fk:
+                cols.append(Column(name="customer_id", data_type="integer", is_nullable=False))
+                fks.append(ForeignKey(column="customer_id", foreign_table="customers",
+                                      foreign_column="id", constraint_name=f"fk_{name}"))
+            return Table(name=name, columns=cols, primary_key=["id"], foreign_keys=fks)
+
+        orders = ("orders_2024", "orders_2025")
+        schema = Schema(tables={"customers": table("customers", False),
+                                **{n: table(n, True) for n in orders}})
+        config = MappingConfig(
+            collections={
+                "customers": CollectionMapping(source_table="customers", target_collection="customers"),
+                **{n: CollectionMapping(source_table=n, target_collection="orders") for n in orders},
+            },
+            edges=[EdgeDefinition(edge_collection="placedBy", from_collection=n, to_collection="customers",
+                                  from_field="customer_id", to_field="id") for n in orders],
+        )
+        return schema, config
+
+    def _dropped(self, connector: Any, writer: MagicMock, match: str) -> list[Any]:
+        schema, config = self._schema_and_config()
+        calls: list[Any] = []
+        writer.drop_named_graph.side_effect = lambda name: calls.append(("graph", name)) or True
+        writer.drop_collection.side_effect = lambda name: calls.append(name) or True
+        with pytest.raises(RuntimeError, match=match):
+            _pipeline(source_connector=connector, arango_writer=writer, schema=schema, config=config,
+                      drop_collections=True).run(graph_name="g")
+        return calls
+
+    def test_csv_missing_second_orders_file_keeps_the_shared_edge_collection(
+            self, tmp_path, mock_writer):
+        from r2g.connectors.csv_source import CsvConnector
+
+        (tmp_path / "customers.csv").write_text("id\n1\n2\n")
+        (tmp_path / "orders_2024.csv").write_text("id,customer_id\n1,1\n2,2\n3,1\n")
+        calls = self._dropped(CsvConnector(str(tmp_path)), mock_writer, "orders_2025")
+        # orders' first writer had read its table; placedBy's writers never ran.
+        assert calls == [("graph", "g"), "customers", "orders"]
+        mock_writer.create_named_graph.assert_called_once()
+
+    def test_csv_missing_source_directory_drops_nothing(self, tmp_path, mock_writer):
+        from r2g.connectors.csv_source import CsvConnector
+
+        calls = self._dropped(CsvConnector(str(tmp_path / "gone")), mock_writer, "customers")
+        assert calls == []
+        mock_writer.create_named_graph.assert_not_called()
+
+    def test_clickhouse_unreachable_drops_nothing(self, mock_writer, monkeypatch):
+        from r2g.connectors import clickhouse
+
+        def refuse(_: str) -> Any:
+            raise RuntimeError("Failed to connect to ClickHouse")
+
+        monkeypatch.setattr(clickhouse, "_get_client", refuse)
+        calls = self._dropped(clickhouse.ClickHouseConnector("clickhouse://h:8123/db"), mock_writer,
+                              "ClickHouse")
+        assert calls == []
