@@ -718,6 +718,25 @@ class TestUncheckedWritersClearFingerprints:
         assert "stopped at the first error" not in out
         writer_cls.return_value.drop_collection.assert_not_called()
 
+    def test_selective_reload_failed_action_says_it_stopped(self, schema_file, config_file, tmp_path):
+        from r2g.config import ConfigManager
+        from r2g.selective_reload import ReloadReport
+
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        failed = ReloadReport(errors=[{"action": "reload_collection", "collection": "users",
+                                       "error": "boom"}])
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.selective_reload.SelectiveReloader") as reloader_cls:
+            reloader_cls.return_value.execute.return_value = failed
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"])
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "stopped at the first error" in out and "refused" not in out
+
     def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \

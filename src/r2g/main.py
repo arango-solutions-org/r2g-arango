@@ -2702,14 +2702,13 @@ def selective_reload_cmd(
 
         if report.rows_reloaded:
             console.print(f"[green]Rows reloaded:[/green] {report.rows_reloaded:,}")
-        if report.errors and report.errors[0].get("action") == REFUSED:
+        if report.errors:
             console.print(
                 "[red]Selective reload refused; nothing was changed.[/red] Pass the source "
                 "to reload from with --pg-conn (or PG_CONN)."
+                if report.errors[0].get("action") == REFUSED
+                else "[red]Selective reload stopped at the first error; see above.[/red]"
             )
-            raise typer.Exit(code=1)
-        if report.errors:
-            console.print("[red]Selective reload stopped at the first error; see above.[/red]")
             raise typer.Exit(code=1)
 
     except typer.Exit:
