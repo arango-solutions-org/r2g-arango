@@ -113,8 +113,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
     every such drop) and restores it afterwards, including after a failed plan.
   - `transform-all` appends when two mappings share a target collection instead of overwriting.
   - A named graph over an edge collection that several relationships share gets one edge
-    definition with the union of their endpoints; two definitions of one collection made ArangoDB
-    refuse the graph (ERR 1920), so a successful selective reload then failed its rebuild.
+    definition with the union of their endpoints, from the streaming load, a selective reload,
+    and the graph step of the generated import scripts (`generate-import`, `generate-csv-import`,
+    the Studio's import preview). Two definitions of one collection made ArangoDB refuse the graph
+    (ERR 1920), so a successful selective reload then failed its rebuild and the script's graph
+    step failed.
 - **Wrong values loaded silently.**
   - CSV dumps read the table's text columns as text (`00789` stays `00789`, `007` stays `007`).
   - An edge's endpoint keeps a padded key as the target's `_key` does.
