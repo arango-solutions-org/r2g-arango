@@ -1,0 +1,539 @@
+"""What every polled change-capture listener shares (PRD P6.16, P6.19).
+
+A polled listener (Snowflake streams, Delta Lake's change data feed) reads a source's
+changes in cycles, applies them through :class:`~r2g.cdc.handler.CDCHandler`, and after
+each cycle records how far it got. This module holds the parts that do not depend on
+the source:
+
+* **Watermarks and freshness.** :class:`FreshnessRecorder` writes per-target state to
+  :data:`STREAM_STATE_COLLECTION` and per-collection freshness stamps to
+  ``_cdf_ingest`` (:data:`r2g.freshness.FRESHNESS_COLLECTION`), the oldest watermark
+  among the targets that write a collection, and keeps or removes the mapping
+  fingerprint an R2RML-checked load left there (r2g-arango#144).
+* **Resync.** When a source can no longer serve its changes, a listener applies every
+  current row as an insert (:func:`apply_rows_as_inserts`) and then deletes what the
+  object owns that no current row produced (:func:`sweep_owned`).
+  :func:`why_not_resyncable` names the configurations in which that would not bring
+  the copy up to date.
+
+The source-specific parts (how changes are read, what a lost history looks like, what
+time a watermark claims) stay in each listener's module.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Iterable, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Protocol, cast
+
+from r2g.cdc.conflict import ConflictPolicy
+from r2g.cdc.delta_transformer import DeltaTransformer
+from r2g.cdc.handler import CDCHandler
+from r2g.cdc.models import ArangoDelta, ArangoOperation, ChangeEvent, ChangeOperation
+from r2g.freshness import FRESHNESS_COLLECTION, ensure_system_collection, strip_fingerprints
+from r2g.log import get_logger
+from r2g.mapping_provenance import (
+    Coverage,
+    R2RMLReference,
+    check_coverage,
+    hashed_collections,
+)
+from r2g.types import MappingConfig, Schema
+
+logger = get_logger(__name__)
+
+
+#: Per-collection freshness goes to ``FRESHNESS_COLLECTION`` (``r2g.freshness``):
+#: ``{_key: <collection>, ingested_at: <ISO time>}``, read by contextual-data-fabric
+#: (``cdf.adapters.arango.INGEST_COLLECTION``). A system collection, so schema
+#: analyzers skip it and it never becomes a concept in a reverse-engineered CSI.
+
+#: Per-stream watermark and the counts of its last cycle.
+STREAM_STATE_COLLECTION = "_r2g_cdc_streams"
+
+#: The longest ``_key`` ArangoDB accepts, in bytes.
+ARANGO_MAX_KEY_LENGTH = 254
+
+#: The characters a stream's state key keeps from the stream's name: those
+#: ArangoDB accepts in a key, less ``%``. python-arango puts a key into the
+#: request path as it is, and the server reads ``%20`` there as a space, so a
+#: document with a percent-encoded key can be written but not then read,
+#: replaced or deleted by that key.
+_STATE_KEY_KEEPS = "A-Za-z0-9_\\-:.@()+,=;$!*'"
+_STATE_KEY_PLAIN = re.compile(f"[{_STATE_KEY_KEEPS}]+")
+_STATE_KEY_OTHER = re.compile(f"[^{_STATE_KEY_KEEPS}]")
+_STATE_KEY_DIGEST_LENGTH = 16
+
+
+class ChangeCaptureError(RuntimeError):
+    """A polled change-capture listener cannot go on as configured."""
+
+
+class BatchNotAppliedError(ChangeCaptureError):
+    """Some deltas of a batch failed to apply; the listener did not record progress
+    past them, so they are read again next cycle."""
+
+
+class CaptureTarget(Protocol):
+    """One mapped source object a listener reads changes of.
+
+    ``stream_name`` is the name the target's state is kept under in
+    :data:`STREAM_STATE_COLLECTION`: the Snowflake stream, or for a source with no
+    stream object, a name the listener derives from the object.
+    """
+
+    @property
+    def source_object(self) -> str: ...
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def stream_name(self) -> str: ...
+
+
+
+@dataclass
+class StreamWatermark:
+    applied_through: datetime
+    basis: str
+    events: int = 0
+    rows_read: int = 0
+    #: This cycle recreated the stream and resynced the object.
+    resynced: bool = False
+    #: Documents and edges the resync deleted because their rows are gone.
+    swept: int = 0
+    #: Collections the resync could not sweep, each with the reason.
+    not_swept: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CycleResult:
+    """What one poll cycle did, per stream."""
+
+    watermarks: dict[str, StreamWatermark] = field(default_factory=dict)
+    collections_stamped: dict[str, str] = field(default_factory=dict)
+
+
+
+def iso_utc(ts: datetime) -> str:
+    return ts.astimezone(timezone.utc).isoformat()
+
+
+class FreshnessRecorder:
+    """Writes per-target watermarks and per-collection freshness to ArangoDB."""
+
+    def __init__(
+        self,
+        db: Any,
+        collections_by_object: dict[str, set[str]],
+        *,
+        mapping_sha256: str | None = None,
+        hashed: AbstractSet[str] = frozenset(),
+        written_by: str = "r2g change capture",
+        log_prefix: str = "cdc",
+    ) -> None:
+        self.db = db
+        self.collections_by_object = collections_by_object
+        #: ``written_by`` on every freshness stamp this recorder writes.
+        self.written_by = written_by
+        #: Prefix of this recorder's log events (``<prefix>_mapping_hashes_settled``).
+        self.log_prefix = log_prefix
+        #: SHA-256 of the R2RML the run was checked against (``--r2rml``), written as
+        #: ``mapping_sha256`` on the stamp of each collection in ``hashed``: those whose
+        #: every writer the R2RML covers (r2g-arango#144). ``None``: no hash recorded.
+        self.mapping_sha256 = mapping_sha256
+        self.hashed = frozenset(hashed) if mapping_sha256 is not None else frozenset()
+        #: Set by :meth:`settle_mapping_hashes`: the collections whose stamps keep the
+        #: hash, the covered ones whose stamps did not already carry it, and the stamps
+        #: the hash was removed from.
+        self.kept: frozenset[str] = frozenset()
+        self.not_granted: frozenset[str] = frozenset()
+        self.cleared: frozenset[str] = frozenset()
+        self._settled = False
+
+    def settle_mapping_hashes(self) -> frozenset[str]:
+        """Decide, before any stream is read, which stamps may carry the hash.
+
+        Change capture keeps a hash; it never grants one (decided 2026-12-02,
+        r2g-arango#144). A collection keeps ``mapping_sha256`` only when this run was
+        checked against an R2RML that covers every write into it **and** its stamp
+        already carries that same hash, which ``r2g stream --r2rml`` writes after a
+        load it checked. Every other stamp of a collection this run writes has the
+        hash removed now, with or without ``--r2rml``: the run may write into the
+        collection before its stamp is next rewritten (a batch that fails part-way,
+        a resync left pending), and the old hash must not vouch for that content.
+        Returns the collections that keep it. Idempotent.
+        """
+        if self._settled:
+            return self.kept
+        writes = sorted(set().union(*self.collections_by_object.values()))
+        existing: dict[str, dict[str, Any]] = {}
+        if writes and self.db.has_collection(FRESHNESS_COLLECTION):
+            coll = self.db.collection(FRESHNESS_COLLECTION)
+            for name in writes:
+                doc = coll.get(name)
+                if doc is not None:
+                    existing[name] = doc
+        kept = {
+            name for name in self.hashed
+            if existing.get(name, {}).get("mapping_sha256") == self.mapping_sha256
+        }
+        stale = [
+            name for name, doc in sorted(existing.items())
+            if "mapping_sha256" in doc and name not in kept
+        ]
+        cleared = strip_fingerprints(self.db, stale) if stale else []
+        self.kept = frozenset(kept)
+        self.not_granted = frozenset(self.hashed - kept)
+        self.cleared = frozenset(cleared)
+        self._settled = True
+        if self.kept or self.not_granted or self.cleared:  # nothing to say otherwise
+            logger.info(
+                f"{self.log_prefix}_mapping_hashes_settled", kept=sorted(self.kept),
+                not_granted=sorted(self.not_granted), cleared=sorted(self.cleared),
+            )
+        return self.kept
+
+    def _ensure(self, name: str) -> Any:
+        return ensure_system_collection(self.db, name)
+
+    def record(
+        self,
+        targets: Sequence[CaptureTarget],
+        watermarks: dict[str, StreamWatermark],
+    ) -> dict[str, str]:
+        """Persist this cycle's watermarks; return the collection stamps written.
+
+        A collection is stamped only when every stream writing to it has a
+        watermark this cycle, and with the oldest of them: the collection is
+        current only as far as its least current source.
+        """
+        self.settle_mapping_hashes()  # idempotent; the listener settles before reading
+        self._recheck_kept()
+        now = iso_utc(datetime.now(timezone.utc))
+        stream_docs = []
+        for t in targets:
+            wm = watermarks.get(t.stream_name)
+            if wm is None:
+                continue
+            stream_docs.append({
+                "_key": state_key(t.stream_name),
+                "stream": t.stream_name,
+                "source_object": t.source_object,
+                "object_kind": t.kind,
+                "applied_through": iso_utc(wm.applied_through),
+                "basis": wm.basis,
+                "last_cycle_events": wm.events,
+                "last_cycle_rows_read": wm.rows_read,
+                "collections": sorted(self.collections_by_object.get(t.source_object, ())),
+                "updated_at": now,
+            })
+            if wm.resynced:
+                stream_docs[-1].update({
+                    "last_resync_at": now,
+                    "last_resync_swept": wm.swept,
+                    "last_resync_not_swept": list(wm.not_swept),
+                })
+        if stream_docs:
+            self._ensure(STREAM_STATE_COLLECTION).insert_many(
+                stream_docs, overwrite=True, raise_on_document_error=True,
+            )
+
+        feeders: dict[str, list[CaptureTarget]] = {}
+        for t in targets:
+            for coll in self.collections_by_object.get(t.source_object, ()):
+                feeders.setdefault(coll, []).append(t)
+
+        stamps: dict[str, str] = {}
+        for coll, ts in sorted(feeders.items()):
+            marks = [watermarks.get(t.stream_name) for t in ts]
+            if any(m is None for m in marks):
+                continue
+            oldest = min(marks, key=lambda m: m.applied_through)  # type: ignore[union-attr]
+            stamps[coll] = iso_utc(oldest.applied_through)  # type: ignore[union-attr]
+        if stamps:
+            self._ensure(FRESHNESS_COLLECTION).insert_many(
+                [self._stamp_document(coll, stamp, feeders[coll], now)
+                 for coll, stamp in stamps.items()],
+                overwrite=True,
+                raise_on_document_error=True,
+            )
+        return stamps
+
+    def _stamp_document(
+        self, coll: str, stamp: str, feeders: Sequence[CaptureTarget], now: str,
+    ) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "_key": coll,
+            "ingested_at": stamp,
+            "written_by": self.written_by,
+            "streams": sorted(t.stream_name for t in feeders),
+            "updated_at": now,
+        }
+        if self._settled and coll in self.kept:
+            doc["mapping_sha256"] = self.mapping_sha256
+        return doc
+
+    def _recheck_kept(self) -> None:
+        """Stop keeping the hash on a record another writer replaced without it.
+
+        ``kept`` is decided at the first poll; a long-running listener re-reads each
+        kept record before it rewrites it, so a reload that dropped the hash (an
+        unchecked ``r2g stream``, another run) is not overwritten with it again,
+        which would grant it. A writer that replaces the record between this read
+        and the write below can still lose its change; that window is one cycle's
+        stamp write.
+        """
+        if not self.kept:
+            return
+        if not self.db.has_collection(FRESHNESS_COLLECTION):
+            lost = set(self.kept)
+        else:
+            coll = self.db.collection(FRESHNESS_COLLECTION)
+            lost = {
+                name for name in self.kept
+                if (coll.get(name) or {}).get("mapping_sha256") != self.mapping_sha256
+            }
+        if lost:
+            self.kept = frozenset(self.kept - lost)
+            self.not_granted = frozenset(self.not_granted | lost)
+            logger.warning(
+                f"{self.log_prefix}_mapping_hash_dropped", collections=sorted(lost),
+                reason="the record no longer carries this fingerprint; another writer replaced it",
+            )
+
+    def mark_resync_pending(self, target: CaptureTarget, reason: str) -> None:
+        """Record that *target* must be resynced before its stream is read again.
+
+        Replaces the stream's state document, so its old watermark is gone
+        too: until the resync finishes the stream has none, and the
+        collections it feeds are not stamped.
+        """
+        self._ensure(STREAM_STATE_COLLECTION).insert_many(
+            [{
+                "_key": state_key(target.stream_name),
+                "stream": target.stream_name,
+                "source_object": target.source_object,
+                "object_kind": target.kind,
+                "resync_pending": True,
+                "resync_reason": reason,
+                "updated_at": iso_utc(datetime.now(timezone.utc)),
+            }],
+            overwrite=True,
+            raise_on_document_error=True,
+        )
+
+    def pending_resyncs(self, targets: Sequence[CaptureTarget]) -> set[str]:
+        """Streams among *targets* whose resync an earlier run left unfinished."""
+        if not self.db.has_collection(STREAM_STATE_COLLECTION):
+            return set()
+        coll = self.db.collection(STREAM_STATE_COLLECTION)
+        pending = set()
+        for t in targets:
+            doc = coll.get(state_key(t.stream_name))
+            if doc and doc.get("resync_pending"):
+                pending.add(t.stream_name)
+        return pending
+
+
+def state_key(stream_name: str) -> str:
+    """The ``_key`` of a target's state document: legal in ArangoDB, one per target.
+
+    A target is named after its source object, and Snowflake allows any
+    character in a quoted identifier (``"Order Items"``); ArangoDB does not
+    in a key. A name that is already a legal key is the key. Any other keeps
+    a readable form, each other character as ``_``, and ends in a digest of
+    the whole name, so ``Order Items`` and ``Order_Items`` do not share a
+    document. The same holds for a name too long to be a key.
+    """
+    if len(stream_name) <= ARANGO_MAX_KEY_LENGTH and _STATE_KEY_PLAIN.fullmatch(stream_name):
+        return stream_name
+    digest = hashlib.sha256(stream_name.encode("utf-8")).hexdigest()[:_STATE_KEY_DIGEST_LENGTH]
+    readable = _STATE_KEY_OTHER.sub("_", stream_name)
+    return f"{readable[: ARANGO_MAX_KEY_LENGTH - len(digest) - 1]}.{digest}"
+
+
+def clear_mapping_fingerprints(db: Any, schema: Schema, mapping: MappingConfig) -> frozenset[str]:
+    """Remove ``mapping_sha256`` from the record of every collection ``mapping`` writes.
+
+    For writers that do not check a load against an R2RML (PostgreSQL change
+    capture, ``kafka-start``, ``selective-reload``): they write into collections a
+    checked load may have fingerprinted, so the fingerprint goes first, before they
+    write (r2g-arango#144). Clears the whole mapping's collections, which is never
+    less than a run writes. Returns the collections cleared.
+    """
+    transformer = DeltaTransformer(schema, mapping)
+    writes = {
+        cm.source_table: transformer.collections_for_table(cm.source_table)
+        for cm in mapping.collections.values()
+    }
+    recorder = FreshnessRecorder(db, writes)
+    recorder.settle_mapping_hashes()
+    return recorder.cleared
+
+
+def plan_r2rml(
+    schema: Schema, mapping: MappingConfig, r2rml: R2RMLReference, *, log_prefix: str = "cdc",
+) -> tuple[Coverage, frozenset[str], dict[str, set[str]]]:
+    """Check ``r2rml`` against what change capture of ``mapping`` writes.
+
+    Pure: no database or source connection, so ``cdc-start`` runs it before it
+    touches ArangoDB. Returns the coverage, the physical collections whose every
+    writer the R2RML covers, and per mapped object present in ``schema`` the
+    physical collections it writes (the transformer change capture uses).
+
+    Raises:
+        MappingProvenanceError: the R2RML does not match the load.
+    """
+    transformer = DeltaTransformer(schema, mapping)
+    objects = sorted({
+        cm.source_table for cm in mapping.collections.values() if cm.source_table in schema.tables
+    })
+    writes = {obj: transformer.collections_for_table(obj) for obj in objects}
+    in_run = {
+        cm.target_collection for cm in mapping.collections.values() if cm.source_table in objects
+    } | {e.edge_collection for e in mapping.edges if e.from_collection in objects}
+    coverage = check_coverage(r2rml, mapping, schema, collections=in_run)
+    hashed = hashed_collections(coverage, mapping, writes)
+    logger.info(
+        f"{log_prefix}_mapping_checked", r2rml=r2rml.path, sha256=r2rml.sha256,
+        hashed=sorted(hashed), unchecked=list(coverage.unchecked),
+    )
+    return coverage, frozenset(hashed), writes
+
+
+# ── Resync ──────────────────────────────────────────────────────────────────
+
+
+def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
+    """Why a resync of *obj* would not bring the copy up to date ("" if it would).
+
+    A resync applies every current row as an insert, relies on that insert
+    replacing the document already there, and then deletes the documents no row
+    produced. Three configurations break that:
+
+    * **Temporal mode.** An insert writes version 0 and ignores a duplicate, so it
+      changes nothing for an entity the copy already holds, and nothing is deleted
+      either.
+    * **A conflict policy other than** ``source_wins``. ``log_and_skip`` skips the
+      insert, leaving every changed row as it was, and ``fail`` raises on the first
+      row the copy holds.
+    * **An object with no primary key.** Its documents are keyed by every column,
+      so identical rows collapse to one document and the sweep could not tell those
+      rows apart.
+    """
+    if handler.temporal:
+        return (
+            "in temporal mode an insert never replaces an existing version, "
+            "so a resync would leave every changed row as it was."
+        )
+    policy = handler.resolver.policy
+    if policy is not ConflictPolicy.SOURCE_WINS:
+        return (
+            "a resync writes every current row over the copy, which needs "
+            f"--conflict-policy source_wins (this run uses {policy.value})."
+        )
+    if not schema.tables[obj].primary_key:
+        return (
+            f"{obj} has no primary key in the schema, so identical "
+            "rows share one document and a resync could not tell them apart."
+        )
+    return ""
+
+
+def apply_rows_as_inserts(
+    handler: CDCHandler, obj: str, schema_name: str, rows: Iterable[dict[str, Any]],
+) -> tuple[int, dict[str, set[str]]]:
+    """Apply each of *rows* (every current row of *obj*) as an insert.
+
+    Returns the rows read and, per collection, the keys written, which is what
+    :func:`sweep_owned` keeps. A write that fails is counted in
+    ``handler.stats.deltas_failed``; the caller checks it and leaves the resync
+    pending.
+    """
+    written: dict[str, set[str]] = {}
+    rows_read = 0
+    for row in rows:
+        rows_read += 1
+        deltas = handler.handle_event(ChangeEvent(
+            operation=ChangeOperation.INSERT,
+            schema_name=schema_name,
+            table_name=obj,
+            new_row=row,
+        ))
+        for d in deltas:
+            if d.effective_key:
+                written.setdefault(d.collection, set()).add(d.effective_key)
+    return rows_read, written
+
+
+def sweep_owned(
+    handler: CDCHandler, obj: str, written: dict[str, set[str]], rows_read: int,
+    *, log_prefix: str = "cdc",
+) -> tuple[int, list[str]]:
+    """Delete what *obj* owns but its current rows no longer produce.
+
+    *written* and *rows_read* come from :func:`apply_rows_as_inserts`. Returns the
+    number deleted and the collections left unswept, each with its reason.
+
+    Raises:
+        ChangeCaptureError: rows were read but none mapped to a document, so
+            sweeping would empty the collection because of a mapping fault.
+        BatchNotAppliedError: a delete failed; the resync stays pending.
+    """
+    scopes = handler.transformer.owned_scopes(obj)
+    node_scope = next((s for s in scopes if not s.is_edge), None)
+    if rows_read and node_scope is not None and not written.get(node_scope.collection):
+        # Rows came back but none mapped to a document: sweeping now would
+        # empty the collection because of a mapping fault, not a delete.
+        raise ChangeCaptureError(
+            f"Resyncing {obj} read {rows_read} row(s) but wrote no document to "
+            f"{node_scope.collection}; refusing to delete what the copy holds. "
+            "Check that the schema and mapping still match the object."
+        )
+
+    db = handler.writer.db
+    failed_before = handler.stats.deltas_failed
+    swept = 0
+    not_swept: list[str] = []
+    for scope in scopes:
+        if scope.shared_with:
+            reason = (
+                f"{scope.collection}: also written by {', '.join(scope.shared_with)}, "
+                "so documents whose rows are gone cannot be told apart"
+            )
+            logger.warning(f"{log_prefix}_resync_not_swept", object=obj, reason=reason)
+            not_swept.append(reason)
+            continue
+        if not db.has_collection(scope.collection):
+            continue
+        if scope.match_field is not None:
+            query = "FOR d IN @@c FILTER d[@f] == @v RETURN d._key"
+            bind: dict[str, Any] = {
+                "@c": scope.collection, "f": scope.match_field, "v": scope.match_value,
+            }
+        else:
+            query = "FOR d IN @@c RETURN d._key"
+            bind = {"@c": scope.collection}
+        present = set(cast("Iterable[str]", db.aql.execute(query, bind_vars=bind, stream=True)))
+        keep = written.get(scope.collection, set())
+        for key in sorted(present - keep):
+            handler.apply_delta(ArangoDelta(
+                operation=ArangoOperation.DELETE,
+                collection=scope.collection,
+                key=key,
+                is_edge=scope.is_edge,
+            ))
+            swept += 1
+    failed = handler.stats.deltas_failed - failed_before
+    if failed:
+        raise BatchNotAppliedError(
+            f"{failed} delete(s) failed sweeping {obj}; the resync stays pending "
+            "and runs again next cycle."
+        )
+    return swept, not_swept

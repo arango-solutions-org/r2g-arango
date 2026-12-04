@@ -2300,9 +2300,9 @@ def cdc_start(
 
         if r2rml_ref is not None:
             # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
-            from r2g.cdc.snowflake_streams import plan_r2rml
+            from r2g.cdc.polled_capture import plan_r2rml
 
-            plan_r2rml(schema, mapping, r2rml_ref)
+            plan_r2rml(schema, mapping, r2rml_ref, log_prefix="snowflake_cdc")
 
         if not is_snowflake:
             # A document keyed by a selected identity (#157) is found for a DELETE only
@@ -2357,7 +2357,7 @@ def cdc_start(
 
         # Not checked against an R2RML: a fingerprint a checked load left on these
         # collections must not vouch for what this run writes (#144).
-        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import clear_mapping_fingerprints
 
         cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
         if cleared:
@@ -2548,7 +2548,7 @@ def kafka_start(
 
         # Not checked against an R2RML: a fingerprint a checked load left on these
         # collections must not vouch for what this run writes (#144).
-        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import clear_mapping_fingerprints
 
         cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
         if cleared:

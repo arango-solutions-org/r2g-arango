@@ -7,6 +7,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **What polled change capture shares has its own module (#145).** The freshness recorder, the
+  per-target state document, the mapping-fingerprint check and the resync helpers move from
+  `r2g.cdc.snowflake_streams` to `r2g.cdc.polled_capture`, so the Delta Lake listener (PRD P6.19)
+  uses the same code. Snowflake change capture behaves as before: the same stamps, state documents,
+  errors and log events. Import `FreshnessRecorder`, `StreamWatermark`, `CycleResult`,
+  `STREAM_STATE_COLLECTION`, `plan_r2rml` and `clear_mapping_fingerprints` from
+  `r2g.cdc.polled_capture`. PostgreSQL change capture, `kafka-start` and `selective-reload` now log
+  `cdc_mapping_hashes_settled` where they logged `snowflake_cdc_mapping_hashes_settled`.
+
 ## [0.18.0] — 2026-12-04
 
 ### Added

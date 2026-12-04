@@ -14,25 +14,27 @@ from r2g.cdc.conflict import ConflictPolicy
 from r2g.cdc.delta_transformer import OwnedScope
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeEvent, ChangeOperation
+from r2g.cdc.polled_capture import (
+    STREAM_STATE_COLLECTION,
+    FreshnessRecorder,
+    StreamWatermark,
+    state_key,
+)
 from r2g.cdc.snowflake_streams import (
     BASIS_DT_DATA_TIMESTAMP,
     BASIS_SERVER_TIME,
-    FRESHNESS_COLLECTION,
     KIND_DYNAMIC_TABLE,
     KIND_TABLE,
     KIND_VIEW,
-    STREAM_STATE_COLLECTION,
     BatchNotAppliedError,
-    FreshnessRecorder,
     SnowflakeStreamError,
     SnowflakeStreamListener,
     StreamStaleError,
     StreamTarget,
-    StreamWatermark,
-    _state_key,
     rows_to_events,
 )
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.freshness import FRESHNESS_COLLECTION
 from r2g.types import (
     CollectionMapping,
     Column,
@@ -834,7 +836,7 @@ class TestMappingProvenance:
     def test_clear_mapping_fingerprints_removes_every_hash_the_mapping_could_write(
         self, schema, mapping,
     ):
-        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import clear_mapping_fingerprints
 
         db = FakeDB(self._stamps("ab" * 32, names=("Account", "Case", "caseOf", "Other")))
         assert clear_mapping_fingerprints(db, schema, mapping) == {"Account", "Case", "caseOf"}
@@ -935,7 +937,7 @@ class TestStreamStateKey:
         "R2G_" + "顧" * 200,
     ])
     def test_key_is_legal_in_arangodb(self, stream):
-        assert _LEGAL_ARANGO_KEY.fullmatch(_state_key(stream))
+        assert _LEGAL_ARANGO_KEY.fullmatch(state_key(stream))
 
     @pytest.mark.parametrize("stream", ["R2G_Order Items", "R2G_A%20B", "R2G_顧客", "R2G_50%"])
     def test_key_holds_no_percent_sign(self, stream):
@@ -943,10 +945,10 @@ class TestStreamStateKey:
         # in the request path as it is and the server reads "%20" there as a
         # space: get("a%20b") finds nothing, replace says not found, and
         # delete removes nothing. A state document must be reachable by key.
-        assert "%" not in _state_key(stream)
+        assert "%" not in state_key(stream)
 
     def test_a_plain_name_is_its_own_key(self):
-        assert _state_key("R2G_ACCOUNT") == "R2G_ACCOUNT"
+        assert state_key("R2G_ACCOUNT") == "R2G_ACCOUNT"
 
     @pytest.mark.parametrize(("one", "other"), [
         ("R2G_A$B", "R2G_A_B"),
@@ -957,7 +959,7 @@ class TestStreamStateKey:
         ("R2G_" + "顧" * 200, "R2G_" + "顧" * 199 + "客"),
     ])
     def test_two_streams_never_share_a_key(self, one, other):
-        assert _state_key(one) != _state_key(other)
+        assert state_key(one) != state_key(other)
 
     def test_object_whose_name_needs_quoting_is_recorded_and_stamped(self, writer):
         # The state write comes after Snowflake has committed, so a key
@@ -969,7 +971,7 @@ class TestStreamStateKey:
         assert result.collections_stamped == {"OrderItem": "2026-11-14T12:00:00+00:00"}
         (doc,) = db.docs[STREAM_STATE_COLLECTION].values()
         assert doc["stream"] == "R2G_Order Items"
-        assert doc["_key"] == _state_key("R2G_Order Items")
+        assert doc["_key"] == state_key("R2G_Order Items")
         assert doc["_key"].startswith("R2G_Order_Items.")
 
 
@@ -1070,6 +1072,33 @@ class TestRecovery:
         writer.db = _arango_with_a_deleted_case()
         result = _listener(schema, mapping, writer, conn).poll_once()
         assert result.watermarks["R2G_CASES"].resynced
+
+    def test_stamps_name_the_snowflake_listener(self, schema, mapping, writer):
+        state = FakeDB()
+        _listener(schema, mapping, writer, _tables_conn(), db=state).poll_once()
+        assert {d["written_by"] for d in state.docs[FRESHNESS_COLLECTION].values()} == {
+            "r2g cdc-start (Snowflake streams)",
+        }
+
+    def test_a_failed_sweep_delete_is_a_snowflake_batch_error_and_stays_pending(
+        self, schema, mapping, writer,
+    ):
+        from r2g.cdc import polled_capture
+
+        conn = _broken_cases_conn()
+        writer.db = _arango_with_a_deleted_case()
+        state = FakeDB()
+        lst = _listener(schema, mapping, writer, conn, db=state)
+        writer.delete_document.side_effect = RuntimeError("arango down")
+
+        with pytest.raises(BatchNotAppliedError, match="failed sweeping CASES") as caught:
+            lst.poll_once()
+
+        # This module's contract is unchanged: a SnowflakeStreamError, and also the
+        # shared class the Delta Lake listener raises.
+        assert isinstance(caught.value, SnowflakeStreamError)
+        assert isinstance(caught.value, polled_capture.BatchNotAppliedError)
+        assert state.docs[STREAM_STATE_COLLECTION]["R2G_CASES"]["resync_pending"] is True
 
     def test_failed_resync_stays_pending_and_resumes_next_cycle(self, schema, mapping, writer):
         conn = _broken_cases_conn()
