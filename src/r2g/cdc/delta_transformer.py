@@ -106,10 +106,13 @@ class DeltaTransformer:
         from r2g.config import ConfigManager
 
         target_by_source = ConfigManager.target_by_source_table(self.config)
+        from r2g.config import selected_keys
+
         return EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
+            source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
             from_name=target_by_source.get(edge_def.from_collection),
             to_name=target_by_source.get(edge_def.to_collection),
             # Full endpoint label sets, matching what the node documents carry
@@ -193,13 +196,16 @@ class DeltaTransformer:
         table_def = self.schema.tables.get(table_name)
         if table_def is None:
             return None
-        if not table_def.primary_key and any(c.name not in row for c in table_def.columns):
+        mapping_entry = self._cm_by_table.get(table_name)
+        key_fields = mapping_entry[1].key_fields if mapping_entry is not None else None
+        if (not key_fields and not table_def.primary_key
+                and any(c.name not in row for c in table_def.columns)):
             # A keyless table is keyed by every column, so only the full old row
             # (Postgres: REPLICA IDENTITY FULL) can address its document.
             return None
         try:
-            key = row_key(table_def, row, self.config.key_separator)
-        except ValueError:  # a PK column missing from the old row
+            key = row_key(table_def, row, self.config.key_separator, key_fields=key_fields)
+        except ValueError:  # a key column missing from the old row
             return None
         if self._lpg is not None:
             # This key is built here rather than by NodeTransformer (a delete

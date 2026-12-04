@@ -189,19 +189,71 @@ def test_an_alternate_unique_target_fails_closed():
     assert mapping.edges == []
 
 
-def test_an_edge_into_a_view_keyed_by_a_unique_key_fails_closed():
-    """A view without a primary key is loaded keyed by every column, so an edge that
-    points at it by its UNIQUE identity would not find it either."""
+def _view_edge_bundle() -> dict:
     bundle = _bundle()
     bundle["physicalMapping"]["relationships"]["belongsTo"].update(
         fromTable="ACCOUNTS", fromColumns=["ACCOUNT_ID"],
         toTable="CONTACTS_VIEW", toColumns=["CONTACT_ID"])
+    return bundle
 
+
+def test_a_view_is_keyed_by_its_selected_unique_identity():
+    """``key_fields`` was not a mapping field, so it was dropped and the view was keyed by
+    every column; an edge into it by its UNIQUE identity then failed closed (#157)."""
+    mapping, report = compile_ontology_mapping(_view_edge_bundle(), _schema())
+
+    assert report.executable, report.issues
+    view = next(cm for cm in mapping.collections.values() if cm.source_table == "CONTACTS_VIEW")
+    assert view.key_fields == ["CONTACT_ID"]
+    # A table keyed by its primary key carries no key_fields, so its mapping keeps its bytes.
+    assert "key_fields" not in mapping.collections["ACCOUNTS"].model_dump()
+    assert len(mapping.edges) == 1
+
+
+def test_an_identity_that_is_not_an_approved_key_is_refused():
+    """Rows sharing a value of anything but an approved key would collapse into one
+    document, so a declared key must be the primary key or a UNIQUE key (P6.13)."""
+    bundle = _bundle()
+    bundle["physicalMapping"]["entities"]["Contact"]["primaryKey"] = ["ACCOUNT_ID"]
     _, report = compile_ontology_mapping(bundle, _schema())
-
     assert not report.executable
-    assert any(i.code == "edge-projection-required" and i.severity == "error"
-               for i in report.issues)
+    assert any(i.code == "identity-not-approved" for i in report.issues)
+
+
+def test_a_loaded_edge_into_a_view_names_the_views_document():
+    """Through the real streaming pipeline: the view's document key and the edge's ``_to``
+    are built by different code, and must agree (#157)."""
+    from unittest.mock import MagicMock
+
+    from r2g.connectors.arango_writer import ArangoWriter
+    from r2g.streaming.pipeline import StreamingPipeline
+
+    schema = _schema()
+    mapping, report = compile_ontology_mapping(_view_edge_bundle(), schema)
+    assert report.executable, report.issues
+    rows = {"ACCOUNTS": [{"ACCOUNT_ID": "C-9", "DISPLAY_NAME": "Acme"}],
+            "CONTACTS_VIEW": [{"CONTACT_ID": "C-9", "ACCOUNT_ID": "A-1"}]}
+    connector = MagicMock()
+    session = connector.open_session.return_value
+    session.count_rows.side_effect = lambda table, **_: len(rows[table])
+    session.stream_rows.side_effect = lambda table, **_: iter(rows[table])
+    written: dict[str, list[dict]] = {}
+    writer = MagicMock(spec=ArangoWriter)
+
+    def import_batch(collection, docs, *_, **__):
+        written.setdefault(collection, []).extend(docs)
+        return {"created": len(docs), "errors": 0, "empty": 0, "updated": 0, "ignored": 0}
+
+    writer.import_batch.side_effect = import_batch
+    StreamingPipeline(source_connector=connector, arango_writer=writer, schema=schema,
+                      config=mapping).run()
+
+    view = next(cm for cm in mapping.collections.values() if cm.source_table == "CONTACTS_VIEW")
+    [contact] = written[view.target_collection]
+    # Keyed by CONTACT_ID alone, so changing ACCOUNT_ID keeps the document's key.
+    assert contact["_key"] == "C-9"
+    [edge] = written[mapping.edges[0].edge_collection]
+    assert edge["_to"] == f"{view.target_collection}/{contact['_key']}"
 
 
 def test_an_executable_edge_points_at_its_target_document():
@@ -218,7 +270,7 @@ def test_an_executable_edge_points_at_its_target_document():
     contact = {"CONTACT_ID": "C-9", "ACCOUNT_ID": "A-1"}
     out = EdgeTransformer(edge, schema.tables[edge.from_collection],
                           to_name=target).transform_row(contact)
-    assert out["_to"] == f"{target}/{row_key(schema.tables[edge.to_collection], account, '_')}"
+    assert out["_to"] == f"{target}/{row_key(schema.tables[edge.to_collection], account, '_', key_fields=None)}"
 
 
 def test_import_stores_only_safe_server_owned_paths(tmp_path, monkeypatch):

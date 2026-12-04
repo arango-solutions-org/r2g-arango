@@ -15,7 +15,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager, refuse_unreachable_edges
+from r2g.config import ConfigManager, refuse_unreachable_edges, selected_keys
 from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
@@ -272,6 +272,7 @@ def transform_edges(
                     e,
                     table_def,
                     key_separator=mapping.key_separator,
+                    source_key_fields=selected_keys(mapping).get(e.from_collection),
                     from_name=target_by_source.get(e.from_collection),
                     to_name=target_by_source.get(e.to_collection),
                 ),
@@ -418,6 +419,7 @@ def transform_all(
                     edge,
                     table_def,
                     key_separator=mapping.key_separator,
+                    source_key_fields=selected_keys(mapping).get(edge.from_collection),
                     from_name=target_by_source.get(edge.from_collection),
                     to_name=target_by_source.get(edge.to_collection),
                 )
@@ -1006,7 +1008,16 @@ def transform_nodes(
         type_ovr: dict[str, str] = {}
         if config_path:
             mapping = ConfigManager.load_config(config_path)
-            col_mapping = mapping.collections.get(table_name)
+            # By source table when the mapping names the collection otherwise, so the
+            # documents get the mapping's identity (#157) and renames, as in transform-all.
+            from r2g.config import UnreachableEdgeError, key_field_issues
+
+            unapproved = key_field_issues(schema, mapping)
+            if unapproved:  # #157: an identity the table cannot be keyed by
+                raise UnreachableEdgeError("; ".join(unapproved))
+            col_mapping = mapping.collections.get(table_name) or next(
+                (cm for cm in mapping.collections.values()
+                 if cm.source_table == table_name and cm.collection_type == "document"), None)
             key_sep = mapping.key_separator
             type_ovr = mapping.type_overrides
 
@@ -4299,7 +4310,8 @@ def entitlements_report(
         )
     if report.key_exposures:
         source = mgr.get_source(proj.source_name)
-        for remedy in key_remedies(report.key_exposures, snap.schema_data, threshold=threshold,
+        for remedy in key_remedies(report.key_exposures, snap.schema_data, config=config,
+                                   threshold=threshold,
                                    source_name=proj.source_name,
                                    source_type=source.source_type if source else None):
             console.print(f"  [dim]{escape(remedy)}[/dim]")

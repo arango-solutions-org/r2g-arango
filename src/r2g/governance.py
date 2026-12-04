@@ -35,7 +35,7 @@ from r2g.classification import (
     tier_of,
 )
 from r2g.expressions import extract_bind_references
-from r2g.keys import KEY_PROBE_SOURCES
+from r2g.keys import KEY_PROBE_SOURCES, approved_keys
 from r2g.masking import is_masking_expression, mask_kind_of
 from r2g.types import Classification, MappingConfig, Schema
 
@@ -240,9 +240,10 @@ def key_exposures(
     a key, for the tables the load writes (filtered by source table, as a load filters
     them: an empty ``include`` means every table, as it does to the pipeline).
 
-    A document's ``_key`` is its table's key (:func:`r2g.keys.row_key`: the primary key,
-    or every column of a table without one). An edge carries its starting table's key in
-    ``_from`` and its own ``_key``, whether or not that table is mapped as documents, and
+    A document's ``_key`` is its table's key (:func:`r2g.keys.row_key`: the identity the
+    mapping selects, else the primary key, else every column of a table without one). An
+    edge carries its starting table's key in ``_from`` and its own ``_key``, whether or
+    not that table is mapped as documents, and
     the values of its ``from_fields`` in ``_to``; those are the key of the row it points
     at, so each is rated at the higher of its own level and the referenced column's.
     """
@@ -258,9 +259,13 @@ def key_exposures(
         clf = (col.classification if col is not None else None) or Classification()
         return tier_of(clf, tag_levels=tag_levels)
 
+    from r2g.config import selected_keys
+    from r2g.keys import row_key_columns
+
+    selected = selected_keys(config)
+
     def key_of(table_name: str) -> list[str]:
-        table = schema.tables[table_name]
-        return list(table.primary_key) or [c.name for c in table.columns]
+        return row_key_columns(schema.tables[table_name], key_fields=selected.get(table_name))
 
     out: list[KeyExposure] = []
 
@@ -300,6 +305,7 @@ def key_remedies(
     tag_levels: Optional[dict[str, str]] = None,
     source_name: Optional[str] = None,
     source_type: Optional[str] = None,
+    config: Optional[MappingConfig] = None,
 ) -> list[str]:
     """What can keep each exposed key out of the graph: one line per table whose own key
     holds a sensitive column, then one per edge that follows one (P14.18, r2g-arango#126).
@@ -307,14 +313,22 @@ def key_remedies(
     A key overlay helps only a table without a primary key, which is keyed by every
     column: an overlay that declares a primary key gives it one. It cannot replace a
     declared primary key (relational-schema-analyzer's overlay keeps the catalog's and
-    warns ``overlay_primary_key_ignored``), and a mapping cannot choose a table's key,
-    so a sensitive declared primary key leaves only leaving the table out, or reviewing
-    the column's classification. For a table without one, the declared unique keys
-    with no sensitive or nullable column are named (a null key value cannot be keyed);
+    warns ``overlay_primary_key_ignored``). A mapping can key a table's documents by one
+    of its unique keys instead (``key_fields``, r2g-arango#157), so for a sensitive
+    declared primary key the unique keys with no sensitive or nullable column are named,
+    beside leaving the table out or reviewing the column's classification. For a table
+    without one, the declared unique keys with no sensitive or nullable column are named
+    (a null key value cannot be keyed);
     when there are none, ``r2g source suggest-keys`` is named for a source type it can
-    profile, since it is how keys are inferred from data.
+    profile, since it is how keys are inferred from data. A table whose mapping selects
+    its identity (``key_fields``, r2g-arango#157) is keyed by that, and can select
+    another approved key.
     """
+    from r2g.config import selected_keys
     from r2g.connectors.base import normalize_source_type
+    from r2g.keys import row_key_columns
+
+    selected = selected_keys(config) if config is not None else {}
 
     def sensitive(table_name: str, column: str) -> bool:
         table = schema.tables.get(table_name)
@@ -328,7 +342,7 @@ def key_remedies(
         table = schema.tables.get(e.source_table)
         if table is None:
             continue
-        key = list(table.primary_key) or [c.name for c in table.columns]
+        key = row_key_columns(table, key_fields=selected.get(e.source_table))
         if e.column in key:
             own.add(e.source_table)
         else:
@@ -337,20 +351,30 @@ def key_remedies(
     lines: list[str] = []
     for name in sorted(own):
         table = schema.tables[name]
+        if name in selected:
+            chosen = selected[name]
+            held = [c for c in chosen if sensitive(name, c)]
+            lines.append(
+                f"{name}: its mapping keys it by ({', '.join(chosen)}), which holds "
+                f"{', '.join(held)}; select another of its approved keys with no sensitive "
+                "column, or leave the table out.")
+            continue
+        nullable = {c.name for c in table.columns if c.is_nullable}
+        candidates = [
+            key for key in approved_keys(table)
+            if key != list(table.primary_key) and not nullable.intersection(key)
+            and not any(sensitive(name, c) for c in key)]
         if table.primary_key:
             held = [c for c in table.primary_key if sensitive(name, c)]
+            instead = (
+                "; or key its documents by a unique key with no sensitive or nullable column "
+                "instead, with key_fields in the mapping: "
+                + ", ".join(f"({', '.join(k)})" for k in candidates) if candidates else "")
             lines.append(
                 f"{name}: its declared primary key ({', '.join(table.primary_key)}) holds "
                 f"{', '.join(held)}, and a key overlay cannot replace a declared primary key; "
-                "leave the table out, or review the classification.")
+                f"leave the table out, or review the classification{instead}.")
             continue
-        nullable = {c.name for c in table.columns if c.is_nullable}
-        candidates: list[list[str]] = []
-        for key in [list(u) for u in table.unique_constraints] + [
-                [c.name] for c in table.columns if c.is_unique]:
-            if (key and key not in candidates and not nullable.intersection(key)
-                    and not any(sensitive(name, c) for c in key)):
-                candidates.append(key)
         if candidates:
             named = ", ".join(f"({', '.join(k)})" for k in candidates)
             lines.append(

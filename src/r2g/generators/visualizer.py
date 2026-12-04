@@ -200,6 +200,9 @@ class MappingVisualizer:
                 "extraLabels": list(cm.extra_labels),
                 "term": cm.term,
                 "fieldTerms": dict(cm.field_terms),
+                # The identity the ontology import selected (#157); not editable here,
+                # but carried so a save keeps the documents' keys.
+                "keyFields": list(cm.key_fields),
             }
         edges = [
             {

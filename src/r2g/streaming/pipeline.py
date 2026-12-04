@@ -507,13 +507,14 @@ class StreamingPipeline:
                 w.drop_collection(edge_name)
             w.ensure_collection(edge_name, edge=True)
 
-        from r2g.config import ConfigManager
+        from r2g.config import ConfigManager, selected_keys
 
         target_by_source = ConfigManager.target_by_source_table(self.config)
         transformer = EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
+            source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
             from_name=target_by_source.get(edge_def.from_collection),
             to_name=target_by_source.get(edge_def.to_collection),
             # The endpoints' FULL label sets, so the copies on the edge match

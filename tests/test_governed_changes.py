@@ -303,6 +303,7 @@ CHANGED: dict[str, Any] = {
     "CollectionMapping.extra_labels": ["Item"],
     "CollectionMapping.term": LIB + "Volume",
     "CollectionMapping.field_terms": {"title": LIB + "title"},
+    "CollectionMapping.key_fields": ["isbn"],
     "EdgeDefinition.edge_collection": "authored",
     "EdgeDefinition.from_collection": "loans",
     "EdgeDefinition.to_collection": "members",

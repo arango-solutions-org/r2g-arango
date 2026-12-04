@@ -60,6 +60,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`stream --drop-collections` drops each target collection once, before any job writes.** Two
   edge definitions sharing one collection each dropped it before, so the second erased the first's
   edges. With `--skip-existing` the per-job drop stays, so a skipped collection keeps its documents.
+- **An ontology mapping's identity keys its documents (#157, PRD P6.13).** The ontology import
+  selects each collection's identity (the declared key, else the primary key, else the single
+  UNIQUE key), but the mapping dropped it, so a view was keyed by all its columns: changing any
+  value gave a new document on reload or CDC, and no edge could point at it. The identity is now
+  `CollectionMapping.key_fields`, written only when it is not the primary key, so other mappings
+  keep their bytes. Document keys, `_from`, CDC deletes, the R2RML subject, the CSI and the
+  sensitive-key check follow it, and edges into a view by its identity load. A load refuses an
+  identity that is not the table's primary key or one of its UNIQUE keys, or two that disagree
+  for one table; the ontology import refuses such a declared key (`identity-not-approved`), and
+  CSV-direct import refuses a mapping that selects one (use JSONL mode). The Studio keeps it
+  when it saves a mapping. For a sensitive declared primary key, `entitlements report` and a
+  refused load now name the unique keys it could be keyed by instead.
 
 ## [0.17.0] — 2026-12-03
 

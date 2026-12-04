@@ -7,7 +7,7 @@ from typing import Any, Dict, Set
 import yaml
 
 from r2g.expressions import ExpressionError, compile_expression
-from r2g.keys import row_key_columns
+from r2g.keys import approved_keys, row_key_columns
 from r2g.naming import unique_edge_collection_name
 from r2g.types import (
     RESERVED_ATTRIBUTES,
@@ -359,24 +359,79 @@ class UnreachableEdgeError(ValueError):
     """A mapping would load edges that point at no document (r2g-arango#154)."""
 
 
+def selected_keys(config: MappingConfig) -> dict[str, list[str]]:
+    """Each source table's selected identity (``CollectionMapping.key_fields``), for the
+    tables whose document mapping selects one (r2g-arango#157). A table absent here is
+    keyed by its primary key, or by every column without one."""
+    out: dict[str, list[str]] = {}
+    for cm in config.collections.values():
+        if cm.collection_type == "document" and cm.key_fields:
+            out.setdefault(cm.source_table, list(cm.key_fields))
+    return out
+
+
+def loader_key(schema: Schema, config: MappingConfig, table_name: str) -> list[str]:
+    """The columns ``table_name``'s documents are keyed by under ``config``, in order."""
+    return row_key_columns(schema.tables[table_name],
+                           key_fields=selected_keys(config).get(table_name))
+
+
+def key_field_issues(schema: Schema, config: MappingConfig) -> list[str]:
+    """Selected identities a load could not honour (P6.13, r2g-arango#157).
+
+    ``key_fields`` must be an approved key of its table, the primary key or one of its
+    UNIQUE keys, in that key's column order, because two rows sharing a value of anything
+    else would collapse into one document. Every document mapping of one table must agree
+    on it, and an edge collection has no identity of its own to select.
+    """
+    out: list[str] = []
+    chosen: dict[str, tuple[str, list[str]]] = {}
+    for name, cm in config.collections.items():
+        if not cm.key_fields:
+            continue
+        if cm.collection_type != "document":
+            out.append(f"Collection '{name}' selects key_fields, but it is an edge collection; "
+                       "only a document collection has an identity to select")
+            continue
+        table = schema.tables.get(cm.source_table)
+        if table is None:
+            continue
+        key = list(cm.key_fields)
+        approved = approved_keys(table)
+        if key not in approved:
+            choices = "; ".join(f"({', '.join(k)})" for k in approved) or "none"
+            out.append(
+                f"Collection '{name}' keys {cm.source_table} by ({', '.join(key)}), which is "
+                f"not its primary key or one of its UNIQUE keys (approved: {choices}); rows "
+                "sharing a value would collapse into one document")
+        earlier = chosen.setdefault(cm.source_table, (name, key))
+        if earlier[1] != key:
+            out.append(
+                f"Collections '{earlier[0]}' and '{name}' key {cm.source_table} by "
+                f"({', '.join(earlier[1])}) and ({', '.join(key)}); one table has one identity")
+    return out
+
+
 def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     """Edges a load would write pointing at no document (r2g-arango#154).
 
     An edge's ``_to`` is built from the child row's ``from_fields`` values, joined in
-    order, and its target's documents are keyed by their loader key (the primary key in
-    key order, or every column without one). So an edge reaches its target only when its
+    order, and its target's documents are keyed by their loader key (the identity the
+    mapping selected, else the primary key in key order, else every column). So an edge
+    reaches its target only when its
     ``to_fields`` are exactly that key, in that order: one that targets another UNIQUE
     key, or names a composite key's columns in another order, does not. A join table
     mapped as an edge collection builds ``_from`` and ``_to`` from its two foreign keys
     the same way, so each must reference its parent's loader key. No edge is resolved
     any other way yet, so such a mapping is refused rather than loaded.
     """
-    out: list[str] = []
+    out: list[str] = key_field_issues(schema, config)
+    selected = selected_keys(config)
     for edge in config.edges:
         target = schema.tables.get(edge.to_collection)
         if target is None or edge.from_collection not in schema.tables or not edge.to_fields:
             continue
-        key = row_key_columns(target)
+        key = row_key_columns(target, key_fields=selected.get(edge.to_collection))
         if list(edge.to_fields) != key:
             label = edge.edge_collection
             out.append(
@@ -393,7 +448,7 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
             parent = schema.tables.get(fk.foreign_table)
             if parent is None:
                 continue
-            key = row_key_columns(parent)
+            key = row_key_columns(parent, key_fields=selected.get(fk.foreign_table))
             if list(fk.foreign_columns) != key:
                 out.append(
                     f"Join table '{cm.source_table}' (edge collection '{name}') points at "
@@ -406,7 +461,8 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
 
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
-    document. Every load path calls this; ``validate_config`` reports the same."""
+    document, and every selected identity a load could not honour (:func:`key_field_issues`).
+    Every load path calls this; ``validate_config`` reports the same."""
     problems = unreachable_edges(schema, config)
     if problems:
         raise UnreachableEdgeError("; ".join(problems))

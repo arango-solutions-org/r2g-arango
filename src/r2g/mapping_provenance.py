@@ -427,7 +427,7 @@ def check_coverage(
             continue
         name = table_name(table.qualified_name())
         entity_table[cm.source_table] = name
-        keys[cm.source_table] = list(table.primary_key or [])
+        keys[cm.source_table] = list(cm.key_fields or table.primary_key or [])
         if not in_scope(cm.target_collection):
             continue
         tables_in_run.add(name)
@@ -493,7 +493,7 @@ def check_coverage(
                     found.append(
                         f"{where}: the R2RML builds its subject IRI from "
                         f"({', '.join(subject) or 'no column'}), but the load keys "
-                        f"documents by the primary key ({', '.join(pk)}), in that order"
+                        f"documents by ({', '.join(pk)}), in that order"
                     )
         if found:
             problems.extend(found)

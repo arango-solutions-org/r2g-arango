@@ -26,9 +26,13 @@ class EdgeTransformer:
         from_labels: list[str] | None = None,
         to_labels: list[str] | None = None,
         edge_type: str | None = None,
+        source_key_fields: list[str] | None = None,
     ) -> None:
         self.edge_def = edge_def
         self.source_table = source_table
+        #: The identity the source table's documents are keyed by, when its mapping
+        #: selects one (r2g-arango#157): an edge's ``_from`` must name that document.
+        self.source_key_fields = source_key_fields
         self.key_separator = key_separator
         self.join_mode = join_mode
         # Collection names used to build ``_from`` / ``_to`` references. These
@@ -112,7 +116,8 @@ class EdgeTransformer:
         return cls(edge_def, table, key_separator=key_separator, join_mode=True)
 
     def _vertex_key_from_pk(self, row: Dict[str, Any]) -> str:
-        return row_key(self.source_table, row, self.key_separator)
+        return row_key(self.source_table, row, self.key_separator,
+                       key_fields=self.source_key_fields)
 
     def transform_row(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if self.join_mode:

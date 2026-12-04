@@ -117,7 +117,7 @@ def test_what_is_refused_is_what_would_dangle():
     account = {"id": "A-1", "code": "ACME", "name": "Acme"}
     child = {"id": "C-1", "account_id": "A-1", "account_code": "ACME",
              "o": "", "l": "", "event_ref": ""}
-    target = f"account/{row_key(schema.tables['account'], account, '_')}"
+    target = f"account/{row_key(schema.tables['account'], account, '_', key_fields=None)}"
     good = EdgeTransformer(_edge("account", ["account_id"], ["id"]), schema.tables["child"])
     bad = EdgeTransformer(_edge("account", ["account_code"], ["code"]), schema.tables["child"])
     assert good.transform_row(child)["_to"] == target

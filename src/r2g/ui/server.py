@@ -551,7 +551,7 @@ def create_app(
             named = ", ".join(sorted({f"{e.source_table}.{e.column} ({e.level}, in the keys "
                                       f"of {e.collection})" for e in found}))
             source = catalog.get_source(snap.source_name)
-            remedies = key_remedies(found, snap.schema_data, threshold=threshold,
+            remedies = key_remedies(found, snap.schema_data, config=config, threshold=threshold,
                                     source_name=snap.source_name,
                                     source_type=source.source_type if source else None)
             raise HTTPException(status_code=403, detail=(

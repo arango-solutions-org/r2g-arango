@@ -353,7 +353,9 @@ def mapping_to_r2rml(
             )
 
         notes: List[str] = []
-        pk = list(table.primary_key or [])
+        # The subject follows the document key: the identity the mapping selects (#157),
+        # else the primary key.
+        pk = list(cm.key_fields or table.primary_key or [])
         fk_cols = list(dict.fromkeys(c for fk in table.foreign_keys for c in fk.columns))
         if not pk and cm.is_join_table and fk_cols:
             # A NULL in a template column yields no subject (R2RML 7.3), so a
