@@ -7,6 +7,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
+  because 1.46.0 made `get_logger`'s `version` keyword-only and FastAPI's request telemetry, which
+  passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
+  arguments (opentelemetry-python#6018), so the Studio now installs with 1.46.1 and later; only
+  1.46.0 is excluded.
+
 ## [0.18.0] — 2026-12-04
 
 ### Added
