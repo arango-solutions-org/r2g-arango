@@ -261,3 +261,25 @@ def test_a_reviewed_overlay_restores_the_views_key_and_the_relationship(warehous
         ["CUSTOMER_ID"],
     )
     assert fk.enforced is False
+
+
+def test_with_include_views_the_connector_confirms_base_tables_from_table_type(warehouse, monkeypatch):
+    from r2g.connectors.snowflake import SnowflakeConnector
+
+    views_url = f"{URL}?include_views=true"
+    CatalogManager(str(warehouse / "catalog")).add_source("whv", "snowflake", views_url)
+    # TABLE_TYPE 'BASE TABLE' is a confirmed table (False), not unknown (None).
+    schema = SnowflakeConnector(views_url).get_schema()
+    assert {n: t.is_view for n, t in schema.tables.items()} == {
+        "CUSTOMERS": False,
+        "ORDERS": False,
+    }
+
+    _mark_views(monkeypatch, "ORDERS")
+    result = runner.invoke(app, ["source", "suggest-keys", "whv"])
+    assert result.exit_code == 0, result.output
+
+    draft = json.loads((warehouse / "whv.keys.draft.json").read_text())
+    assert draft["tables"]["CUSTOMERS"]["primaryKey"] == ["CUSTOMER_ID"]
+    assert "primaryKey" not in draft["tables"].get("ORDERS", {})
+    assert "ORDERS: view: uniqueness of a view is not a key" in " ".join(result.output.split())
