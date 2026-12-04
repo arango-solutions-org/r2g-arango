@@ -4,6 +4,7 @@ import polars as pl
 import pytest
 
 from r2g.input.dump_reader import DumpReader
+from r2g.types import Column, Table
 
 
 class TestReadRows:
@@ -193,3 +194,25 @@ class TestWholeNumbersTooLargeFor64BitsAreText:
         chunks = pl.concat(list(DumpReader(path).read_chunks(chunk_size=100)))
         assert chunks.schema["code"] == pl.String
         assert chunks["code"][149] == value
+
+
+class TestTextColumnsStayText:
+    """A dump read without its table's types turned a text ``00789`` into 789 and a text
+    key ``007`` into ``7``, so a later live read of the same row made a second document."""
+
+    def test_the_tables_text_columns_keep_what_the_file_says(self, tmp_path):
+        path = tmp_path / "t.csv"
+        path.write_text("id,zip,n\n007,00789,5\n", encoding="utf-8")
+        table = Table(
+            name="t",
+            columns=[
+                Column(name="id", data_type="text", is_primary_key=True),
+                Column(name="zip", data_type="character varying(10)"),
+                Column(name="n", data_type="integer"),
+            ],
+            primary_key=["id"],
+        )
+        reader = DumpReader(str(path), table=table)
+        assert list(reader.read_rows()) == [{"id": "007", "zip": "00789", "n": 5}]
+        chunk = next(iter(reader.read_chunks(chunk_size=10)))
+        assert chunk.row(0) == ("007", "00789", 5)

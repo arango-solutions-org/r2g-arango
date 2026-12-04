@@ -262,7 +262,7 @@ def transform_edges(
                 f"No edge definitions with from_collection='{table_name}' in mapping config."
             )
 
-        reader = DumpReader(dump_file)
+        reader = DumpReader(dump_file, table=table_def)
         out_path = Path(output_file)
         target_by_source = ConfigManager.target_by_source_table(mapping)
         transformers = [
@@ -388,6 +388,15 @@ def transform_all(
             MofNCompleteColumn(),
         )
 
+        # Several mappings can share one target collection; the second must append, not
+        # overwrite the first's file.
+        opened: set[Path] = set()
+
+        def _open_out(path: Path) -> Any:
+            mode = "a" if path in opened else "w"
+            opened.add(path)
+            return path.open(mode, encoding="utf-8")
+
         with Progress(*progress_cols, console=console) as progress:
             task_id = progress.add_task("Transforming dataset", total=total_steps)
 
@@ -400,9 +409,9 @@ def transform_all(
                     key_separator=mapping.key_separator,
                     type_overrides=mapping.type_overrides,
                 )
-                reader = DumpReader(str(dump_path))
+                reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
-                with out_file.open("w", encoding="utf-8") as f_out:
+                with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
                         doc = transformer.transform_row(row)
                         f_out.write(json.dumps(doc) + "\n")
@@ -421,9 +430,9 @@ def transform_all(
                     from_name=target_by_source.get(edge.from_collection),
                     to_name=target_by_source.get(edge.to_collection),
                 )
-                reader = DumpReader(str(dump_path))
+                reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
-                with out_file.open("w", encoding="utf-8") as f_out:
+                with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
                         edge_doc = et.transform_row(row)
                         if edge_doc is not None:
@@ -1016,7 +1025,7 @@ def transform_nodes(
             key_separator=key_sep,
             type_overrides=type_ovr,
         )
-        reader = DumpReader(dump_file)
+        reader = DumpReader(dump_file, table=table_def)
 
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
@@ -1427,6 +1436,14 @@ def stream(
                         console.print(f"    {json.dumps(doc, default=str)}")
             if graph_name:
                 console.print(f"\n[yellow]Named graph '{graph_name}' would be created.[/yellow]")
+        elif import_errors:
+            # The details are capped per collection, so they count collections, not rows.
+            console.print(
+                f"[red]Stream finished with row errors in {len(import_errors)} "
+                "collection(s):[/red] "
+                f"{total_docs:,} documents and {total_edges:,} edges were read; "
+                "the rows above were not imported."
+            )
         else:
             console.print(
                 f"[green]Stream complete:[/green] {total_docs:,} documents, "
@@ -1435,6 +1452,9 @@ def stream(
             )
             if graph_name:
                 console.print(f"[green]Named graph '{graph_name}' created.[/green]")
+        if not dry_run:
+            # Also after row errors: the fingerprints are already gone, and each collection
+            # that loaded without errors still gets its record (a failed one gets none).
             if results.get("fingerprints_cleared"):
                 console.print(
                     f"  Removed the mapping fingerprint from the _cdf_ingest record of "
@@ -1443,6 +1463,8 @@ def stream(
                 )
             if provenance is not None and r2rml_ref is not None:
                 _stamp_stream(writer, provenance, r2rml_ref, results, load_started)
+            if import_errors:
+                raise typer.Exit(code=1)
 
     except typer.Exit:
         raise
@@ -1480,13 +1502,12 @@ def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> 
     writes: dict[str, set[str]] = {}
     for p in planned:
         writes.setdefault(p.table, set()).add(p.physical)
-    # Everything the run writes into or empties: under LPG the drop empties both
-    # shared collections whatever the table filter.
+    # Everything the run writes into.
     physical = frozenset(pipeline.collections_touched())
-    # A checked load drops each collection it touches, so under a table filter it
-    # would empty content of tables outside the run that share a collection with
-    # it (the LPG pair, or one edge collection two edge definitions share). That
-    # destroys data the run cannot reload, so it is refused before any write.
+    # A checked load must replace each collection it writes whole. Under a table filter,
+    # a collection that tables outside the run also write (the LPG pair, or one edge
+    # collection two edge definitions share) is kept and updated in place, so it would
+    # still hold content this run did not check. That is refused before any write.
     in_run = {(p.table, p.collection) for p in planned}
     outside: dict[str, set[str]] = {}
     for p in pipeline.planned_writes(ignore_filters=True):
@@ -1496,7 +1517,7 @@ def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> 
         from r2g.mapping_provenance import MappingProvenanceError
 
         raise MappingProvenanceError(
-            "--r2rml with a table filter would empty collections that tables outside "
+            "--r2rml with a table filter cannot replace collections that tables outside "
             "the run also write into: "
             + "; ".join(f"{c} (also {', '.join(sorted(t))})" for c, t in sorted(outside.items()))
             + ". Load every table that writes into them, or run without --r2rml."
@@ -2593,11 +2614,16 @@ def selective_reload_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing"),
     batch_size: int = typer.Option(10000, "--batch-size", help="Rows per batch for reload"),
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="On duplicate strategy"),
+    graph_name: Optional[str] = typer.Option(
+        None, "--graph-name", "-g",
+        help="Named graph holding these collections (dropped and rebuilt around the reload)",
+    ),
+    pg_schema: str = typer.Option("public", "--pg-schema", help="Source schema to reload from"),
 ) -> None:
     """Compute and execute a selective reload based on mapping changes."""
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.mapping_diff import diff_mappings
-    from r2g.selective_reload import SelectiveReloader
+    from r2g.selective_reload import REFUSED, SelectiveReloader
 
     try:
         old = ConfigManager.load_config(old_config)
@@ -2635,6 +2661,8 @@ def selective_reload_cmd(
             config=new,
             batch_size=batch_size,
             on_duplicate=on_duplicate,
+            pg_schema=pg_schema,
+            graph_name=graph_name,
         )
         # execute() removes mapping fingerprints before it writes (#144).
         report = reloader.execute(dry_run=dry_run)
@@ -2674,7 +2702,17 @@ def selective_reload_cmd(
 
         if report.rows_reloaded:
             console.print(f"[green]Rows reloaded:[/green] {report.rows_reloaded:,}")
+        if report.errors:
+            console.print(
+                "[red]Selective reload refused; nothing was changed.[/red] Pass the source "
+                "to reload from with --pg-conn (or PG_CONN)."
+                if report.errors[0].get("action") == REFUSED
+                else "[red]Selective reload stopped at the first error; see above.[/red]"
+            )
+            raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("selective_reload_failed")
         console.print(f"[red]Selective reload failed:[/red] {e}")
@@ -3029,10 +3067,11 @@ def source_dump(
     output_dir: str = typer.Option(
         "./dumps", "--output-dir", "-o", help="Directory to write CSV files"
     ),
-    pg_schema: str = typer.Option(
-        "public",
+    pg_schema: Optional[str] = typer.Option(
+        None,
         "--pg-schema",
-        help="Source namespace/schema to dump (meaning depends on source type)",
+        help="Source namespace/schema to dump (meaning depends on source type; "
+        "default: the latest snapshot's, else public)",
     ),
     tables: Optional[str] = typer.Option(
         None,
@@ -3074,6 +3113,9 @@ def source_dump(
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # The snapshot's tables live in the snapshot's schema; dumping public instead read
+    # nothing, or other tables of the same names.
+    pg_schema = pg_schema or (snap.pg_schema if snap is not None else None) or "public"
 
     try:
         connector = create_source_connector(
@@ -3095,6 +3137,7 @@ def source_dump(
     )
 
     session = connector.open_session()
+    failed: list[str] = []
     try:
         total_rows = 0
         for tbl in table_names:
@@ -3104,15 +3147,24 @@ def source_dump(
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
                 console.print(f"  [red]{tbl}[/red] → failed: {err}")
+                failed.append(tbl)
                 continue
             total_rows += rows
             console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({rows} rows)")
-        console.print(
-            f"[green]Done. {len(table_names)} CSV files written "
-            f"({total_rows:,} rows total).[/green]"
-        )
+        if not failed:
+            console.print(
+                f"[green]Done. {len(table_names)} CSV files written "
+                f"({total_rows:,} rows total).[/green]"
+            )
     finally:
         session.close()
+    if failed:
+        console.print(
+            f"[red]{len(failed)} of {len(table_names)} tables failed:[/red] "
+            + ", ".join(failed)
+            + f"; {len(table_names) - len(failed)} CSV files written ({total_rows:,} rows)."
+        )
+        raise typer.Exit(code=1)
 
 
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
@@ -3954,6 +4006,13 @@ def catalog_import_source(
             console.print(f"[red]Asset '{asset_fqn}' not found in catalog '{name}'.[/red]")
             raise typer.Exit(code=1)
         resolved = provider.resolve_source(asset)
+        if not resolved.classifications_complete:
+            # Stored empty, the map would read every column as public until a resync.
+            console.print(
+                f"[red]Import failed:[/red] classifications could not be read from catalog "
+                f"'{name}' ({resolved.classifications_error}); no source was stored."
+            )
+            raise typer.Exit(code=1)
         mgr.add_source(
             source_name,
             resolved.source_type,
@@ -3966,6 +4025,8 @@ def catalog_import_source(
             catalog_name=name,
             catalog_asset_fqn=asset_fqn,
         )
+    except typer.Exit:
+        raise
     except ValueError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)
@@ -4052,6 +4113,14 @@ def catalog_resync_classifications(
     except Exception as e:
         log.exception("catalog_resync_failed")
         console.print(f"[red]Re-sync failed:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if not resolved.classifications_complete:
+        console.print(
+            f"[red]Re-sync failed:[/red] classifications could not be read from catalog "
+            f"'{source.catalog_name}' ({resolved.classifications_error}); the stored ones "
+            "are kept."
+        )
         raise typer.Exit(code=1)
 
     # Diff against the previously stored classifications before overwriting, so

@@ -130,7 +130,7 @@ class EdgeTransformer:
                 return None
             if isinstance(val, str) and val.strip() == "":
                 return None
-            fk_parts.append(sanitize_key_component(str(val).strip()))
+            fk_parts.append(sanitize_key_component(val))
 
         try:
             src_key = self._vertex_key_from_pk(row)
@@ -159,7 +159,7 @@ class EdgeTransformer:
                 return None
             if isinstance(v, str) and v.strip() == "":
                 return None
-            from_parts.append(sanitize_key_component(str(v).strip()))
+            from_parts.append(sanitize_key_component(v))
 
         to_parts: list[str] = []
         for tf in self.edge_def.to_fields:
@@ -171,7 +171,7 @@ class EdgeTransformer:
                 return None
             if isinstance(v, str) and v.strip() == "":
                 return None
-            to_parts.append(sanitize_key_component(str(v).strip()))
+            to_parts.append(sanitize_key_component(v))
 
         from_key = self.key_separator.join(from_parts)
         to_key = self.key_separator.join(to_parts)

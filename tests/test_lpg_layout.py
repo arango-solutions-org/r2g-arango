@@ -433,6 +433,81 @@ class TestLpgPipelineRouting:
         dropped = [c.args[0] for c in writer.drop_collection.call_args_list]
         assert sorted(dropped) == ["edges", "nodes"]
 
+    def test_a_dropped_shared_collection_gets_its_indexes_back_before_it_is_written(self, writer):
+        """Each shared collection is dropped by its first writer, after the up-front index
+        provisioning, so the drop takes the indexes with it unless they are provisioned
+        again."""
+        _run("lpg", writer, drop_collections=True)
+        calls = [(c[0], c.args[0]) for c in writer.mock_calls
+                 if c[0] in ("drop_collection", "ensure_indexes", "import_batch")]
+        for name in ("nodes", "edges"):
+            dropped = calls.index(("drop_collection", name))
+            after = calls[dropped + 1:]
+            assert after.index(("ensure_indexes", name)) < after.index(("import_batch", name))
+
+    def test_partial_run_keeps_the_shared_lpg_collections(self, writer):
+        """A reload of one table dropped the shared node and edge collections and wrote back
+        only that table: every other label was erased."""
+        _run("lpg", writer, drop_collections=True, include_tables={"orders"})
+        # orders writes every edge, so the edge collection is rewritten whole; nodes is shared.
+        assert [c.args[0] for c in writer.drop_collection.call_args_list] == ["edges"]
+
+    def test_pg_partial_run_drops_only_collections_it_rewrites_whole(self, writer):
+        _run("pg", writer, drop_collections=True, include_tables={"orders"})
+        dropped = [c.args[0] for c in writer.drop_collection.call_args_list]
+        assert sorted(dropped) == ["Order", "placedBy"]
+
+    def test_edge_collection_shared_by_two_relationships(self, writer):
+        """Each relationship dropped the shared edge collection before writing, so the
+        second erased the first's edges; a run of one table erased the other's."""
+        schema, config, connector = _two_table_setup("pg")
+        config.edges.append(
+            EdgeDefinition(
+                edge_collection="placedBy",
+                from_collection="accounts",
+                to_collection="accounts",
+                from_fields=["id"],
+                to_fields=["id"],
+            )
+        )
+
+        def dropped(**kw):
+            writer.drop_collection.reset_mock()
+            StreamingPipeline(
+                source_connector=connector, arango_writer=writer, schema=schema,
+                config=config, drop_collections=True, **kw,
+            ).run()
+            return sorted(c.args[0] for c in writer.drop_collection.call_args_list)
+
+        assert dropped() == ["Account", "Order", "placedBy"]
+        assert dropped(include_tables={"orders"}) == ["Order"]
+
+    def test_a_mapped_table_absent_from_the_schema_keeps_its_collection(self, writer):
+        """A mapped table the source no longer has (renamed there) has no job, so nothing
+        writes its collection: it was dropped and left empty."""
+        schema, config, connector = _two_table_setup("pg")
+        config.collections["legacy"] = CollectionMapping(
+            source_table="legacy_customers", target_collection="Legacy"
+        )
+        StreamingPipeline(
+            source_connector=connector, arango_writer=writer, schema=schema, config=config,
+            drop_collections=True,
+        ).run()
+        dropped = sorted(c.args[0] for c in writer.drop_collection.call_args_list)
+        assert dropped == ["Account", "Order", "placedBy"]
+
+    def test_an_unreachable_source_drops_nothing(self, writer):
+        """The drops ran before the source session opened, so a source that was down left
+        every target collection empty."""
+        schema, config, connector = _two_table_setup("pg")
+        connector.open_session = MagicMock(side_effect=RuntimeError("source offline"))
+        with pytest.raises(RuntimeError, match="source offline"):
+            StreamingPipeline(
+                source_connector=connector, arango_writer=writer, schema=schema, config=config,
+                drop_collections=True,
+            ).run()
+        writer.drop_collection.assert_not_called()
+
     def test_indexes_are_provisioned_with_the_right_edge_flag(self, writer):
         _run("lpg", writer)
         calls = {c.args[0]: c for c in writer.ensure_indexes.call_args_list}

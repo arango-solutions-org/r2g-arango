@@ -88,8 +88,12 @@ class _FakeClient:
         if "system.columns" in sql:
             return _QR(self._columns[parameters["tbl"]])
         if sql.startswith("DESCRIBE"):
+            # name, type, default_type, default_expression, comment, codec, ttl
             table = sql.split("`")[-2]
-            return _QR([(c[0],) for c in self._columns[table]])
+            return _QR([
+                (c[0], c[1], c[3] if len(c) > 3 else "", "", "", "", "")
+                for c in self._columns[table]
+            ])
         if "count()" in sql:
             table = sql.split("`")[-2]
             return _QR([(len(self._data.get(table, [])),)])
@@ -133,6 +137,43 @@ def test_session_count_and_stream():
     assert rows[0] == {"id": 1, "account_id": "ACME", "edition": "Enterprise"}
     session.close()
     assert client.closed
+
+
+def test_stream_names_values_by_the_columns_select_star_returns():
+    """A MATERIALIZED column is in DESCRIBE but not in SELECT *: every later value
+    moved one name to the left and the last was dropped."""
+    cols = {"m": [
+        ("id", "UInt64", 1),
+        ("doubled", "UInt64", 0, "MATERIALIZED"),
+        ("name", "String", 0),
+    ]}
+    client = _FakeClient(["m"], cols, {"m": [(1, "Ann")]})
+    session = ClickHouseSession("clickhouse://u:p@h/db", database="db", client=client)
+    assert list(session.stream_rows("m")) == [{"id": 1, "name": "Ann"}]
+
+
+def test_stream_selects_the_stored_columns_by_name():
+    """With asterisk_include_alias_columns on, SELECT * also returns ALIAS values, so names
+    from the stored columns alone shifted them: the SELECT names its columns instead."""
+    cols = {"m": [
+        ("id", "UInt64", 1),
+        ("doubled", "UInt64", 0, "ALIAS"),
+        ("name", "String", 0),
+    ]}
+    client = _FakeClient(["m"], cols, {"m": [(1, "Ann")]})
+    seen: list[str] = []
+    stream = client.query_row_block_stream
+    client.query_row_block_stream = lambda sql, parameters=None: (seen.append(sql), stream(sql))[1]
+    session = ClickHouseSession("clickhouse://u:p@h/db", database="db", client=client)
+    assert list(session.stream_rows("m")) == [{"id": 1, "name": "Ann"}]
+    assert seen[0].startswith("SELECT `id`, `name` FROM")
+
+
+def test_low_cardinality_nullable_is_nullable():
+    client = _FakeClient(["t"], {"t": [("id", "UInt64", 1),
+                                        ("tag", "LowCardinality(Nullable(String))", 0)]})
+    t = ClickHouseConnector("clickhouse://u:p@h/db", client=client).get_schema().tables["t"]
+    assert {c.name: c.is_nullable for c in t.columns} == {"id": False, "tag": True}
 
 
 # -- live (opt-in) -----------------------------------------------------------

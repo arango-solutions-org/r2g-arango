@@ -64,6 +64,10 @@ def _get_client(connection_string: str) -> Any:
         ) from None
 
 
+# DESCRIBE default kinds whose columns ``SELECT *`` leaves out.
+_NOT_IN_SELECT_STAR = frozenset({"MATERIALIZED", "ALIAS", "EPHEMERAL"})
+
+
 class ClickHouseConnector:
     """ClickHouse source connector (introspection + ETL session)."""
 
@@ -115,7 +119,9 @@ class ClickHouseConnector:
                 Column(
                     name=name,
                     data_type=_clean_type(ch_type),
-                    is_nullable=str(ch_type).startswith("Nullable("),
+                    is_nullable=str(ch_type)
+                    .removeprefix("LowCardinality(")
+                    .startswith("Nullable("),
                     is_primary_key=bool(in_primary_key),
                 )
             )
@@ -183,13 +189,17 @@ class ClickHouseSession:
     ) -> Iterator[dict[str, Any]]:
         """Stream rows in server-side blocks (never materialises the table)."""
         qualified = self._qualified(table)
-        sql = f"SELECT * FROM {qualified}"  # noqa: S608 — identifier is backtick-quoted
+        client = self._client_or_build()
+        # Name the stored columns: SELECT * leaves out MATERIALIZED and ALIAS columns (unless
+        # the asterisk_include_* settings add them), so names from DESCRIBE shifted values.
+        described = client.query(f"DESCRIBE TABLE {qualified}").result_rows
+        columns = [r[0] for r in described if r[2] not in _NOT_IN_SELECT_STAR]
+        select = ", ".join(quote_backtick(c) for c in columns)
+        sql = f"SELECT {select} FROM {qualified}"  # noqa: S608 — identifiers are backtick-quoted
         params: dict[str, Any] = {}
         if since_column and since_value is not None:
             sql += f" WHERE {quote_backtick(since_column)} >= {{since:String}}"
             params["since"] = since_value
-        client = self._client_or_build()
-        columns = [r[0] for r in client.query(f"DESCRIBE TABLE {qualified}").result_rows]
         with client.query_row_block_stream(sql, parameters=params) as stream:
             for block in stream:
                 for row in block:

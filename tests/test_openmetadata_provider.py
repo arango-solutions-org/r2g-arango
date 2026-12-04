@@ -6,6 +6,8 @@ mocked-driver approach used for the database connectors.
 """
 from __future__ import annotations
 
+import pytest
+
 from r2g.catalogs.base import create_catalog_provider
 from r2g.catalogs.openmetadata import OpenMetadataProvider, _api_base, _split_host_port
 
@@ -260,9 +262,107 @@ class TestClassificationCapture:
 
         p._get = _boom  # type: ignore[method-assign]
         resolved = p.resolve_source(asset)
-        # import still succeeds; classifications simply empty
+        # resolving still succeeds; classifications empty, marked as not read, with the reason
         assert resolved.column_classifications == {}
+        assert resolved.classifications_complete is False
+        assert resolved.classifications_error == "governance API unavailable"
         assert resolved.connection_string.endswith("/shop")
+
+    def test_a_successful_capture_is_complete(self):
+        p = _provider()
+        assert p.resolve_source(p.get_asset("pg.shop.public")).classifications_complete
+
+    def test_a_failed_table_read_is_not_complete(self):
+        """A table asset's capture went through get_asset, which swallows a failed read, so
+        the empty map was reported as complete."""
+        p = _provider()
+        asset = p.get_asset("pg.shop.public.users").model_copy(
+            update={"column_classifications": {}}
+        )
+
+        def _boom(path, params=None):
+            if path.startswith("/tables/name/"):
+                raise RuntimeError("403")
+            return _fake_get(path, params)
+
+        p._get = _boom  # type: ignore[method-assign]
+        resolved = p.resolve_source(asset)
+        assert resolved.column_classifications == {}
+        assert resolved.classifications_complete is False
+
+    def test_capture_reads_every_page(self):
+        """Every list call asked for 1,000 and ignored ``paging.after``: tables past the
+        first page imported with no classification."""
+        p = _provider()
+        asset = p.get_asset("pg.shop.public")
+        tagged = {"name": "email", "tags": [{"tagFQN": "PII.Sensitive"}]}
+        pages = {
+            None: {"data": [{"name": "a", "columns": [tagged]}], "paging": {"after": "x"}},
+            "x": {"data": [{"name": "b", "columns": [tagged]}], "paging": {}},
+        }
+
+        def _paged(path, params=None):
+            if path == "/tables":
+                return pages[(params or {}).get("after")]
+            return _fake_get(path, params)
+
+        p._get = _paged  # type: ignore[method-assign]
+        assert set(p.resolve_source(asset).column_classifications) == {"a", "b"}
+
+    def test_a_repeated_page_cursor_fails_instead_of_looping(self):
+        p = _provider()
+        calls = []
+
+        def _same_cursor(path, params=None):
+            # Bounded, so a regressed guard fails this test instead of hanging it.
+            calls.append(path)
+            if len(calls) > 3:
+                raise AssertionError("the repeated cursor was followed past the second page")
+            return {"data": [{"name": "t"}], "paging": {"after": "same"}}
+
+        p._get = _same_cursor  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="repeated page cursor"):
+            p._get_all("/tables", {})
+
+    def test_same_table_name_in_two_schemas_keeps_both_tables_tags(self):
+        """Database-level capture keys by bare table name, so one schema's table replaced
+        the other's and its sensitive tag vanished."""
+        p = _provider()
+        asset = p.get_asset("pg.shop.public")
+
+        def _two(path, params=None):
+            if path == "/tables":
+                return {"data": [
+                    {"name": "customers",
+                     "columns": [{"name": "ssn", "tags": [{"tagFQN": "PII.Sensitive"}]}]},
+                    {"name": "customers",
+                     "columns": [{"name": "ssn", "tags": [{"tagFQN": "PII.NonSensitive"}]},
+                                 {"name": "email", "tags": [{"tagFQN": "PII.NonSensitive"}]}]},
+                ]}
+            return _fake_get(path, params)
+
+        p._get = _two  # type: ignore[method-assign]
+        cols = p.resolve_source(asset).column_classifications["customers"]
+        assert cols["ssn"].tags == ["PII.Sensitive", "PII.NonSensitive"]
+        assert cols["email"].tags == ["PII.NonSensitive"]
+
+    @pytest.mark.parametrize("order", [("Tier.Tier4", "Tier.Tier1"), ("Tier.Tier1", "Tier.Tier4")])
+    def test_same_table_name_keeps_the_more_restrictive_tier(self, order):
+        p = _provider()
+        asset = p.get_asset("pg.shop.public")
+
+        def col(tier):
+            return {"name": "ssn", "tags": [{"tagFQN": tier, "labelType": "Manual"}]}
+
+        def _two(path, params=None):
+            if path == "/tables":
+                return {"data": [{"name": "customers", "columns": [col(order[0])]},
+                                 {"name": "customers", "columns": [col(order[1])]}]}
+            return _fake_get(path, params)
+
+        p._get = _two  # type: ignore[method-assign]
+        cols = p.resolve_source(asset).column_classifications["customers"]
+        assert cols["ssn"].tier == "Tier.Tier1"
 
     def test_no_credentials_in_resolved_classifications(self):
         p = _provider()

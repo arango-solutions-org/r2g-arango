@@ -945,6 +945,9 @@ class TestTheGateHoldsUnderAControlPlane:
             def __init__(self, **kw):
                 pass
 
+            def named_graph_edge_definitions(self, graph_name: str) -> list | None:
+                return None
+
         class Pipeline:
             def __init__(self, **kw):
                 configs.append(kw["config"])

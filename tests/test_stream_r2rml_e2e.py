@@ -255,7 +255,7 @@ def test_a_load_that_does_not_replace_every_collection_whole_is_refused(tmp_path
 
 
 def test_lpg_with_a_table_filter_is_refused_before_anything_is_dropped(tmp_path):
-    # The drop would empty the shared nodes/edges, which orders also writes into.
+    # The run cannot replace the shared nodes collection, which orders also writes into.
     schema = _schema()
     config = ConfigManager.generate_default_config(schema).model_copy(update={"graph_layout": "lpg"})
     sp, cp, rp = _files(tmp_path, schema, config)
@@ -263,7 +263,7 @@ def test_lpg_with_a_table_filter_is_refused_before_anything_is_dropped(tmp_path)
     code, out = _run(["--schema", sp, "--config", cp, "--r2rml", rp, *FULL,
                       "--include-tables", "users"])
     assert code == 1
-    assert "Stream refused" in out and "would empty collections" in out and "orders" in out
+    assert "Stream refused" in out and "cannot replace collections" in out and "orders" in out
     assert _db().colls["nodes"] == {"orders:10": {"_key": "orders:10"}}
 
 
@@ -281,14 +281,19 @@ def test_a_shared_edge_collection_under_a_table_filter_is_refused(tmp_path):
     assert _db().colls["user_activity"] == {"from-payments": {"_key": "from-payments"}}
 
 
-def test_an_unchecked_filtered_lpg_load_strips_the_collection_its_drop_empties(tmp_path):
+def test_an_unchecked_filtered_lpg_load_strips_only_what_it_writes(tmp_path):
+    """users writes the shared nodes, which are kept (orders also writes them) and updated
+    in place, so their fingerprint goes. The run neither writes nor drops edges, whose
+    content and fingerprint stay as they were."""
     schema = _schema()
     config = ConfigManager.generate_default_config(schema).model_copy(update={"graph_layout": "lpg"})
     sp, cp, _ = _files(tmp_path, schema, config)
     _db().colls["_cdf_ingest"] = {n: {"_key": n, "mapping_sha256": "ab" * 32} for n in ("nodes", "edges")}
     code, out = _run(["--schema", sp, "--config", cp, "--drop-collections", "--include-tables", "users"])
     assert code == 0, out
-    assert all("mapping_sha256" not in r for r in _records().values())  # edges too
+    records = _records()
+    assert "mapping_sha256" not in records["nodes"]
+    assert records["edges"]["mapping_sha256"] == "ab" * 32
 
 
 def test_a_node_label_and_an_edge_type_sharing_a_name_withhold_both_records(tmp_path):

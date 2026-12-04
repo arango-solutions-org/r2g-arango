@@ -351,6 +351,33 @@ class TestTransformAll:
         assert result.exit_code == 0
         assert "Transform complete" in result.output
 
+    def test_two_tables_into_one_collection_keep_every_row(self, tmp_path):
+        """The second mapping into a shared target reopened its file for writing and
+        erased the first table's documents (1 of 3 rows), exit 0."""
+        from r2g.config import ConfigManager
+        from r2g.types import CollectionMapping, Column, MappingConfig, Schema, Table
+
+        tables = {
+            n: Table(name=n, columns=[Column(name="id", data_type="integer",
+                                             is_primary_key=True)], primary_key=["id"])
+            for n in ("orders_2024", "orders_2025")
+        }
+        Schema(tables=tables).save_to_file(str(tmp_path / "s.json"))
+        ConfigManager.save_config(MappingConfig(collections={
+            n: CollectionMapping(source_table=n, target_collection="orders") for n in tables
+        }), str(tmp_path / "m.yaml"))
+        dumps = tmp_path / "in"
+        dumps.mkdir()
+        (dumps / "orders_2024.csv").write_text("id\n1\n2\n")
+        (dumps / "orders_2025.csv").write_text("id\n3\n")
+        result = runner.invoke(app, [
+            "transform-all", "-s", str(tmp_path / "s.json"), "-c", str(tmp_path / "m.yaml"),
+            "--input-dir", str(dumps), "--output-dir", str(tmp_path / "out"),
+        ])
+        assert result.exit_code == 0, result.output
+        lines = (tmp_path / "out" / "orders.jsonl").read_text().splitlines()
+        assert sorted(json.loads(x)["_key"] for x in lines) == ["1", "2", "3"]
+
     def test_missing_input_dir_exits_1(self, schema_file, config_file, tmp_path):
         result = runner.invoke(app, [
             "transform-all",

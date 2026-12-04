@@ -51,9 +51,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as current. After the load, each collection that loaded without errors gets a new record:
   `ingested_at` (when loading began) and, where the file covers every write into it,
   `mapping_sha256`. Collections with errors get none, including errors reported under an LPG
-  label or a name an edge type shares. Under a table filter, a checked load whose drop would empty
-  a collection that tables outside the run also write into is refused before anything is written.
-  An unchecked load also removes the fingerprint from a collection its drop only empties (LPG).
+  label or a name an edge type shares. Under a table filter, a checked load that cannot replace a
+  collection whole, because tables outside the run also write into it, is refused before anything
+  is written.
   `--dry-run` runs the check without `--drop-collections`.
   `--r2rml` needs a load that replaces each collection whole (`--drop-collections` with
   `--on-duplicate replace` or `error`, not `--skip-existing`) and is refused with `--since`, which
@@ -64,6 +64,34 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
   `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
   write.
+- `r2g selective-reload --graph-name` names the graph that holds the reloaded collections, so it
+  is dropped (collections kept) before the plan and restored after it; `--pg-schema` names the
+  source schema to reload from.
+
+### Changed
+
+- `stream`, `selective-reload` and `source dump` exit 1 after row, action or table failures, where
+  they printed a success line and exited 0; `stream --r2rml` still records each collection that
+  loaded without errors first. `source dump` reads from the latest snapshot's schema unless
+  `--pg-schema` is given.
+- A selective reload refuses, before any change, a plan that reloads data when no source
+  connection, schema and mapping are given; it used to drop, skip the reload and report no error.
+  It stops at the first failed action, treats row errors as a failed reload, and refuses a rename
+  when the new name already holds documents.
+- A selective reload's refusal names what is missing (the CLI: pass `--pg-conn`), and a graph
+  restored after a failed plan reports how many of its saved edge definitions came back.
+- `catalog resync-classifications` exits 1, with the catalog's error, and keeps the stored
+  classifications when the catalog could not be read for them. `catalog import-source` in that case
+  exits 1 and stores no source; it used to store an empty map, which read every column as public.
+- **Partial runs replace shared collections in place.** A run limited to some tables (a table
+  filter or a selective reload) no longer drops a collection that tables outside the run also
+  write. Its rows are replaced in place only with `--on-duplicate replace`, the default; rows
+  deleted at the source stay until a full load; and in a shared edge collection, an edge whose
+  foreign key changed keeps its old edge beside the new one.
+- **A padded `CHAR(n)` foreign key no longer matches an unpadded key.** Edge endpoints are no
+  longer trimmed (see Fixed), so a padded `CHAR(n)` foreign key that references an unpadded
+  `VARCHAR` key, which used to match after trimming, now gives an edge to no document. Pad or trim
+  the two columns alike in the source.
 
 ### Fixed
 
@@ -71,9 +99,32 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.46.0 changed a function FastAPI 0.165.1 calls on each request, so every request failed with a
   `TypeError`. The `ui` extra now caps `opentelemetry-api` below 1.46. This works around the
   upstream break and will be removed once FastAPI fixes it.
-- **`stream --drop-collections` drops each target collection once, before any job writes.** Two
-  edge definitions sharing one collection each dropped it before, so the second erased the first's
-  edges. With `--skip-existing` the per-job drop stays, so a skipped collection keeps its documents.
+- **Loads no longer lose data while reporting success.**
+  - The generated import script's graph step dropped the graph *with its collections* on every
+    re-run, emptying what it had just loaded. It now drops only the graph definition.
+  - `stream --drop-collections` drops each target collection once, by the first table that writes
+    it, after that table's row count has been read, and only when every table that writes it has
+    a job in the run. A collection shared by two tables, two relationships or every LPG type was
+    emptied by each writer in turn, and a selective reload of one table erased the other tables'
+    rows. A source that fails to read, at the start or partway through, leaves the collections of
+    the tables not yet reached as they were, and a named graph the run dropped is defined again.
+    With `--skip-existing` nothing is dropped.
+  - A selective reload drops the named graph before dropping its collections (ArangoDB refused
+    every such drop) and restores it afterwards, including after a failed plan.
+  - `transform-all` appends when two mappings share a target collection instead of overwriting.
+  - A named graph over an edge collection that several relationships share gets one edge
+    definition with the union of their endpoints, from the streaming load, a selective reload,
+    and the graph step of the generated import scripts (`generate-import`, `generate-csv-import`,
+    the Studio's import preview). Two definitions of one collection made ArangoDB refuse the graph
+    (ERR 1920), so a successful selective reload then failed its rebuild and the script's graph
+    step failed.
+- **Wrong values loaded silently.**
+  - CSV dumps read the table's text columns as text (`00789` stays `00789`, `007` stays `007`).
+  - An edge's endpoint keeps a padded key as the target's `_key` does.
+  - ClickHouse rows keep their values under the right names when a table has a MATERIALIZED or
+    ALIAS column; `LowCardinality(Nullable(…))` columns are nullable.
+- **OpenMetadata classifications.** Every page of a list is read, and two tables of the same name
+  in one database keep both tables' tags and the more restrictive tier.
 
 ## [0.17.0] — 2026-12-03
 
