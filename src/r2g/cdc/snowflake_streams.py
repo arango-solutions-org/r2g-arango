@@ -120,10 +120,16 @@ from r2g.types import MappingConfig, Schema
 
 logger = get_logger(__name__)
 
-#: ``written_by`` on the freshness stamps this listener writes, and the prefix of
-#: its log events; both predate the shared recorder (``r2g.cdc.polled_capture``).
+#: ``written_by`` on the freshness stamps this listener writes.
 WRITTEN_BY = "r2g cdc-start (Snowflake streams)"
+#: Prefix of the shared recorder's and R2RML check's log events for this listener
+#: (``snowflake_cdc_mapping_hashes_settled``, ``snowflake_cdc_mapping_hash_dropped``,
+#: ``snowflake_cdc_mapping_checked``).
 LOG_PREFIX = "snowflake_cdc"
+#: The event a resync logs for a collection it cannot sweep. Its name predates the
+#: shared module and does not follow :data:`LOG_PREFIX`; it is kept so operators'
+#: alerts on it keep working.
+NOT_SWEPT_EVENT = "snowflake_resync_not_swept"
 
 #: Session-scoped table that consumes stream offsets (see module docstring).
 OFFSET_SINK = "R2G_OFFSET_SINK"
@@ -733,12 +739,13 @@ class SnowflakeStreamListener:
         with its reason.
         """
         try:
-            return sweep_owned(self.handler, obj, written, rows_read, log_prefix="snowflake")
+            return sweep_owned(
+                self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
+            )
         except polled_capture.BatchNotAppliedError as err:
             raise BatchNotAppliedError(str(err)) from None
         except ChangeCaptureError as err:
             raise SnowflakeStreamError(str(err)) from None
-
 
     def poll_once(self) -> CycleResult:
         """Consume every stream once, then record watermarks and freshness.
@@ -752,11 +759,11 @@ class SnowflakeStreamListener:
         if self._pending is None:
             self._pending = self.recorder.pending_resyncs(targets)
         result = CycleResult()
-        errors: list[Exception] = []
+        errors: list[ChangeCaptureError] = []
         for t in list(targets):
             try:
                 result.watermarks[t.stream_name] = self._cycle(t)
-            except SnowflakeStreamError as err:
+            except ChangeCaptureError as err:  # SnowflakeStreamError, or a shared class
                 logger.error("snowflake_stream_cycle_failed", stream=t.stream_name, error=str(err))
                 errors.append(err)
         result.collections_stamped = self.recorder.record(self.targets, result.watermarks)
@@ -766,7 +773,8 @@ class SnowflakeStreamListener:
             # nothing else went wrong: the caller retries on it, and must not
             # miss a stream that no retry can read.
             raise next(
-                (e for e in errors if not isinstance(e, BatchNotAppliedError)), errors[0],
+                (e for e in errors if not isinstance(e, polled_capture.BatchNotAppliedError)),
+                errors[0],
             )
         return result
 
@@ -811,9 +819,9 @@ class SnowflakeStreamListener:
                 started = time.monotonic()
                 try:
                     self.poll_once()
-                except BatchNotAppliedError:
+                except polled_capture.BatchNotAppliedError:
                     pass  # logged; retried next cycle (a pending resync included)
-                except SnowflakeStreamError:
+                except ChangeCaptureError:
                     raise  # unreadable without recovery, or a setup fault: stop
                 except Exception as err:
                     logger.error("snowflake_cdc_cycle_error", error=str(err))

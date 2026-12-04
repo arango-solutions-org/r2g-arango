@@ -96,7 +96,6 @@ class CaptureTarget(Protocol):
     def stream_name(self) -> str: ...
 
 
-
 @dataclass
 class StreamWatermark:
     applied_through: datetime
@@ -117,7 +116,6 @@ class CycleResult:
 
     watermarks: dict[str, StreamWatermark] = field(default_factory=dict)
     collections_stamped: dict[str, str] = field(default_factory=dict)
-
 
 
 def iso_utc(ts: datetime) -> str:
@@ -474,12 +472,15 @@ def apply_rows_as_inserts(
 
 def sweep_owned(
     handler: CDCHandler, obj: str, written: dict[str, set[str]], rows_read: int,
-    *, log_prefix: str = "cdc",
+    *, not_swept_event: str = "cdc_resync_not_swept",
 ) -> tuple[int, list[str]]:
     """Delete what *obj* owns but its current rows no longer produce.
 
     *written* and *rows_read* come from :func:`apply_rows_as_inserts`. Returns the
-    number deleted and the collections left unswept, each with its reason.
+    number deleted and the collections left unswept, each with its reason; each
+    unswept collection is also logged as a warning named *not_swept_event* (the
+    whole event name, which the caller chooses: Snowflake keeps
+    ``snowflake_resync_not_swept``).
 
     Raises:
         ChangeCaptureError: rows were read but none mapped to a document, so
@@ -507,7 +508,7 @@ def sweep_owned(
                 f"{scope.collection}: also written by {', '.join(scope.shared_with)}, "
                 "so documents whose rows are gone cannot be told apart"
             )
-            logger.warning(f"{log_prefix}_resync_not_swept", object=obj, reason=reason)
+            logger.warning(not_swept_event, object=obj, reason=reason)
             not_swept.append(reason)
             continue
         if not db.has_collection(scope.collection):

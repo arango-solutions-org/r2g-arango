@@ -2301,8 +2301,9 @@ def cdc_start(
         if r2rml_ref is not None:
             # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
             from r2g.cdc.polled_capture import plan_r2rml
+            from r2g.cdc.snowflake_streams import LOG_PREFIX
 
-            plan_r2rml(schema, mapping, r2rml_ref, log_prefix="snowflake_cdc")
+            plan_r2rml(schema, mapping, r2rml_ref, log_prefix=LOG_PREFIX)
 
         if not is_snowflake:
             # A document keyed by a selected identity (#157) is found for a DELETE only
