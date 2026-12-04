@@ -9,6 +9,50 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A read-only view of a project's exported mapping (#54, PRD P14.19).** `r2g export-csi --project
+  NAME` and `r2g export-r2rml --project NAME` export a catalog project's mapping against the latest
+  snapshot of its source, to the project's directory, each with a receipt of its inputs. They refuse
+  a mapping that names a table or column the snapshot lacks. The Studio's **View exported mapping**
+  shows the tables and columns of the saved CSI and R2RML, their provenance, and whether they are
+  current, through a new read-only `GET /api/projects/{name}/exports`. It never generates an export.
+  Without `--project` both commands behave as before. Not yet: stable column identities (#91).
+  `export-csi --project` takes `--publisher-uri` (#122) and `--allow-collapsed-names` (#141), and
+  its receipt records the normalized publisher URI and the collapsed-names choice
+  (`options.publisher_uri`, `options.allow_collapsed_names`); receipts written without them still
+  read as current. `export-r2rml --csi` (#17) works in path mode only: `export-r2rml --project`
+  refuses `--csi`, so a project's two exports can still name a collided column differently, which
+  the view shows. A project name is validated before the catalog is read, and a catalog entry whose
+  key differs from its project's name is refused, so an export is never written outside the
+  project's own directory.
+  The viewer's R2RML reader ends a Turtle comment at a carriage return as well as a newline, and
+  refuses a raw carriage return inside a string.
+  Catalog snapshots do not keep CSI's bitemporal stamps, so a project export reports them as
+  unavailable.
+  Two source tables mapped to one collection can make the R2RML emitter, which is unchanged, write
+  repeated `<#Subject>` TriplesMap blocks. The structured reader rejects the repeated subject
+  rather than merging the tables, the API reports the export as malformed with an explanation, and
+  the exported Turtle stays available to reviewers. Changing exporter identities or federation
+  output is separate work.
+  The column check covers declared expression sources, pass-through targets and AQL `@column`
+  references. KSQL and Python text is opaque, so a column named only there is not checked.
+
+### Fixed
+
+- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
+  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
+  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
+  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
+  without a view keeps its bytes and fingerprint. No new snapshot format.
+- **`source suggest-keys` and Snowflake views are now documented and tested (PRD P6.10).** The
+  behavior is unchanged since 0.16.0: with `include_views=true`, which is off by default, a
+  recognized view is reported as not evaluated and gets no proposed key, and a table that refers
+  to it gets no suggested relationship, because the view has no key to point at. A reviewed key
+  overlay declaring the view's key and the reference restores both.
+
+## [0.17.0] — 2026-12-03
+
+### Added
+
 - **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
   `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
   hashes the file) and indexes each table's property columns, subject columns and foreign-key
@@ -42,6 +86,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The MCP server opens the catalog the CLI and Studio open.** It read `R2G_CATALOG_DIR` raw, so
+  `~/tenant` created a literal `./~/tenant` directory and an empty or blank value used the working
+  directory: a different, empty catalog with its own `secret.key`. The variable is now trimmed and
+  `~`-expanded, falling back to `~/.r2g`, as everywhere else.
 - **A mapping whose edges would point at no document is refused on every load path (#154, PRD
   P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
   documents are keyed by their primary key in key order (or every column without one). An edge to
@@ -51,16 +99,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the Studio's load, migrate and arangoimport preview), `transform-edges`, `transform-all`,
   `generate-csv-import`, `stream`, `cdc-start`, `kafka-start`, `selective-reload` and the MCP
   server's `start_load`. Point the edge at the target's key, or leave it out.
-- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
-  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
-  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
-  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
-  without a view keeps its bytes and fingerprint. No new snapshot format.
-- **`source suggest-keys` and Snowflake views are now documented and tested (PRD P6.10).** The
-  behavior is unchanged since 0.16.0: with `include_views=true`, which is off by default, a
-  recognized view is reported as not evaluated and gets no proposed key, and a table that refers
-  to it gets no suggested relationship, because the view has no key to point at. A reviewed key
-  overlay declaring the view's key and the reference restores both.
 
 ## [0.16.0] — 2026-12-02
 
@@ -1700,7 +1738,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
