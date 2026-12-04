@@ -15,6 +15,7 @@ import datetime
 import decimal
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 from r2g.connectors.arango_writer import ArangoWriter, ImportBatchError
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from r2g.dlq import DeadLetterQueue
 from r2g.connectors.base import SourceConnector
 from r2g.connectors.session import SourceSession
+from r2g.freshness import strip_fingerprints
 from r2g.log import get_logger
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -55,6 +57,17 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (bytes, bytearray)):
         return value.decode("utf-8", "replace")
     return str(value)
+
+
+@dataclass(frozen=True)
+class PlannedWrite:
+    """One job a stream run executes: a source table into a collection."""
+
+    table: str
+    #: The collection's name in the mapping (``target_collection`` / ``edge_collection``).
+    collection: str
+    #: Where the documents land: the same name, or the shared LPG collection.
+    physical: str
 
 
 class DelegationError(ValueError):
@@ -139,6 +152,11 @@ class StreamingPipeline:
         self.include_tables: set[str] | None = include_tables
         self.exclude_tables: set[str] | None = exclude_tables
         self.skip_existing = skip_existing
+        #: Collections whose mapping fingerprint this run removed before writing.
+        self.fingerprints_cleared: list[str] = []
+        #: True once :meth:`run` has dropped every target collection up front, so the
+        #: per-job drop is skipped.
+        self._dropped_upfront = False
         self.since = since
         self.since_column = since_column
         self.dlq = dlq
@@ -215,7 +233,9 @@ class StreamingPipeline:
             pass
         return False
 
-    def _should_include_table(self, table_name: str) -> bool:
+    def _should_include_table(self, table_name: str, *, ignore_filters: bool = False) -> bool:
+        if ignore_filters:
+            return True
         if self.include_tables is not None and table_name not in self.include_tables:
             return False
         if self.exclude_tables is not None and table_name in self.exclude_tables:
@@ -385,7 +405,7 @@ class StreamingPipeline:
         if not self.dry_run and lpg is None:
             if self._should_skip_collection(w, target):
                 return (target, 0)
-            if self.drop_collections:
+            if self.drop_collections and not self._dropped_upfront:
                 w.drop_collection(target)
             w.ensure_collection(target, edge=False)
 
@@ -483,7 +503,7 @@ class StreamingPipeline:
         if not self.dry_run and lpg is None:
             if self._should_skip_collection(w, edge_name):
                 return (edge_name, 0)
-            if self.drop_collections:
+            if self.drop_collections and not self._dropped_upfront:
                 w.drop_collection(edge_name)
             w.ensure_collection(edge_name, edge=True)
 
@@ -556,9 +576,11 @@ class StreamingPipeline:
 
     # ── Phase orchestration ────────────────────────────────────────
 
-    def _iter_document_jobs(self) -> list[tuple[str, Any]]:
+    def _iter_document_jobs(
+        self, *, log: bool = True, ignore_filters: bool = False,
+    ) -> list[tuple[str, Any]]:
         ordered, cycles = topological_sort_tables(self.schema)
-        if cycles:
+        if cycles and log:
             for cycle in cycles:
                 logger.warning(
                     "circular_fk_dependency",
@@ -572,25 +594,79 @@ class StreamingPipeline:
             if cm is None or cm.collection_type != "document":
                 continue
             if cm.source_table not in self.schema.tables:
-                logger.warning("stream_skip_unknown_table", table=cm.source_table)
+                if log:
+                    logger.warning("stream_skip_unknown_table", table=cm.source_table)
                 continue
-            if not self._should_include_table(cm.source_table):
-                logger.info("stream_skip_filtered_table", table=cm.source_table)
+            if not self._should_include_table(cm.source_table, ignore_filters=ignore_filters):
+                if log:
+                    logger.info("stream_skip_filtered_table", table=cm.source_table)
                 continue
             jobs.append((cm.source_table, cm))
         return jobs
 
-    def _iter_edge_jobs(self) -> list[tuple[Any]]:
+    def _iter_edge_jobs(
+        self, *, log: bool = True, ignore_filters: bool = False,
+    ) -> list[tuple[Any]]:
         jobs: list[tuple[Any]] = []
         for edge_def in self.config.edges:
             if edge_def.from_collection not in self.schema.tables:
-                logger.warning("stream_edge_skip_unknown_table", table=edge_def.from_collection)
+                if log:
+                    logger.warning(
+                        "stream_edge_skip_unknown_table", table=edge_def.from_collection,
+                    )
                 continue
-            if not self._should_include_table(edge_def.from_collection):
-                logger.info("stream_edge_skip_filtered_table", table=edge_def.from_collection)
+            if not self._should_include_table(
+                edge_def.from_collection, ignore_filters=ignore_filters,
+            ):
+                if log:
+                    logger.info(
+                        "stream_edge_skip_filtered_table", table=edge_def.from_collection,
+                    )
                 continue
             jobs.append((edge_def,))
         return jobs
+
+    def collections_touched(self) -> set[str]:
+        """Every physical collection a run writes into or empties.
+
+        The planned writes, plus, under LPG with ``drop_collections``, both shared
+        collections: :meth:`_prepare_lpg_collections` drops them whatever the table
+        filter, so a filtered run can empty one it plans no write to (found in the
+        re-check of #149). A fingerprint must leave every one of them.
+        """
+        touched = {p.physical for p in self.planned_writes()}
+        if self.drop_collections and self._lpg is not None:
+            touched |= {self._lpg.node_collection, self._lpg.edge_collection}
+        return touched
+
+    def planned_writes(self, *, ignore_filters: bool = False) -> list[PlannedWrite]:
+        """What a run of this pipeline writes: one entry per document or edge job.
+
+        The same jobs :meth:`run` executes, in the mapping's names and the
+        physical collections (one shared node and one edge collection under LPG).
+        ``stream --r2rml`` checks these against the R2RML before loading and
+        stamps them after (r2g-arango#144). With ``ignore_filters`` it lists what an
+        unfiltered run would write, so a caller can see which physical collections
+        other tables also write into.
+        """
+        lpg = self._lpg
+        planned = [
+            PlannedWrite(
+                table=table_name,
+                collection=cm.target_collection,
+                physical=lpg.node_collection if lpg is not None else cm.target_collection,
+            )
+            for table_name, cm in self._iter_document_jobs(log=False, ignore_filters=ignore_filters)
+        ]
+        planned.extend(
+            PlannedWrite(
+                table=edge_def.from_collection,
+                collection=edge_def.edge_collection,
+                physical=lpg.edge_collection if lpg is not None else edge_def.edge_collection,
+            )
+            for (edge_def,) in self._iter_edge_jobs(log=False, ignore_filters=ignore_filters)
+        )
+        return planned
 
     def _stream_documents(self, session: SourceSession) -> list[tuple[str, int]]:
         return [
@@ -674,6 +750,13 @@ class StreamingPipeline:
         self.writer.connect()
         if not self.dry_run:
             self._check_delegations()
+            # A load is not checked against an R2RML here (``stream --r2rml`` does its
+            # own check and records): a fingerprint a checked load left on a
+            # collection this run writes must not vouch for it (r2g-arango#144).
+            # Before any write, for every caller: the CLI, the Studio, MCP, reloads.
+            self.fingerprints_cleared = strip_fingerprints(
+                self.writer.db, self.collections_touched(),
+            )
 
         # Drop the existing named graph before any collections: ArangoDB will
         # not drop a collection while it is part of a graph (ERR 1942). The
@@ -686,6 +769,20 @@ class StreamingPipeline:
         # paths below, and provisions the vertex-centric indexes up front.
         if not self.dry_run and self._lpg is not None:
             self._prepare_lpg_collections()
+
+        # Drop each target collection once, before any job writes: two edge
+        # definitions sharing one collection would otherwise each drop it, and
+        # the second would erase the first's edges (found in the review of #149).
+        # The LPG layout already drops its shared pair once, above.
+        # With --skip-existing the per-job drop stays, so a collection that is
+        # skipped keeps its documents (dropping it up front would empty it first).
+        if (
+            not self.dry_run and self.drop_collections and self._lpg is None
+            and not self.skip_existing
+        ):
+            for physical in sorted({p.physical for p in self.planned_writes()}):
+                self.writer.drop_collection(physical)
+            self._dropped_upfront = True
 
         if self.workers > 1:
             doc_results, edge_results = self._run_parallel(graph_name)
@@ -725,4 +822,6 @@ class StreamingPipeline:
             result["errors"] = self.errors
         if self.skipped:
             result["skipped"] = self.skipped
+        if self.fingerprints_cleared:
+            result["fingerprints_cleared"] = self.fingerprints_cleared
         return result
