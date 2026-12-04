@@ -9,6 +9,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A Delta Lake reader for change capture (#145, PRD P6.19).** `r2g.cdc.delta_lake.DeltaRsReader`
+  (new `delta` extra: `deltalake`, `pyarrow`) describes a Delta table, reads a snapshot at a
+  version in batches, and reads a version range of its change data feed in commit order, every
+  removal of a commit (`delete`, `update_preimage`) before its writes (an overwrite deletes and
+  re-inserts a key in one commit). Memory follows the batch size, not the size of a commit. It
+  refuses, with `ChangeFeedUnavailable`, a version written while `delta.enableChangeDataFeed` was
+  off (delta-rs would return the whole contents of the files it rewrote, as deletes and inserts),
+  a range past the latest version, and history removed by `VACUUM` or log cleanup; any other read
+  failure is a `DeltaReadError`. `DeltaTableReader` is the contract a Databricks SQL backend will
+  implement. No loader uses it yet.
 - **A read-only view of a project's exported mapping (#54, PRD P14.19).** `r2g export-csi --project
   NAME` and `r2g export-r2rml --project NAME` export a catalog project's mapping against the latest
   snapshot of its source, to the project's directory, each with a receipt of its inputs. They refuse
