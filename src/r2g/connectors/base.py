@@ -35,8 +35,10 @@ What stays **local to r2g** (and why):
 
 from __future__ import annotations
 
+import csv
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 # Source-agnostic helpers are shared with RSA (byte-identical; verified by the
 # connector test suite). Re-exported here so the historical
@@ -97,6 +99,48 @@ def quote_backtick(name: str) -> str:
     is escaped first; otherwise a name ending in ``\\`` would escape the closing quote.
     """
     return "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`"
+
+
+def execute_since(
+    cur: Any,
+    select_from: str,
+    quote: Callable[[str], str],
+    since_column: str | None,
+    since_value: str | None,
+) -> None:
+    """Run ``select_from``, keeping only rows whose ``since_column`` is at least ``since_value``.
+
+    With no column or no value the query runs unfiltered and without parameters, as before.
+    """
+    if since_column and since_value is not None:
+        cur.execute(f"{select_from} WHERE {quote(since_column)} >= %s", (since_value,))  # noqa: S608
+    else:
+        cur.execute(select_from)
+
+
+def fetch_in_batches(cur: Any, size: int) -> Iterator[Any]:
+    """Yield a cursor's rows, fetched ``size`` at a time (at least one)."""
+    size = max(1, size)
+    while rows := cur.fetchmany(size):
+        yield from rows
+
+
+def write_rows_csv(out_path: Path, columns: list[str], rows: Iterable[Any], *, header: bool = True) -> int:
+    """Write ``rows`` to ``out_path`` as CSV and return how many were written.
+
+    NULL becomes an empty field and lines end in ``\\n``; the parent directory is created.
+    """
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    with out_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        if header:
+            writer.writerow(columns)
+        for row in rows:
+            writer.writerow(["" if v is None else v for v in row])
+            total += 1
+    return total
 
 
 def table_output_file(out_dir: Path, table: str, suffix: str = ".csv") -> Path:

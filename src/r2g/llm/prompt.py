@@ -80,10 +80,6 @@ def _neutralize(text: str) -> str:
     return text.replace(_FENCE, "").replace(_FENCE_END, "").replace("```", "ʼʼʼ")
 
 
-def _redacted(level: str, threshold: str) -> bool:
-    return exceeds_threshold(level, threshold)
-
-
 # Max sample values rendered per column, and max characters per value, when
 # opt-in sampling is enabled. Kept tiny: the goal is a disambiguating hint
 # (e.g. enum-like values), not a data dump.
@@ -148,7 +144,7 @@ def build_schema_digest(
         lines.append("  COLUMNS:")
         for col in table.columns:
             level = tier_of(col.classification)
-            if _redacted(level, redaction_threshold):
+            if exceeds_threshold(level, redaction_threshold):
                 # Redacted columns are name-only and NEVER sampled.
                 lines.append(f"    - {_neutralize(col.name)} : [redacted: {level}]")
                 continue

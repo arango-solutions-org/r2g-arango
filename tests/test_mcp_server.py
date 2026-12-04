@@ -530,3 +530,32 @@ class TestSafeError:
             raw = resource_targets()
         data = json.loads(raw)
         assert data == []
+
+
+class TestCatalogDirectory:
+    """The MCP server opens the catalog the CLI and Studio open, from the same R2G_CATALOG_DIR."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        ("env", "expected"),
+        [("~/tenant", "home/tenant"), ("  ~/tenant  ", "home/tenant"), ("", "home/.r2g"), ("   ", "home/.r2g")],
+    )
+    def test_env_dir_is_trimmed_and_expanded(self, home, monkeypatch, env, expected):
+        from r2g.catalog import default_catalog_dir
+        from r2g.mcp_server import _get_catalog
+
+        monkeypatch.setenv("R2G_CATALOG_DIR", env)
+        catalog = _get_catalog()
+        assert catalog._dir == home / expected == default_catalog_dir()
+        assert not (home / "~").exists()
+
+    def test_unset_falls_back_to_home(self, home, monkeypatch):
+        from r2g.mcp_server import _get_catalog
+
+        monkeypatch.delenv("R2G_CATALOG_DIR", raising=False)
+        assert _get_catalog()._dir == home / "home" / ".r2g"

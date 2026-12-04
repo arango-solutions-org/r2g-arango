@@ -9,6 +9,59 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A read-only view of a project's exported mapping (#54, PRD P14.19).** `r2g export-csi --project
+  NAME` and `r2g export-r2rml --project NAME` export a catalog project's mapping against the latest
+  snapshot of its source, to the project's directory, each with a receipt of its inputs. They refuse
+  a mapping that names a table or column the snapshot lacks. The Studio's **View exported mapping**
+  shows the tables and columns of the saved CSI and R2RML, their provenance, and whether they are
+  current, through a new read-only `GET /api/projects/{name}/exports`. It never generates an export.
+  Without `--project` both commands behave as before. Not yet: stable column identities (#91).
+  `export-csi --project` takes `--publisher-uri` (#122) and `--allow-collapsed-names` (#141), and
+  its receipt records the normalized publisher URI and the collapsed-names choice
+  (`options.publisher_uri`, `options.allow_collapsed_names`); receipts written without them still
+  read as current. `export-r2rml --csi` (#17) works in path mode only: `export-r2rml --project`
+  refuses `--csi`, so a project's two exports can still name a collided column differently, which
+  the view shows. A project name is validated before the catalog is read, and a catalog entry whose
+  key differs from its project's name is refused, so an export is never written outside the
+  project's own directory.
+  The viewer's R2RML reader ends a Turtle comment at a carriage return as well as a newline, and
+  refuses a raw carriage return inside a string.
+  Catalog snapshots do not keep CSI's bitemporal stamps, so a project export reports them as
+  unavailable.
+  Two source tables mapped to one collection can make the R2RML emitter, which is unchanged, write
+  repeated `<#Subject>` TriplesMap blocks. The structured reader rejects the repeated subject
+  rather than merging the tables, the API reports the export as malformed with an explanation, and
+  the exported Turtle stays available to reviewers. Changing exporter identities or federation
+  output is separate work.
+  The column check covers declared expression sources, pass-through targets and AQL `@column`
+  references. KSQL and Python text is opaque, so a column named only there is not checked.
+- **`r2g stream --r2rml FILE` records which mapping loaded the copy, and when (#144, PRD P6.18).**
+  The run is checked against the R2RML before anything is written. The `_cdf_ingest` record of each
+  collection it will load is deleted first, so a reload in progress or a failed one is never read
+  as current. After the load, each collection that loaded without errors gets a new record:
+  `ingested_at` (when loading began) and, where the file covers every write into it,
+  `mapping_sha256`. Collections with errors get none, including errors reported under an LPG
+  label, and under a table filter so do collections that tables outside the run also write into.
+  `--r2rml` needs a load that replaces each collection whole (`--drop-collections` with
+  `--on-duplicate replace` or `error`, not `--skip-existing`) and is refused with `--since`, which
+  does not apply deletes. Without `--r2rml`, `stream` writes no records, but
+  `StreamingPipeline.run` now removes `mapping_sha256` from the record of every collection a load
+  will write, before writing, for every caller (the CLI, the Studio's load, MCP's `start_load`, a
+  selective reload): an unchecked load must not keep a checked load's fingerprint.
+- `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
+  `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
+  write.
+
+### Fixed
+
+- **`stream --drop-collections` drops each target collection once, before any job writes.** Two
+  edge definitions sharing one collection each dropped it before, so the second erased the first's
+  edges.
+
+## [0.17.0] — 2026-12-03
+
+### Added
+
 - **Reading the R2RML a load runs under, and checking it covers the load (#144, PRD P6.18).**
   `r2g.mapping_provenance.read_r2rml` reads an R2RML file, hashes its bytes (SHA-256, as a consumer
   hashes the file) and indexes each table's property columns, subject columns and foreign-key
@@ -37,29 +90,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migrate alike), which are never checked against an R2RML, remove the fingerprint from every
   collection they can write before writing.
   `--r2rml` is refused with a PostgreSQL source, which writes no record, and with `--temporal`.
-- **`r2g stream --r2rml FILE` records which mapping loaded the copy, and when (#144, PRD P6.18).**
-  The run is checked against the R2RML before anything is written. The `_cdf_ingest` record of each
-  collection it will load is deleted first, so a reload in progress or a failed one is never read
-  as current. After the load, each collection that loaded without errors gets a new record:
-  `ingested_at` (when loading began) and, where the file covers every write into it,
-  `mapping_sha256`. Collections with errors get none, including errors reported under an LPG
-  label, and under a table filter so do collections that tables outside the run also write into.
-  `--r2rml` needs a load that replaces each collection whole (`--drop-collections` with
-  `--on-duplicate replace` or `error`, not `--skip-existing`) and is refused with `--since`, which
-  does not apply deletes. Without `--r2rml`, `stream` writes no records, but
-  `StreamingPipeline.run` now removes `mapping_sha256` from the record of every collection a load
-  will write, before writing, for every caller (the CLI, the Studio's load, MCP's `start_load`, a
-  selective reload): an unchecked load must not keep a checked load's fingerprint.
-- **`stream --drop-collections` drops each target collection once, before any job writes.** Two
-  edge definitions sharing one collection each dropped it before, so the second erased the first's
-  edges.
-- `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
-  `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
-  write.
+  `r2g stream --r2rml` follows.
 - `rdflib` is now a runtime dependency (`>=7.0,<8.0`), for the reader above.
 
 ### Fixed
 
+- **The MCP server opens the catalog the CLI and Studio open.** It read `R2G_CATALOG_DIR` raw, so
+  `~/tenant` created a literal `./~/tenant` directory and an empty or blank value used the working
+  directory: a different, empty catalog with its own `secret.key`. The variable is now trimmed and
+  `~`-expanded, falling back to `~/.r2g`, as everywhere else.
 - **A mapping whose edges would point at no document is refused on every load path (#154, PRD
   P1.5).** An edge's `_to` is built from the child row's foreign-key values, and its target's
   documents are keyed by their primary key in key order (or every column without one). An edge to
@@ -1708,7 +1747,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
