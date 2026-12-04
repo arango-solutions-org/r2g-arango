@@ -366,7 +366,35 @@ class TestSelectiveReloader:
         assert report.actions_executed[-1]["action"] == "restore_graph"
         # It said "restored" while leaving a definition out (review of #158, minor 7).
         assert "restored 1 of 2 edge definitions" in report.actions_executed[-1]["reason"]
-        assert "left out, a collection is gone: e)" in report.actions_executed[-1]["reason"]
+        assert "(a collection is gone; left out: e)" in report.actions_executed[-1]["reason"]
+
+    def test_a_restored_definition_with_fewer_endpoints_is_trimmed_not_left_out(self):
+        """A definition restored without its missing endpoint was also listed as left out:
+        "restored 2 of 2 ... left out: e" (audit of #158)."""
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.named_graph_edge_definitions.return_value = [
+            {"edge_collection": "e", "from_vertex_collections": ["a", "gone"],
+             "to_vertex_collections": ["a"]},
+            {"edge_collection": "e2", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+        ]
+        writer.db.aql.execute.side_effect = RuntimeError("bad query")
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+            ReloadAction(action_type="aql_update", collection="a", reason="r", aql_query="Q"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, graph_name="g").execute()
+
+        writer.create_named_graph.assert_called_once_with("g", [
+            {"edge_collection": "e", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+            {"edge_collection": "e2", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+        ])
+        reason = report.actions_executed[-1]["reason"]
+        assert "restored 2 of 2 edge definitions" in reason
+        assert reason.endswith("(a collection is gone; trimmed: e)")
 
     def test_a_failed_rebuild_lands_in_the_report(self):
         """The rebuild ran outside the error handling, so its exception escaped execute()."""

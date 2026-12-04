@@ -169,21 +169,24 @@ class SelectiveReloader:
         """Put back the graph a failed plan dropped, over the collections that still exist
         (creating a graph creates its missing collections, which would leave empty ones)."""
         has = self.writer.db.has_collection
-        defs = []
+        defs, left_out, trimmed = [], [], []
         for d in saved:
-            ends = {
-                k: [c for c in d[k] if has(c)]
-                for k in ("from_vertex_collections", "to_vertex_collections")
-            }
+            keys = ("from_vertex_collections", "to_vertex_collections")
+            ends = {k: [c for c in d[k] if has(c)] for k in keys}
             if has(d["edge_collection"]) and all(ends.values()):
                 defs.append({"edge_collection": d["edge_collection"], **ends})
-        left_out = [d["edge_collection"] for d in saved if d not in defs]
+                if any(len(ends[k]) < len(d[k]) for k in keys):
+                    trimmed.append(d["edge_collection"])
+            else:
+                left_out.append(d["edge_collection"])
         reason = (
             f"the plan did not finish; restored {len(defs)} of {len(saved)} edge definitions "
             "of the graph it dropped"
         )
-        if left_out:
-            reason += f" (left out, a collection is gone: {', '.join(left_out)})"
+        gone = [f"left out: {', '.join(left_out)}"] if left_out else []
+        gone += [f"trimmed: {', '.join(trimmed)}"] if trimmed else []
+        if gone:
+            reason += f" (a collection is gone; {'; '.join(gone)})"
         try:
             self.writer.create_named_graph(graph, defs)
             report.actions_executed.append({
