@@ -171,6 +171,22 @@ class TestForJoinTable:
         assert "_to" in result
         assert "_key" in result
 
+    def test_join_table_endpoints_keep_a_padded_key(self):
+        """Both endpoints keep a padded fixed-width value (``"US "``) as the targets' _key does;
+        trimming either one points the edge at no document (review of #158, minor 2)."""
+        from r2g.keys import row_key
+
+        join_table, mapping, schema = self._join_setup()
+        edge = EdgeTransformer.for_join_table(join_table, mapping, schema).transform_row(
+            {"student_id": "US ", "course_id": " 7"}
+        )
+        padded = Table(name="t", columns=[Column(name="id", data_type="character(3)",
+                                                 is_primary_key=True)], primary_key=["id"])
+        assert edge is not None
+        # The endpoints are ordered by foreign table: courses, then students.
+        assert edge["_from"] == "courses/" + row_key(padded, {"id": " 7"}, "_")
+        assert edge["_to"] == "students/" + row_key(padded, {"id": "US "}, "_")
+
     def test_join_table_from_to_collections(self):
         join_table, mapping, schema = self._join_setup()
         transformer = EdgeTransformer.for_join_table(join_table, mapping, schema)
