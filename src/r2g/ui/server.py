@@ -54,7 +54,7 @@ from r2g.ontology_import import (
     load_normalized_ontology,
     remove_ontology_bundle,
 )
-from r2g.security import LOOPBACK_HOSTS
+from r2g.security import LOOPBACK_HOSTS, resolve_env_ref
 from r2g.security import redact_source_dump as _redact_source
 from r2g.security import redact_target_dump as _redact_target
 from r2g.streaming.pipeline import StreamingPipeline
@@ -70,17 +70,6 @@ def _safe_detail(exc: Exception) -> str:
     from r2g.security import scrub_dsn_credentials
 
     return scrub_dsn_credentials(str(exc))
-
-
-def _resolve_env_ref(value: str) -> str:
-    """Resolve a ``$ENV_VAR`` reference to its environment value (else unchanged).
-
-    Same convention as source connection strings, so an API key can be passed as
-    ``$OPENAI_API_KEY`` and stay out of request logs / persisted state.
-    """
-    if value and value.startswith("$"):
-        return os.environ.get(value[1:], value)
-    return value
 
 
 # The environment variables a suggestion request may name as its API key. Any other
@@ -1009,8 +998,9 @@ def create_app(
         from r2g.connectors.base import normalize_source_type
         from r2g.fk_inference import (
             InferenceOptions,
-            create_value_sampler,
+            closing_samplers,
             infer_foreign_keys,
+            source_value_sampler,
         )
 
         source = catalog.get_source(name)
@@ -1034,13 +1024,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = create_value_sampler(
-                    source.source_type,
-                    source.connection_string,
-                    pg_schema=snap.pg_schema,
-                    source_params=source.source_params,
-                    limit=req.sample_limit,
-                )
+                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
@@ -1051,15 +1035,12 @@ def create_app(
             except Exception as err:  # noqa: BLE001
                 logger.warning("fk_infer_sampler_init_failed", error=str(err))
 
-        try:
+        with closing_samplers(sampler):
             candidates = infer_foreign_keys(
                 snap.schema_data,
                 options=opts,
                 sampler=sampler,
             )
-        finally:
-            if sampler is not None:
-                sampler.close()
 
         return {
             "source": name,
@@ -1081,7 +1062,7 @@ def create_app(
 
         Candidates are proposals — nothing is written to any mapping here.
         """
-        from r2g.fk_inference import create_value_sampler
+        from r2g.fk_inference import closing_samplers, source_value_sampler
         from r2g.xsk import SharedKeyOptions, infer_shared_keys
 
         req = body or InferSharedKeysRequest()
@@ -1128,13 +1109,7 @@ def create_app(
                     )
                     continue
                 try:
-                    sampler = create_value_sampler(
-                        source.source_type,
-                        source.connection_string,
-                        pg_schema=snap.pg_schema,
-                        source_params=source.source_params,
-                        limit=req.sample_limit,
-                    )
+                    sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
                 except Exception as err:  # noqa: BLE001
                     logger.warning(
                         "xsk_sampler_init_failed", source=source_name, error=str(err)
@@ -1154,15 +1129,8 @@ def create_app(
             sample_overlap=req.sample,
             sample_limit=req.sample_limit,
         )
-        try:
+        with closing_samplers(*samplers.values()):
             result = infer_shared_keys(schemas, options=opts, samplers=samplers)
-        finally:
-            for sampler in samplers.values():
-                if sampler is not None:
-                    try:
-                        sampler.close()
-                    except Exception:  # noqa: BLE001
-                        pass
 
         payload = result.model_dump()
         payload["skipped"] = skipped
@@ -1180,7 +1148,7 @@ def create_app(
         """
         from r2g.connectors.base import normalize_source_type
         from r2g.denorm import AnalyzeOptions, analyze_denormalization, with_hints
-        from r2g.fk_inference import create_value_sampler
+        from r2g.fk_inference import closing_samplers, source_value_sampler
 
         source = catalog.get_source(name)
         if source is None:
@@ -1198,13 +1166,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = create_value_sampler(
-                    source.source_type,
-                    source.connection_string,
-                    pg_schema=snap.pg_schema,
-                    source_params=source.source_params,
-                    limit=req.sample_limit,
-                )
+                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
@@ -1221,11 +1183,8 @@ def create_app(
             min_confidence=req.min_confidence,
             no_sample_columns=frozenset(req.no_sample_columns),
         )
-        try:
+        with closing_samplers(sampler):
             findings = analyze_denormalization(snap.schema_data, options=opts, sampler=sampler)
-        finally:
-            if sampler is not None and hasattr(sampler, "close"):
-                sampler.close()
 
         return {
             "source": name,
@@ -2298,7 +2257,7 @@ def create_app(
                     "The server's API key is sent only to the provider's own address "
                     "(or the server's $OPENAI_BASE_URL); with base_url, pass the key "
                     "itself"))
-            return _resolve_env_ref(key) if key and named else key
+            return resolve_env_ref(key) if key and named else key
         if body.api_key and body.api_key.startswith("$"):
             raise HTTPException(status_code=403, detail=(
                 "Not available under the control plane: an API key may not name the "
@@ -2346,7 +2305,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Unknown engine '{body.engine}'")
 
         if engine_norm == "rsa":
-            from r2g.rsa_ontology import propose_ontology_from_schema
+            from r2g.rsa_ontology import propose_ontology_from_schema, rsa_provenance
 
             resolved_key = _suggestion_key(body)
             rsa_provider = body.provider if body.refine else None
@@ -2367,23 +2326,11 @@ def create_app(
                 proposal, snap.schema_data, source_schema=current.source_schema
             )
             plan = diff_mappings(current, new_config, snap.schema_data)
-            provenance = {
-                "engine": "relational-schema-analyzer",
-                "refined": bool(body.refine),
-                "provider": body.provider if body.refine else None,
-                "model": (body.model or "(provider default)") if body.refine else None,
-                "domain_hint": body.domain,
-                "table_count": len(snap.schema_data.tables),
-                "analyzer_confidence": rsa_meta.get("confidence"),
-                "detected_patterns": rsa_meta.get("detectedPatterns"),
-                "review_required": rsa_meta.get("reviewRequired"),
-                "physical_schema_fingerprint": rsa_meta.get("physicalSchemaFingerprint"),
-                "llm_refinement": rsa_meta.get("llm"),
-                "proposed_collections": len(proposal.collections),
-                "proposed_edges": len(proposal.edges),
-                "proposed_renames": len(proposal.renames),
-                "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-            }
+            provenance = rsa_provenance(
+                proposal, rsa_meta, table_count=len(snap.schema_data.tables),
+                refine=body.refine, provider=body.provider, model=body.model,
+                domain=body.domain,
+            )
             return {
                 "project": name,
                 "proposal": proposal.model_dump(),
@@ -2400,6 +2347,7 @@ def create_app(
         samples: dict = {}
         grounding = ""
         if body.sample or body.ground:
+            from r2g.fk_inference import closing_samplers
             from r2g.llm.grounding import build_grounding
             from r2g.llm.sampling import build_sampler_for_source, collect_samples
 
@@ -2409,7 +2357,7 @@ def create_app(
                 if source is not None
                 else None
             )
-            try:
+            with closing_samplers(sampler):
                 if body.sample and sampler is not None:
                     samples = collect_samples(
                         sampler,
@@ -2418,11 +2366,6 @@ def create_app(
                     )
                 if body.ground:
                     grounding = build_grounding(snap.schema_data, sampler=sampler)
-            finally:
-                if sampler is not None:
-                    close = getattr(sampler, "close", None)
-                    if callable(close):
-                        close()
 
         try:
             digest = build_schema_digest(

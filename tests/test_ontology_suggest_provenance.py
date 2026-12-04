@@ -180,3 +180,13 @@ def test_cli_api_key_env_reference_reaches_the_analyzer(catalog_dir, analyzer, m
     result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
     assert analyzer["api_key"] == sent
+
+
+def test_rsa_provenance_without_analyzer_metadata_records_none():
+    from r2g.rsa_ontology import rsa_provenance
+
+    provenance = rsa_provenance(OntologyProposal(), None, table_count=0, refine=False,
+                                provider="openai", model=None, domain="")
+    assert provenance["analyzer_confidence"] is None
+    assert provenance["llm_refinement"] is None
+    assert provenance["provider"] is None and provenance["model"] is None

@@ -215,6 +215,19 @@ def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> R
     return RuntimeError(f"{what}: {type(err).__name__}: {redact(str(err), secrets)}")
 
 
+def resolve_env_ref(value: str) -> str:
+    """Resolve a ``$ENV_VAR`` reference to its environment value (else unchanged).
+
+    A leading ``$`` means "read this from the environment" (the convention source
+    connection strings use), so a catalog token or an API key can stay out of the
+    catalog, request logs and persisted state. A plain value, or a reference to an
+    unset variable, is returned as written.
+    """
+    if value and value.startswith("$"):
+        return os.environ.get(value[1:], value)
+    return value
+
+
 def redact_source_dump(dump: dict) -> dict:
     """Return a copy of a serialized ``SourceConfig`` with its DSN masked."""
     out = dict(dump)
