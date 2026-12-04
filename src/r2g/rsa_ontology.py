@@ -43,6 +43,7 @@ Mechanical mapping (bundle → proposal):
 
 from __future__ import annotations
 
+import datetime as _dt
 from typing import Any
 
 from r2g.llm.base import (
@@ -246,3 +247,38 @@ def propose_ontology_from_schema(
     proposal = bundle_to_proposal(bundle)
     metadata = bundle.get("metadata") or {}
     return proposal, metadata
+
+
+def rsa_provenance(
+    proposal: OntologyProposal,
+    metadata: Any,
+    *,
+    table_count: int,
+    refine: bool,
+    provider: str | None,
+    model: str | None,
+    domain: str,
+) -> dict[str, Any]:
+    """The provenance an ``--engine rsa`` suggestion records, for the CLI and the Studio.
+
+    ``metadata`` is :func:`propose_ontology_from_schema`'s second value; the provider and
+    model are recorded only when ``refine`` asked for an LLM refinement.
+    """
+    meta = metadata if isinstance(metadata, dict) else {}
+    return {
+        "engine": "relational-schema-analyzer",
+        "refined": bool(refine),
+        "provider": provider if refine else None,
+        "model": (model or "(provider default)") if refine else None,
+        "domain_hint": domain,
+        "table_count": table_count,
+        "analyzer_confidence": meta.get("confidence"),
+        "detected_patterns": meta.get("detectedPatterns"),
+        "review_required": meta.get("reviewRequired"),
+        "physical_schema_fingerprint": meta.get("physicalSchemaFingerprint"),
+        "llm_refinement": meta.get("llm"),
+        "proposed_collections": len(proposal.collections),
+        "proposed_edges": len(proposal.edges),
+        "proposed_renames": len(proposal.renames),
+        "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
