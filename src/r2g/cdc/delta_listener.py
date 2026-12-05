@@ -17,15 +17,23 @@ Each poll cycle, per table:
 4. **Later cycles**: read the feed from the cursor + 1 to the latest version. Within a
    version, ``delete`` and ``update_preimage`` rows remove their key and then
    ``update_postimage`` and ``insert`` rows are written (the reader yields every
-   removal of a version before its writes). The cursor is saved after each version is
-   applied, so a failure replays at most the version it stopped in; with the default
-   ``source_wins`` policy a replay is harmless.
+   removal of a version before its writes). A version is known to be complete when
+   the next version's first changes arrive or the range ends, and the cursor is saved
+   then, so a failed write replays only the version it stopped in, and a failed read
+   also the version before it (the read may have stopped inside that version); with
+   the default ``source_wins`` policy a replay is harmless.
 5. When the feed cannot serve the range (history vacuumed or its log cleaned up, a
-   version written with the feed off, a cursor ahead of a recreated table), the table
-   is resynced as in 3, unless ``recover`` is off.
+   version written with the feed off) or the table was recreated (its Delta table id
+   changed, or the cursor is ahead of its latest version), the table is resynced as
+   in 3, unless ``recover`` is off.
 
-The cursor lives in the table's state document in ``_r2g_cdc_streams``
-(``cursor_version``), named by the table's location; freshness stamps go to
+A table that fails does not hold back the others: they are applied and stamped, and
+the failure is raised after the cycle. A table that cannot be read, or has gone
+missing since discovery, is read again next cycle.
+
+The cursor and the table's id live in the table's state document in
+``_r2g_cdc_streams`` (``cursor_version``, ``table_id``), named by the table's
+location; freshness stamps go to
 ``_cdf_ingest`` exactly as Snowflake change capture writes them
 (:class:`~r2g.cdc.polled_capture.FreshnessRecorder`).
 
@@ -78,6 +86,8 @@ KIND_DELTA_TABLE = "DELTA TABLE"
 BASIS_READER_CLOCK = "reader_clock_before_listing"
 #: The state-document field holding the last version applied.
 CURSOR_FIELD = "cursor_version"
+#: The state-document field holding the Delta table id the cursor belongs to.
+TABLE_ID_FIELD = "table_id"
 WRITTEN_BY = "r2g cdc-start (Delta Lake)"
 LOG_PREFIX = "delta_cdc"
 #: Logged for each collection a resync leaves unswept (shared with another table).
@@ -159,6 +169,21 @@ def changes_to_events(changes: Iterable[DeltaChange], table: str) -> list[Change
     return removals + writes
 
 
+def _position(version: int, info: DeltaTableInfo) -> dict[str, Any]:
+    """A table's saved position: the version applied, and the table it belongs to."""
+    return {CURSOR_FIELD: version, TABLE_ID_FIELD: info.table_id}
+
+
+def _raise_order(err: Exception) -> int:
+    """Which of a cycle's table errors :meth:`DeltaLakeListener.poll_once` raises:
+    the lowest; ties go to the first table."""
+    if isinstance(err, BatchNotAppliedError):
+        return 2
+    if isinstance(err, ChangeCaptureError):
+        return 0
+    return 1
+
+
 class DeltaLakeListener:
     """Keeps an ArangoDB copy current from Delta tables (see module docstring).
 
@@ -192,7 +217,6 @@ class DeltaLakeListener:
         self.schema = schema
         self.mapping = mapping
         self.reader: DeltaTableReader = reader or DeltaRsReader(storage_options)
-        self.poll_interval = poll_interval
         self.batch_size = max(1, batch_size)
         self.recover = recover
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -214,6 +238,15 @@ class DeltaLakeListener:
             poll_interval=poll_interval, log_prefix=LOG_PREFIX,
             retry=(BatchNotAppliedError,),
         )
+
+    @property
+    def poll_interval(self) -> float:
+        """Seconds between cycle starts; a change takes effect from the next cycle."""
+        return self._loop.poll_interval
+
+    @poll_interval.setter
+    def poll_interval(self, seconds: float) -> None:
+        self._loop.poll_interval = seconds
 
     def close(self) -> None:
         self.reader.close()
@@ -245,16 +278,24 @@ class DeltaLakeListener:
             )
         targets = [DeltaTarget(obj, table_location(self.root, obj)) for obj in self.objects]
         for t in targets:
-            self._describe(t)
+            self._describe(t, discovering=True)
         self.targets = targets
         return targets
 
-    def _describe(self, target: DeltaTarget) -> DeltaTableInfo:
+    def _describe(self, target: DeltaTarget, *, discovering: bool = False) -> DeltaTableInfo:
+        """The table's latest version; a missing table is refused at discovery and,
+        once discovered, read again next cycle (it may be between a drop and a
+        rewrite)."""
         try:
             info = self.reader.describe(target.location)
         except DeltaTableMissing as err:
-            raise DeltaCaptureError(
-                f"{target.source_object}: no Delta table at {target.location} ({err})"
+            if discovering:
+                raise DeltaCaptureError(
+                    f"{target.source_object}: no Delta table at {target.location} ({err})"
+                ) from None
+            raise TableReadFailed(
+                f"{target.source_object}: the Delta table at {target.location} is gone; "
+                f"nothing was applied and it is looked for again next cycle. {err}"
             ) from None
         except DeltaReadError as err:
             raise TableReadFailed(
@@ -275,28 +316,28 @@ class DeltaLakeListener:
     def poll_once(self) -> CycleResult:
         """Bring every table up to its latest version, then record watermarks and stamps.
 
-        A table that fails does not stop the others; its collections keep their
-        previous stamp. The error raised afterwards is one that needs an operator
-        when there is one, else a failure the next cycle retries.
+        A table that fails, with any error, does not stop the others; its collections
+        keep their previous stamp. Raised afterwards, in this order of preference: an
+        error that needs an operator (a :class:`ChangeCaptureError` the next cycle
+        cannot clear), then an unexpected error (the loop logs it and reconnects),
+        then a failure the next cycle retries.
         """
         targets = self.targets or self.discover()
         self.recorder.settle_mapping_hashes()  # before any table is read
         result = CycleResult()
-        errors: list[ChangeCaptureError] = []
+        errors: list[Exception] = []
         for t in targets:
             try:
                 result.watermarks[t.stream_name] = self._cycle(t)
-            except ChangeCaptureError as err:
+            except Exception as err:  # noqa: BLE001 - one table must not stop the others
                 logger.error(
                     "delta_cdc_table_cycle_failed", table=t.source_object,
-                    location=t.location, error=str(err),
+                    location=t.location, error=str(err), error_type=type(err).__name__,
                 )
                 errors.append(err)
         result.collections_stamped = self.recorder.record(targets, result.watermarks)
         if errors:
-            raise next(
-                (e for e in errors if not isinstance(e, BatchNotAppliedError)), errors[0],
-            )
+            raise min(errors, key=_raise_order)
         return result
 
     def _cycle(self, target: DeltaTarget) -> StreamWatermark:
@@ -314,6 +355,13 @@ class DeltaLakeListener:
                 f"{target.source_object}: its state document holds {CURSOR_FIELD}="
                 f"{cursor!r}, not a version number."
             )
+        stored_id = state.get(TABLE_ID_FIELD)
+        if stored_id and info.table_id and stored_id != info.table_id:
+            return self._lost(
+                target, info, through,
+                f"the table was recreated: its Delta table id is {info.table_id}, "
+                f"not {stored_id}, the one version {cursor} belongs to",
+            )
         if cursor > info.version:
             return self._lost(
                 target, info, through,
@@ -322,22 +370,26 @@ class DeltaLakeListener:
             )
         if cursor < info.version:
             try:
-                events, rows = self._apply_versions(target, cursor, info.version)
+                events, rows = self._apply_versions(target, cursor, info)
             except ChangeFeedUnavailable as err:
                 return self._lost(target, info, through, str(err))
         else:
             events = rows = 0
         return StreamWatermark(
             through, BASIS_READER_CLOCK, events=events, rows_read=rows,
-            position={CURSOR_FIELD: info.version},
+            position=_position(info.version, info),
         )
 
-    def _apply_versions(self, target: DeltaTarget, cursor: int, latest: int) -> tuple[int, int]:
-        """Apply versions ``cursor + 1 .. latest``, saving the cursor after each one.
+    def _apply_versions(
+        self, target: DeltaTarget, cursor: int, info: DeltaTableInfo,
+    ) -> tuple[int, int]:
+        """Apply versions ``cursor + 1 .. info.version``, saving the cursor once each
+        one is known to be complete.
 
         Returns the events applied and the feed rows read.
         """
         obj = target.source_object
+        latest = info.version
         saved = cursor
         events = rows = 0
         batches = self.reader.read_changes(
@@ -361,7 +413,7 @@ class DeltaLakeListener:
             if version - 1 > saved:
                 # Every version below this one is applied (a version with no row
                 # changes, such as OPTIMIZE, yields no batch at all).
-                self._save_cursor(target, version - 1)
+                self._save_cursor(target, version - 1, info)
                 saved = version - 1
             failed_before = self.handler.stats.deltas_failed
             for event in changes_to_events(batch, obj):
@@ -375,15 +427,15 @@ class DeltaLakeListener:
                     f"cursor stays at version {saved} and they are read again next cycle."
                 )
         if latest > saved:
-            self._save_cursor(target, latest)
+            self._save_cursor(target, latest, info)
         logger.info(
             "delta_cdc_versions_applied", table=obj, location=target.location,
             first=cursor + 1, last=latest, rows=rows,
         )
         return events, rows
 
-    def _save_cursor(self, target: DeltaTarget, version: int) -> None:
-        self.recorder.save_position(target, {CURSOR_FIELD: version})
+    def _save_cursor(self, target: DeltaTarget, version: int, info: DeltaTableInfo) -> None:
+        self.recorder.save_position(target, _position(version, info))
 
     # -- resync -------------------------------------------------------------
 
@@ -409,7 +461,9 @@ class DeltaLakeListener:
         (:func:`~r2g.cdc.polled_capture.why_not_resyncable`).
         """
         obj = target.source_object
-        refusal = why_not_resyncable(self.handler, self.schema, obj)
+        refusal = why_not_resyncable(
+            self.handler, self.schema, obj, key_fields=selected_keys(self.mapping).get(obj),
+        )
         if refusal:
             raise DeltaCaptureError(
                 f"{obj}: its copy must be rebuilt from a snapshot ({reason}), but {refusal}"
@@ -439,7 +493,7 @@ class DeltaLakeListener:
         swept, not_swept = sweep_owned(
             self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
         )
-        self._save_cursor(target, info.version)
+        self._save_cursor(target, info.version, info)
         logger.info(
             "delta_cdc_resynced", table=obj, location=target.location,
             version=info.version, rows=rows_read, swept=swept, not_swept=not_swept,
@@ -447,7 +501,7 @@ class DeltaLakeListener:
         return StreamWatermark(
             through, BASIS_READER_CLOCK, events=rows_read, rows_read=rows_read,
             resynced=True, swept=swept, not_swept=not_swept,
-            position={CURSOR_FIELD: info.version},
+            position=_position(info.version, info),
         )
 
     def _snapshot_rows(self, target: DeltaTarget, version: int) -> Iterator[dict[str, Any]]:
@@ -461,8 +515,9 @@ class DeltaLakeListener:
     def run(self, *, once: bool = False) -> None:
         """Poll until stopped (SIGINT/SIGTERM or :meth:`stop`), or one cycle with ``once``.
 
-        A batch that failed to apply, or a table that could not be read, is retried
-        next cycle; a refused table stops the run naming it.
+        A batch that failed to apply, or a table that could not be read or has gone
+        missing, is retried next cycle; a refused table stops the run naming it; any
+        other error is logged and the reader reopened.
         """
         self._loop.run(once=once)
 

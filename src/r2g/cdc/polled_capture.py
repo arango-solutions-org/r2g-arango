@@ -450,7 +450,10 @@ def plan_r2rml(
 # ── Resync ──────────────────────────────────────────────────────────────────
 
 
-def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
+def why_not_resyncable(
+    handler: CDCHandler, schema: Schema, obj: str,
+    *, key_fields: Sequence[str] | None = None,
+) -> str:
     """Why a resync of *obj* would not bring the copy up to date ("" if it would).
 
     A resync applies every current row as an insert, relies on that insert
@@ -463,9 +466,11 @@ def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
     * **A conflict policy other than** ``source_wins``. ``log_and_skip`` skips the
       insert, leaving every changed row as it was, and ``fail`` raises on the first
       row the copy holds.
-    * **An object with no primary key.** Its documents are keyed by every column,
-      so identical rows collapse to one document and the sweep could not tell those
-      rows apart.
+    * **An object with no primary key** and no *key_fields* (the mapping's selected
+      identity, by which the transformer keys its documents instead). Its documents
+      are keyed by every column, so identical rows collapse to one document and the
+      sweep could not tell those rows apart. Snowflake capture passes no
+      *key_fields*; Delta Lake capture passes the mapping's.
     """
     if handler.temporal:
         return (
@@ -478,7 +483,7 @@ def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
             "a resync writes every current row over the copy, which needs "
             f"--conflict-policy source_wins (this run uses {policy.value})."
         )
-    if not schema.tables[obj].primary_key:
+    if not schema.tables[obj].primary_key and not key_fields:
         return (
             f"{obj} has no primary key in the schema, so identical "
             "rows share one document and a resync could not tell them apart."

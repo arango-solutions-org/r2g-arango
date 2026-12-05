@@ -95,6 +95,10 @@ class DeltaTableInfo:
     timestamp: datetime
     columns: Tuple[str, ...]
     change_feed_enabled: bool
+    #: The table's identity (``metaData.id``): kept by every write, overwrite, property
+    #: change and VACUUM, and new when the table is dropped and created again. ``None``
+    #: from a reader that cannot tell.
+    table_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -224,7 +228,9 @@ class DeltaRsReader:
             version = int(table.version())
             history = list(table.history(1))
             columns = tuple(field.name for field in table.schema().fields)
-            configuration = table.metadata().configuration
+            metadata = table.metadata()
+            configuration = metadata.configuration
+            table_id = str(metadata.id) if metadata.id else None
         except self._read_errors as err:
             raise DeltaReadError(f"{location}: cannot describe the table: {err}") from err
         if not history or "timestamp" not in history[0]:
@@ -235,6 +241,7 @@ class DeltaRsReader:
             timestamp=timestamp,
             columns=columns,
             change_feed_enabled=_feed_enabled(configuration),
+            table_id=table_id,
         )
 
     def read_snapshot(

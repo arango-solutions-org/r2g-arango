@@ -334,7 +334,6 @@ class SnowflakeStreamListener:
         self.schema = schema
         self.mapping = mapping
         self.stream_prefix = stream_prefix
-        self.poll_interval = poll_interval
         self.fetch_size = max(1, fetch_size)
         self.recover_streams = recover_streams
         #: Streams whose resync is unfinished; loaded from ArangoDB on first poll.
@@ -376,6 +375,15 @@ class SnowflakeStreamListener:
             lambda: self.poll_once(), lambda: self.close(),
             poll_interval=poll_interval, log_prefix=LOG_PREFIX,
         )
+
+    @property
+    def poll_interval(self) -> float:
+        """Seconds between cycle starts; a change takes effect from the next cycle."""
+        return self._loop.poll_interval
+
+    @poll_interval.setter
+    def poll_interval(self, seconds: float) -> None:
+        self._loop.poll_interval = seconds
 
     # -- connection ---------------------------------------------------------
 

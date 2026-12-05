@@ -33,6 +33,7 @@ from r2g.cdc.delta_listener import (  # noqa: E402
     BASIS_READER_CLOCK,
     CURSOR_FIELD,
     KIND_DELTA_TABLE,
+    TABLE_ID_FIELD,
     WRITTEN_BY,
     DeltaCaptureError,
     DeltaLakeListener,
@@ -508,8 +509,140 @@ class TestLaterCycles:
         assert db.docs[FRESHNESS_COLLECTION]["Order"]["ingested_at"] == stamp_before
         assert db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"] > stamp_before
 
+    def test_a_row_that_cannot_be_keyed_holds_back_only_its_table(self, root, synced):
+        lst, db = synced
+        stamp_before = db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"]
+        # A Delta table enforces no key: a row can carry a null in the declared one.
+        _append(root, "customers", _customers([None], ["Nobody"]))   # read first
+        _append(root, "orders", _orders([30], [1], ["open"]))
+
+        with patch("r2g.cdc.delta_listener.logger") as log:
+            with pytest.raises(ValueError, match="missing key value for column 'id'"):
+                lst.poll_once()
+
+        assert "30" in _copy(db, "Order")
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 1
+        assert db.docs[FRESHNESS_COLLECTION]["Order"]["ingested_at"] > stamp_before
+        assert db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"] == stamp_before
+        assert _state(db, root, "customers")[CURSOR_FIELD] == 0
+        failed = [c.kwargs for c in log.error.call_args_list
+                  if c.args == ("delta_cdc_table_cycle_failed",)]
+        assert [(f["table"], f["error_type"]) for f in failed] == [("customers", "ValueError")]
+
+    def test_an_unexpected_error_is_raised_ahead_of_a_failure_the_next_cycle_retries(
+        self, root, synced,
+    ):
+        lst, db = synced
+        _append(root, "customers", _customers([None], ["Nobody"]))  # unexpected: ValueError
+        real = lst.reader
+
+        def orders_unreadable(location):
+            if location.endswith("/orders"):
+                raise DeltaReadError("object store timed out")  # retried: TableReadFailed
+            return real.describe(location)
+
+        lst.reader = _Reader(real, describe=orders_unreadable)
+        with pytest.raises(ValueError, match="missing key value"):
+            lst.poll_once()
+
+    def test_a_refusal_is_raised_ahead_of_an_unexpected_error(self, root, synced):
+        lst, db = synced
+        _append(root, "customers", _customers([None], ["Nobody"]))  # unexpected: ValueError
+        _table(root, "orders").alter.set_table_properties({"delta.enableChangeDataFeed": "false"})
+        with pytest.raises(DeltaCaptureError, match="orders: .* delta.enableChangeDataFeed"):
+            lst.poll_once()
+
+    def test_a_failed_read_leaves_the_cursor_before_the_version_it_may_have_stopped_in(
+        self, root, synced,
+    ):
+        lst, db = synced
+        _append(root, "orders", _orders([30], [1], ["a"]))  # v1
+        _append(root, "orders", _orders([40], [1], ["b"]))  # v2
+        real = lst.reader
+
+        def fails_at_version_2(location, start, end, **k):
+            for batch in real.read_changes(location, start, end, **k):
+                if batch[0].commit_version == 2:
+                    raise DeltaReadError("object store timed out")
+                yield batch
+
+        lst.reader = _Reader(real, read_changes=fails_at_version_2)
+        with pytest.raises(TableReadFailed, match="after version 0 failed"):
+            lst.poll_once()
+        assert "30" in _copy(db, "Order")                    # version 1 applied ...
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 0  # ... but not known complete
+
+        lst.reader = real
+        lst.poll_once()  # version 1 again, harmlessly, then version 2
+        assert set(_copy(db, "Order")) == {"10", "20", "30", "40"}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 2
+
+    def test_the_cursor_is_kept_when_the_stamps_cannot_be_written(self, root, synced):
+        lst, db = synced
+        _append(root, "orders", _orders([30], [1], ["a"]))
+
+        def arango_down(*a, **k):
+            raise OSError("arango down")
+
+        lst.recorder.record = arango_down  # type: ignore[method-assign]
+        with pytest.raises(OSError):
+            lst.poll_once()
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 1  # version 1 is not read again
+
+    def test_fingerprints_are_settled_before_any_table_is_read(self, root, synced):
+        lst, db = synced
+        calls: list[str] = []
+        settle, describe = lst.recorder.settle_mapping_hashes, lst.reader.describe
+
+        def settled():
+            calls.append("settle")
+            return settle()
+
+        def described(location):
+            calls.append("describe")
+            return describe(location)
+
+        lst.recorder.settle_mapping_hashes = settled  # type: ignore[method-assign]
+        lst.reader = _Reader(lst.reader, describe=described)
+        lst.poll_once()
+        # record() settles again after the cycle; what matters is the first one.
+        assert calls[:3] == ["settle", "describe", "describe"]
+
 
 # ── lost history ────────────────────────────────────────────────────────────
+
+
+class RunawayLoop(BaseException):
+    """Raised by a test cycle the loop should never reach; a ``BaseException`` so the
+    loop cannot log it away and go on (a loop that ignores ``stop()`` fails, not hangs)."""
+
+
+def _recreate(root, name, data):
+    """Drop the table's directory and write a new table there, at version 0."""
+    path = os.path.join(root, name)
+    shutil.rmtree(path)
+    deltalake.write_deltalake(path, data, configuration=FEED_ON)
+
+
+class _Reader:
+    """The real reader with some of its methods replaced (``describe``,
+    ``read_snapshot``, ``read_changes``), as a test needs."""
+
+    def __init__(self, real, **replaced):
+        self._real = real
+        self._replaced = replaced
+
+    def describe(self, location):
+        return self._replaced.get("describe", self._real.describe)(location)
+
+    def read_snapshot(self, *a, **k):
+        return self._replaced.get("read_snapshot", self._real.read_snapshot)(*a, **k)
+
+    def read_changes(self, *a, **k):
+        return self._replaced.get("read_changes", self._real.read_changes)(*a, **k)
+
+    def close(self):
+        self._real.close()
 
 
 def _overwrite_and_vacuum(path, data):
@@ -561,6 +694,90 @@ class TestLostHistory:
         assert set(_copy(db, "Order")) == {"50"}
         assert _state(db, root, "orders")[CURSOR_FIELD] == 0
 
+    def test_a_cursor_ahead_of_the_table_resyncs_it_when_no_table_id_was_kept(
+        self, root, synced,
+    ):
+        lst, db = synced
+        state = _state(db, root, "orders")
+        state[CURSOR_FIELD] = 5
+        state.pop(TABLE_ID_FIELD)  # from a reader that cannot tell a table's id
+        with patch("r2g.cdc.delta_listener.logger") as log:
+            result = lst.poll_once()
+        assert result.watermarks[table_location(root, "orders")].resynced
+        reasons = [c.kwargs["reason"] for c in log.warning.call_args_list
+                   if c.args == ("delta_cdc_resyncing",)]
+        assert reasons == ["the cursor (version 5) is ahead of the table's latest version (0); "
+                           "the table was recreated"]
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 0
+
+    def test_a_table_recreated_at_the_cursors_version_is_resynced(self, root, synced):
+        lst, db = synced  # cursor 0
+        _recreate(root, "orders", _orders([50], [2], ["new"]))  # version 0 again
+
+        result = lst.poll_once()
+
+        assert result.watermarks[table_location(root, "orders")].resynced
+        assert set(_copy(db, "Order")) == {"50"}
+        assert _edges(db) == {("Order/50", "Customer/2")}
+
+    def test_a_table_recreated_past_the_cursor_is_resynced_not_read_on(self, root, synced):
+        lst, db = synced  # cursor 0
+        _recreate(root, "orders", _orders([50], [2], ["new"]))     # v0
+        _append(root, "orders", _orders([60], [1], ["a"]))          # v1
+        _append(root, "orders", _orders([70], [1], ["b"]))          # v2
+
+        result = lst.poll_once()
+
+        assert result.watermarks[table_location(root, "orders")].resynced
+        assert set(_copy(db, "Order")) == {"50", "60", "70"}  # not 10 and 20 kept
+        state = _state(db, root, "orders")
+        assert state[CURSOR_FIELD] == 2
+        assert state[TABLE_ID_FIELD] == _table(root, "orders").metadata().id
+
+    def test_a_recreated_table_with_recovery_off_stops_the_run_naming_it(
+        self, root, schema, mapping,
+    ):
+        db = MemoryDB()
+        lst = _listener(root, schema, mapping, db, recover=False)
+        lst.poll_once()
+        _recreate(root, "orders", _orders([50], [2], ["new"]))
+        with pytest.raises(DeltaCaptureError, match="orders: .*the table was recreated: its Delta table id"):
+            lst.poll_once()
+        assert set(_copy(db, "Order")) == {"10", "20"}  # nothing applied
+
+    def test_a_table_gone_after_discovery_is_looked_for_again_next_cycle(self, root, synced):
+        lst, db = synced
+        path = os.path.join(root, "orders")
+        shutil.rmtree(path)  # between a drop and its rewrite
+        with pytest.raises(TableReadFailed, match="orders: the Delta table at .* is gone"):
+            lst.poll_once()
+        assert set(_copy(db, "Order")) == {"10", "20"}
+
+        deltalake.write_deltalake(path, _orders([50], [2], ["new"]), configuration=FEED_ON)
+        result = lst.poll_once()
+        assert result.watermarks[table_location(root, "orders")].resynced
+        assert set(_copy(db, "Order")) == {"50"}
+
+    def test_a_snapshot_that_cannot_be_read_stays_pending_and_is_retried(
+        self, root, schema, mapping,
+    ):
+        db = MemoryDB()
+        lst = _listener(root, schema, mapping, db)
+        real = lst.reader
+
+        def unreadable(*a, **k):
+            raise DeltaReadError("object store timed out")
+
+        lst.reader = _Reader(real, read_snapshot=unreadable)
+        with pytest.raises(TableReadFailed, match="reading the snapshot at version 0 failed"):
+            lst.poll_once()
+        assert _state(db, root, "orders")["resync_pending"] is True
+
+        lst.reader = real
+        lst.poll_once()
+        assert set(_copy(db, "Order")) == {"10", "20"}
+        assert "resync_pending" not in _state(db, root, "orders")
+
     def test_a_failed_resync_stays_pending_and_resumes_next_cycle(self, root, schema, mapping):
         db = MemoryDB()
         lst = _listener(root, schema, mapping, db)
@@ -573,7 +790,11 @@ class TestLostHistory:
         assert "Order" not in db.docs.get(FRESHNESS_COLLECTION, {})
 
         lst.handler.writer.insert_document.side_effect = real_insert
-        result = lst.poll_once()
+        with patch("r2g.cdc.delta_listener.logger") as log:
+            result = lst.poll_once()
+        reasons = {c.kwargs["table"]: c.kwargs["reason"] for c in log.warning.call_args_list
+                   if c.args == ("delta_cdc_resyncing",)}
+        assert reasons["orders"] == "resuming an unfinished resync"
         assert result.watermarks[table_location(root, "orders")].resynced
         assert set(_copy(db, "Order")) == {"10", "20"}
         assert "resync_pending" not in _state(db, root, "orders")
@@ -614,13 +835,25 @@ class TestRefusals:
         with pytest.raises(DeltaCaptureError, match="orders has no primary key .* no key_fields"):
             _listener(root, schema, mapping).discover()
 
-    def test_a_selected_identity_is_a_key(self, root, schema, mapping):
+    def test_a_table_keyed_by_its_selected_identity_is_synced_and_kept(
+        self, root, schema, mapping,
+    ):
         schema.tables["customers"].primary_key = []
+        for c in schema.tables["customers"].columns:
+            c.is_primary_key = False
         schema.tables["customers"].unique_constraints = [["id"]]
         mapping.collections["customers"].key_fields = ["id"]
-        assert [t.source_object for t in _listener(root, schema, mapping).discover()] == [
-            "customers", "orders",
-        ]
+        db = MemoryDB()
+        db.docs["Customer"] = {"9": {"_key": "9", "id": 9, "name": "left by an earlier load"}}
+        lst = _listener(root, schema, mapping, db)
+
+        lst.poll_once()  # the first sync is a resync, and sweeps
+        assert set(_copy(db, "Customer")) == {"1", "2"}
+
+        _table(root, "customers").delete("id = 2")
+        _append(root, "customers", _customers([3], ["Cy"]))
+        lst.poll_once()
+        assert set(_copy(db, "Customer")) == {"1", "3"}
 
     def test_temporal_mode_is_refused(self, root, schema, mapping):
         with pytest.raises(DeltaCaptureError, match="without --temporal"):
@@ -697,6 +930,8 @@ class TestRun:
         def flaky():
             nonlocal cycles
             cycles += 1
+            if cycles > 2:
+                raise RunawayLoop("the loop ran on after stop()")
             if cycles == 1:
                 raise TableReadFailed("object store timed out")
             lst.stop()
@@ -705,3 +940,23 @@ class TestRun:
         lst.poll_once = flaky  # type: ignore[method-assign]
         lst.run()
         assert cycles == 2
+
+    def test_a_poll_interval_set_after_construction_paces_the_loop(self, root, synced):
+        lst, db = synced
+        lst.poll_interval = 2.5
+        slept: list[float] = []
+        cycles = 0
+
+        def poll_once():
+            nonlocal cycles
+            cycles += 1
+            if cycles > 2:
+                raise RunawayLoop("the loop ran on after stop()")
+            if cycles == 2:
+                lst.stop()  # the sleeps recorded are the first cycle's
+
+        lst.poll_once = poll_once  # type: ignore[method-assign]
+        with patch("r2g.cdc.polled_capture.time.sleep", side_effect=slept.append):
+            lst.run()
+        assert lst.poll_interval == 2.5
+        assert slept[0] == 1.0 and 2.0 < sum(slept) <= 2.5  # none at the default 0.0

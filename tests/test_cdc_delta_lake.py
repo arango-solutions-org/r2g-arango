@@ -108,6 +108,26 @@ def test_describe_a_table_without_the_feed(tmp_path):
     assert DeltaRsReader().describe(path).change_feed_enabled is False
 
 
+def test_the_table_id_survives_every_change_but_a_recreate(tmp_path):
+    import shutil
+
+    path = str(tmp_path / "t")
+    deltalake.write_deltalake(path, _rows([1], ["a"]), configuration=FEED_ON)
+    reader = DeltaRsReader()
+    first = reader.describe(path).table_id
+    assert first
+    deltalake.write_deltalake(path, _rows([2], ["b"]), mode="append")
+    deltalake.write_deltalake(path, _rows([3], ["c"]), mode="overwrite")
+    deltalake.DeltaTable(path).alter.set_table_properties({"delta.appendOnly": "false"})
+    deltalake.DeltaTable(path).vacuum(retention_hours=0, enforce_retention_duration=False,
+                                      dry_run=False)
+    assert reader.describe(path).table_id == first
+
+    shutil.rmtree(path)
+    deltalake.write_deltalake(path, _rows([4], ["d"]), configuration=FEED_ON)
+    assert reader.describe(path).table_id not in (None, first)
+
+
 def test_missing_table_is_named(tmp_path):
     reader = DeltaRsReader()
     with pytest.raises(DeltaTableMissing, match="no Delta table at"):
