@@ -80,6 +80,8 @@ BASIS_READER_CLOCK = "reader_clock_before_listing"
 CURSOR_FIELD = "cursor_version"
 WRITTEN_BY = "r2g cdc-start (Delta Lake)"
 LOG_PREFIX = "delta_cdc"
+#: Logged for each collection a resync leaves unswept (shared with another table).
+NOT_SWEPT_EVENT = f"{LOG_PREFIX}_resync_not_swept"
 DEFAULT_POLL_SECONDS = 60.0
 #: ``ChangeEvent.schema_name`` for Delta rows; a Delta table has no SQL schema.
 EVENT_SCHEMA = "delta"
@@ -435,7 +437,7 @@ class DeltaLakeListener:
                 "resync stays pending and runs again next cycle."
             )
         swept, not_swept = sweep_owned(
-            self.handler, obj, written, rows_read, log_prefix=LOG_PREFIX,
+            self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
         )
         self._save_cursor(target, info.version)
         logger.info(

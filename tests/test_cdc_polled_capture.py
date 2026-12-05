@@ -170,7 +170,7 @@ class TestSweepOwned:
         with pytest.raises(BatchNotAppliedError, match="failed sweeping ACCOUNT; the resync stays pending"):
             sweep_owned(handler, "ACCOUNT", {}, 0)
 
-    def test_a_shared_collection_is_not_swept_and_is_logged_under_the_callers_prefix(self):
+    def test_a_shared_collection_is_not_swept_and_is_logged_under_the_callers_event(self):
         schema = Schema(tables={"A": _table("A"), "B": _table("B")})
         mapping = MappingConfig(collections={
             "A": CollectionMapping(source_table="A", target_collection="Thing"),
@@ -181,7 +181,7 @@ class TestSweepOwned:
 
         with patch("r2g.cdc.polled_capture.logger") as log:
             swept, not_swept = sweep_owned(
-                handler, "A", {"Thing": {"1"}}, 1, log_prefix="delta_cdc",
+                handler, "A", {"Thing": {"1"}}, 1, not_swept_event="delta_cdc_resync_not_swept",
             )
 
         assert swept == 0
@@ -238,6 +238,19 @@ class TestRecorderLabels:
             rec.settle_mapping_hashes()
         assert log.info.call_args.args == ("delta_cdc_mapping_hashes_settled",)
         assert rec.cleared == {"Account"}
+        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
+
+    def test_a_fingerprint_another_writer_removed_is_logged_under_the_listeners_prefix(self):
+        db = FakeDB({FRESHNESS_COLLECTION: {"Account": {
+            "_key": "Account", "ingested_at": iso_utc(T0), "mapping_sha256": "ab" * 32,
+        }}})
+        rec = FreshnessRecorder(db, {"ACCOUNT": {"Account"}}, mapping_sha256="ab" * 32,
+                                hashed={"Account"}, log_prefix="delta_cdc")
+        assert rec.settle_mapping_hashes() == {"Account"}
+        db.docs[FRESHNESS_COLLECTION]["Account"] = {"_key": "Account", "ingested_at": iso_utc(T0)}
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            rec.record([_Target("ACCOUNT", "TABLE", "s")], {"s": StreamWatermark(T0, "b")})
+        assert log.warning.call_args.args == ("delta_cdc_mapping_hash_dropped",)
         assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
 
 

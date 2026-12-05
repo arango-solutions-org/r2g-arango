@@ -101,3 +101,30 @@ def sample_schema() -> Schema:
         ],
     )
     return Schema(tables={"users": users, "orders": orders})
+
+
+@pytest.fixture
+def shared_edge_collection():
+    """Two relationships, orders->users and orders->products, written to one edge
+    collection, ``links`` (r2g-arango#160), and the one named-graph definition ArangoDB
+    must be given for it: two definitions of one collection fail with ERR 1920."""
+    from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig
+
+    def table(name: str, *refs: str) -> Table:
+        cols = [Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True)]
+        cols += [Column(name=f"{r}_id", data_type="integer", is_nullable=False) for r in refs]
+        return Table(name=name, columns=cols, primary_key=["id"], foreign_keys=[
+            ForeignKey(column=f"{r}_id", foreign_table=r, foreign_column="id") for r in refs])
+
+    schema = Schema(tables={"users": table("users"), "products": table("products"),
+                            "orders": table("orders", "users", "products")})
+    config = MappingConfig(
+        collections={t: CollectionMapping(source_table=t, target_collection=t)
+                     for t in ("users", "products", "orders")},
+        edges=[EdgeDefinition(edge_collection="links", from_collection="orders",
+                              to_collection=r, from_field=f"{r}_id", to_field="id")
+               for r in ("users", "products")],
+    )
+    expected = [{"edge_collection": "links", "from_vertex_collections": ["orders"],
+                 "to_vertex_collections": ["users", "products"]}]
+    return schema, config, expected

@@ -11,7 +11,7 @@ import os
 import shutil
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from unittest.mock import create_autospec
+from unittest.mock import create_autospec, patch
 
 import pytest
 from arango.exceptions import DocumentInsertError
@@ -329,6 +329,26 @@ class TestFirstSync:
         assert set(_copy(db, "Order")) == {"10", "20"}
         assert ("Order/99", "Customer/1") not in _edges(db)
         assert result.watermarks[table_location(root, "orders")].swept == 2
+
+    def test_a_collection_another_table_also_writes_is_kept_and_reported(
+        self, root, schema, mapping,
+    ):
+        shared = mapping.model_copy(update={"collections": {
+            **mapping.collections,
+            "orders": CollectionMapping(source_table="orders", target_collection="Customer"),
+        }})
+        db = MemoryDB()
+        db.docs["Customer"] = {"99": {"_key": "99", "id": 99, "name": "left by an earlier load"}}
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            result = _listener(root, schema, shared, db).poll_once()
+
+        assert "99" in _copy(db, "Customer")
+        wm = result.watermarks[table_location(root, "customers")]
+        assert wm.swept == 0
+        assert len(wm.not_swept) == 1 and "also written by orders" in wm.not_swept[0]
+        events = [c.args[0] for c in log.warning.call_args_list]
+        assert events.count("delta_cdc_resync_not_swept") == 2  # once per table
+        assert "cdc_resync_not_swept" not in events
 
     def test_stamps_each_collection_with_the_clock_read_before_the_table_is_listed(
         self, root, schema, mapping,

@@ -552,7 +552,7 @@ class TestCdcStartFromCatalogSource:
         path = self._exported(tmp_path, schema_file, config_file)
         # r2g.cdc.polled_capture.logger: plan_r2rml logs, and a structlog proxy
         # first used inside CliRunner keeps its (then closed) stream for later tests.
-        with patch("r2g.cdc.polled_capture.logger"), \
+        with patch("r2g.cdc.polled_capture.logger") as log, \
              patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
              patch("r2g.main._run_snowflake_cdc") as run_sf:
@@ -565,6 +565,8 @@ class TestCdcStartFromCatalogSource:
         assert result.exit_code == 0, plain_output(result)
         ref = run_sf.call_args.kwargs["r2rml"]
         assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        # The pre-check before ArangoDB is touched logs under Snowflake's prefix.
+        assert log.info.call_args_list[0].args == ("snowflake_cdc_mapping_checked",)
 
     @staticmethod
     def _exported(tmp_path, schema_file, config_file):
