@@ -10,6 +10,9 @@ the source:
   ``_cdf_ingest`` (:data:`r2g.freshness.FRESHNESS_COLLECTION`), the oldest watermark
   among the targets that write a collection, and keeps or removes the mapping
   fingerprint an R2RML-checked load left there (r2g-arango#144).
+* **The poll loop.** :class:`CycleLoop` runs a listener's cycles until SIGINT or
+  SIGTERM, retrying the failures that the next cycle can recover from and stopping on
+  the ones it cannot.
 * **Resync.** When a source can no longer serve its changes, a listener applies every
   current row as an insert (:func:`apply_rows_as_inserts`) and then deletes what the
   object owns that no current row produced (:func:`sweep_owned`).
@@ -24,7 +27,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Sequence
+import signal
+import time
+from collections.abc import Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -108,6 +113,10 @@ class StreamWatermark:
     swept: int = 0
     #: Collections the resync could not sweep, each with the reason.
     not_swept: list[str] = field(default_factory=list)
+    #: Where the source is read from next, for a source whose position r2g keeps
+    #: (Delta Lake: ``cursor_version``); written into the target's state document.
+    #: Empty for a Snowflake stream, whose offset Snowflake keeps.
+    position: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -237,6 +246,7 @@ class FreshnessRecorder:
                     "last_resync_swept": wm.swept,
                     "last_resync_not_swept": list(wm.not_swept),
                 })
+            stream_docs[-1].update(wm.position)
         if stream_docs:
             self._ensure(STREAM_STATE_COLLECTION).insert_many(
                 stream_docs, overwrite=True, raise_on_document_error=True,
@@ -326,6 +336,38 @@ class FreshnessRecorder:
             raise_on_document_error=True,
         )
 
+    def state(self, target: CaptureTarget) -> dict[str, Any] | None:
+        """*target*'s state document, or ``None`` before its first cycle."""
+        if not self.db.has_collection(STREAM_STATE_COLLECTION):
+            return None
+        doc = self.db.collection(STREAM_STATE_COLLECTION).get(state_key(target.stream_name))
+        return cast("dict[str, Any] | None", doc)
+
+    def save_position(self, target: CaptureTarget, position: dict[str, Any]) -> None:
+        """Record that *target*'s source has been applied through *position*.
+
+        For a source whose position r2g keeps (a Delta table's version), saved as
+        soon as a unit of it is applied, so a failure later in the cycle replays
+        from there. Replaces the state document, keeping its other fields except
+        ``resync_pending`` and ``resync_reason``: a position is only saved once the
+        copy is consistent with it.
+        """
+        doc = {
+            k: v for k, v in (self.state(target) or {}).items()
+            if not k.startswith("_") and k not in ("resync_pending", "resync_reason")
+        }
+        doc.update({
+            "stream": target.stream_name,
+            "source_object": target.source_object,
+            "object_kind": target.kind,
+            **position,
+            "_key": state_key(target.stream_name),
+            "updated_at": iso_utc(datetime.now(timezone.utc)),
+        })
+        self._ensure(STREAM_STATE_COLLECTION).insert_many(
+            [doc], overwrite=True, raise_on_document_error=True,
+        )
+
     def pending_resyncs(self, targets: Sequence[CaptureTarget]) -> set[str]:
         """Streams among *targets* whose resync an earlier run left unfinished."""
         if not self.db.has_collection(STREAM_STATE_COLLECTION):
@@ -408,7 +450,10 @@ def plan_r2rml(
 # ── Resync ──────────────────────────────────────────────────────────────────
 
 
-def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
+def why_not_resyncable(
+    handler: CDCHandler, schema: Schema, obj: str,
+    *, key_fields: Sequence[str] | None = None,
+) -> str:
     """Why a resync of *obj* would not bring the copy up to date ("" if it would).
 
     A resync applies every current row as an insert, relies on that insert
@@ -421,9 +466,11 @@ def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
     * **A conflict policy other than** ``source_wins``. ``log_and_skip`` skips the
       insert, leaving every changed row as it was, and ``fail`` raises on the first
       row the copy holds.
-    * **An object with no primary key.** Its documents are keyed by every column,
-      so identical rows collapse to one document and the sweep could not tell those
-      rows apart.
+    * **An object with no primary key** and no *key_fields* (the mapping's selected
+      identity, by which the transformer keys its documents instead). Its documents
+      are keyed by every column, so identical rows collapse to one document and the
+      sweep could not tell those rows apart. Snowflake capture passes no
+      *key_fields*; Delta Lake capture passes the mapping's.
     """
     if handler.temporal:
         return (
@@ -436,7 +483,7 @@ def why_not_resyncable(handler: CDCHandler, schema: Schema, obj: str) -> str:
             "a resync writes every current row over the copy, which needs "
             f"--conflict-policy source_wins (this run uses {policy.value})."
         )
-    if not schema.tables[obj].primary_key:
+    if not schema.tables[obj].primary_key and not key_fields:
         return (
             f"{obj} has no primary key in the schema, so identical "
             "rows share one document and a resync could not tell them apart."
@@ -538,3 +585,83 @@ def sweep_owned(
             "and runs again next cycle."
         )
     return swept, not_swept
+
+
+# ── The poll loop ───────────────────────────────────────────────────────────
+
+
+class CycleLoop:
+    """Runs a listener's poll cycles until stopped (SIGINT, SIGTERM or :meth:`stop`).
+
+    After a cycle that raised:
+
+    * one of ``retry`` (default :class:`BatchNotAppliedError`): its changes are read
+      again next cycle, so the loop goes on;
+    * any other :class:`ChangeCaptureError`: no later cycle can read what is
+      missing (an unreadable source with recovery off, a refused configuration), so
+      the loop stops and re-raises it;
+    * anything else: logged, the listener's connection is closed so the next cycle
+      reconnects, and the loop goes on.
+
+    ``poll_once`` and ``close`` are called through the callables given, at each
+    cycle, so a listener method replaced on the instance is the one called.
+    """
+
+    def __init__(
+        self,
+        poll_once: Callable[[], Any],
+        close: Callable[[], None],
+        *,
+        poll_interval: float,
+        log_prefix: str,
+        retry: tuple[type[BaseException], ...] = (BatchNotAppliedError,),
+    ) -> None:
+        self._poll_once = poll_once
+        self._close = close
+        self.poll_interval = poll_interval
+        self.log_prefix = log_prefix
+        self.retry = retry
+        self._running = False
+
+    def run(self, *, once: bool = False) -> None:
+        """Poll until stopped, or run one cycle with ``once``; always closes."""
+        if once:
+            try:
+                self._poll_once()
+            finally:
+                self._close()
+            return
+
+        self._running = True
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+
+        def _stop(signum: int, _frame: Any) -> None:
+            logger.info(f"{self.log_prefix}_signal", signal=signum)
+            self._running = False
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        try:
+            while self._running:
+                started = time.monotonic()
+                try:
+                    self._poll_once()
+                except self.retry:
+                    pass  # logged by the listener; read again next cycle
+                except ChangeCaptureError:
+                    raise  # no later cycle can read what is missing: stop
+                except Exception as err:
+                    logger.error(f"{self.log_prefix}_cycle_error", error=str(err))
+                    self._close()  # reconnect next cycle
+                remaining = self.poll_interval - (time.monotonic() - started)
+                while self._running and remaining > 0:
+                    time.sleep(min(1.0, remaining))
+                    remaining -= 1.0
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+            self._close()
+
+    def stop(self) -> None:
+        self._running = False

@@ -217,6 +217,10 @@ src/r2g/
 │   ├── pg_listener.py          # PGReplicationListener: slot mgmt, polling loop
 │   ├── delta_transformer.py    # Convert CDC events → ArangoDB mutations
 │   ├── handler.py              # CDCHandler: orchestrate event processing with stats
+│   ├── snowflake_streams.py    # SnowflakeStreamListener: one standard stream per mapped object
+│   ├── delta_lake.py           # DeltaTableReader contract, DeltaRsReader (delta-rs)
+│   ├── delta_listener.py       # DeltaLakeListener: Delta change data feed, cursor per table
+│   ├── polled_capture.py       # What polled listeners share: freshness stamps, resync, poll loop
 │   ├── kafka_parser.py         # Debezium and flat JSON message parsers
 │   └── kafka_consumer.py        # Kafka consumer with confluent-kafka
 ├── types.py                    # Pydantic models (Schema, Table, MappingConfig, EdgeDefinition, ...)

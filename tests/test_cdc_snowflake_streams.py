@@ -1427,3 +1427,30 @@ class TestSharedErrorClasses:
             assert cycles == streams  # one poll, then the run stopped
         else:
             assert cycles > streams  # the next poll ran: the error was retried
+
+
+class _RunawayLoop(BaseException):
+    """A cycle the loop should never reach; a ``BaseException`` so the loop cannot log
+    it away and go on."""
+
+
+class TestPollInterval:
+    def test_a_poll_interval_set_after_construction_paces_the_loop(self, schema, mapping, writer):
+        lst = _listener(schema, mapping, writer, _tables_conn(), poll_interval=0.0)
+        lst.poll_interval = 2.5
+        slept: list[float] = []
+        cycles = 0
+
+        def poll_once():
+            nonlocal cycles
+            cycles += 1
+            if cycles > 2:
+                raise _RunawayLoop("the loop ran on after stop()")
+            if cycles == 2:
+                lst.stop()  # the sleeps recorded are the first cycle's
+
+        lst.poll_once = poll_once  # type: ignore[method-assign]
+        with patch("r2g.cdc.polled_capture.time.sleep", side_effect=slept.append):
+            lst.run()
+        assert lst.poll_interval == 2.5
+        assert slept[0] == 1.0 and 2.0 < sum(slept) <= 2.5  # none at 0.0

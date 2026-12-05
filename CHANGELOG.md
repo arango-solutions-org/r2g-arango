@@ -7,6 +7,26 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A Delta Lake change-capture listener (#145, PRD P6.19).** `r2g.cdc.delta_listener.DeltaLakeListener`
+  keeps an ArangoDB copy current from Delta tables under one root (mapped table `T` is read from
+  `<root>/T`). Its first cycle takes a snapshot of each table at its latest version and removes
+  what the copy holds that the snapshot does not. Later cycles apply the change data feed from the
+  table's cursor: within a version, deletes and update preimages remove their key before update
+  postimages and inserts are written. The cursor is saved once a version is known to be complete,
+  so a failed write replays only that version, and a failed read also the one before it. History
+  that is gone (vacuumed, log cleaned up, a version written with the feed off) or a recreated table
+  (its Delta table id, kept with the cursor, changed) is resynced from a snapshot, unless recovery is
+  off. A table that cannot be read, or is gone since discovery, is read again next cycle; a table
+  that fails with any error does not hold back the others, which are applied and stamped. Each
+  cycle stamps `_cdf_ingest` like Snowflake capture, with r2g's clock read before the table is
+  listed. A table without the feed, or with neither a primary key nor a selected identity
+  (`key_fields`), and `--temporal`, are refused by name. `cdc-start` does not run it yet; that,
+  with `--r2rml`, comes next.
+- **`DeltaTableInfo.table_id` (#145).** `DeltaRsReader.describe` reports the table's Delta id, which
+  every write, overwrite, property change and VACUUM keeps and only a drop-and-create changes.
+
 ### Changed
 
 - **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
@@ -14,6 +34,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
   arguments (opentelemetry-python#6018), so the Studio now installs with 1.46.1 and later; only
   1.46.0 is excluded.
+- **The Snowflake listener's poll loop is shared (#145).** `r2g.cdc.polled_capture.CycleLoop` runs
+  both listeners: a batch that failed is retried, any other change-capture error stops the run, and
+  anything else is logged and reconnected, as Snowflake capture did. The Delta listener also retries
+  a table it could not read. A listener's `poll_interval` still paces the next cycle when it is
+  changed after the listener is built.
+- **`why_not_resyncable` takes the mapping's selected identity (#145).** With `key_fields`, a table
+  without a primary key is resyncable, since its documents are keyed by those fields. Delta Lake
+  capture passes it; Snowflake capture does not, and refuses such a table as before.
 - **What polled change capture shares has its own module (#145).** The freshness recorder, the
   per-target state document, the mapping-fingerprint check and the resync helpers move from
   `r2g.cdc.snowflake_streams` to `r2g.cdc.polled_capture`, so the Delta Lake listener (PRD P6.19)
