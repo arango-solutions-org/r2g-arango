@@ -14,6 +14,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
   arguments (opentelemetry-python#6018), so the Studio now installs with 1.46.1 and later; only
   1.46.0 is excluded.
+- **What polled change capture shares has its own module (#145).** The freshness recorder, the
+  per-target state document, the mapping-fingerprint check and the resync helpers move from
+  `r2g.cdc.snowflake_streams` to `r2g.cdc.polled_capture`, so the Delta Lake listener (PRD P6.19)
+  can use the same code. Snowflake change capture behaves as before: the same stamps, state
+  documents, errors and log events. Import `STREAM_STATE_COLLECTION`, `ARANGO_MAX_KEY_LENGTH` and
+  `clear_mapping_fingerprints` from `r2g.cdc.polled_capture`, and `FRESHNESS_COLLECTION` from
+  `r2g.freshness`; `r2g.cdc.snowflake_streams` no longer has them. `FreshnessRecorder`,
+  `StreamWatermark`, `CycleResult` and `plan_r2rml` live in `r2g.cdc.polled_capture` and still import
+  from `r2g.cdc.snowflake_streams`. A `FreshnessRecorder` built without a label now writes
+  `written_by: "r2g change capture"` on its stamps, where it wrote the Snowflake listener's label;
+  the Snowflake listener passes its own. PostgreSQL change capture, `kafka-start` and
+  `selective-reload` now log `cdc_mapping_hashes_settled` where they logged
+  `snowflake_cdc_mapping_hashes_settled`.
 
 ## [0.18.0] — 2026-12-04
 
