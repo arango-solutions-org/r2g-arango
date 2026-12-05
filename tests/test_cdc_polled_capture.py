@@ -7,6 +7,7 @@ Lake listener (PRD P6.19, r2g-arango#145) will.
 
 from __future__ import annotations
 
+import signal
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
@@ -315,14 +316,28 @@ class TestPositions:
 # ── the poll loop ───────────────────────────────────────────────────────────
 
 
+class RunawayLoop(BaseException):
+    """Raised by a test cycle the loop should never have reached.
+
+    A ``BaseException``, so the loop's own handling of unexpected errors (log,
+    reconnect, go on) cannot swallow it: a loop that ignores :meth:`stop` fails
+    the test instead of hanging it.
+    """
+
+
 class TestCycleLoop:
     def _loop(self, outcomes, closed):
         """A loop whose cycles return or raise *outcomes* in turn, then stop it."""
         calls = iter(outcomes)
+        stopped = False
 
         def poll_once():
+            nonlocal stopped
+            if stopped:
+                raise RunawayLoop("a cycle ran after stop()")
             outcome = next(calls, None)
             if outcome is None:
+                stopped = True
                 loop.stop()
                 return None
             if isinstance(outcome, BaseException):
@@ -380,7 +395,9 @@ class TestCycleLoop:
         calls = iter([Transient(), None])
 
         def poll_once():
-            outcome = next(calls)
+            outcome = next(calls, RunawayLoop("a cycle ran after stop()"))
+            if isinstance(outcome, RunawayLoop):
+                raise outcome
             if outcome is None:
                 loop.stop()
                 return
@@ -392,3 +409,33 @@ class TestCycleLoop:
             loop.run()
         log.error.assert_not_called()
         assert closed == [True]
+
+    def test_a_signal_ends_the_loop_and_the_previous_handlers_come_back(self):
+        def previous(signum, frame):  # pragma: no cover - never called
+            raise AssertionError("the loop's own handler should be in place")
+
+        closed: list[bool] = []
+        cycles = 0
+
+        def poll_once():
+            nonlocal cycles
+            cycles += 1
+            if cycles > 1:
+                raise RunawayLoop("SIGTERM did not end the loop")
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler) and handler is not previous
+            handler(signal.SIGTERM, None)  # as the interpreter would on SIGTERM
+
+        old_int = signal.signal(signal.SIGINT, previous)
+        old_term = signal.signal(signal.SIGTERM, previous)
+        try:
+            with patch("r2g.cdc.polled_capture.logger") as log:
+                CycleLoop(poll_once, lambda: closed.append(True), poll_interval=0.0,
+                          log_prefix="delta_cdc").run()
+            assert signal.getsignal(signal.SIGINT) is previous
+            assert signal.getsignal(signal.SIGTERM) is previous
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+        assert (cycles, closed) == (1, [True])
+        assert log.info.call_args.args == ("delta_cdc_signal",)
