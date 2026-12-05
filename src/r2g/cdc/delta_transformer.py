@@ -103,29 +103,25 @@ class DeltaTransformer:
         table_def = self.schema.tables.get(table_name)
         if table_def is None:
             return None
-        from r2g.config import ConfigManager
+        from r2g.config import edge_end_mapping, selected_keys
 
-        target_by_source = ConfigManager.target_by_source_table(self.config)
-        from r2g.config import selected_keys
-
+        # Each end through the one rule every reader uses (r2g-arango#176): the
+        # collection the relationship names, where its table is mapped more than once.
+        ends = [edge_end_mapping(self.config, edge_def, end) for end in ("from", "to")]
         return EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
             source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
-            from_name=target_by_source.get(edge_def.from_collection),
-            to_name=target_by_source.get(edge_def.to_collection),
+            from_name=ends[0].target_collection if ends[0] is not None else None,
+            to_name=ends[1].target_collection if ends[1] is not None else None,
             # Full endpoint label sets, matching what the node documents carry
             # (P13.13) — a CDC-written edge must be filterable identically to a
             # bulk-loaded one, or the two paths disagree on the same graph.
-            from_labels=self._labels_for_source_table(edge_def.from_collection),
-            to_labels=self._labels_for_source_table(edge_def.to_collection),
+            from_labels=ends[0].labels if ends[0] is not None else None,
+            to_labels=ends[1].labels if ends[1] is not None else None,
             lpg=self._lpg,
         )
-
-    def _labels_for_source_table(self, source_table: str) -> list[str] | None:
-        entry = self._cm_by_table.get(source_table)
-        return entry[1].labels if entry is not None else None
 
     def _node_collection(self, cm: Any) -> str:
         """Where a document delta is written for this mapping."""

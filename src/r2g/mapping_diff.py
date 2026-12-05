@@ -284,6 +284,10 @@ def _edge_identity(edge: Any) -> tuple:
         edge.to_collection,
         tuple(edge.from_fields),
         tuple(edge.to_fields),
+        # The collection each end uses, where its table is mapped more than once
+        # (r2g-arango#176): a different one moves every edge.
+        edge.from_target_collection,
+        edge.to_target_collection,
     )
 
 
@@ -363,6 +367,8 @@ def _detect_edge_changes(old: MappingConfig, new: MappingConfig, plan: ReloadPla
             or oe.to_collection != ne.to_collection
             or oe.from_fields != ne.from_fields
             or oe.to_fields != ne.to_fields
+            or oe.from_target_collection != ne.from_target_collection
+            or oe.to_target_collection != ne.to_target_collection
         ):
             plan.changes.append(MappingChange(
                 change_type="edge_modified",
