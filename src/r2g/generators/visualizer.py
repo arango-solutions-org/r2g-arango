@@ -12,6 +12,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from r2g.config import edge_end_collections
 from r2g.fk_inference import key_provenance
 from r2g.log import get_logger
 from r2g.types import EdgeDefinition, MappingConfig, Schema
@@ -92,7 +93,16 @@ class MappingVisualizer:
                 node_set.add(cm.target_collection)
 
         for edge in self.config.edges:
-            for coll in [edge.from_collection, edge.to_collection]:
+            # Each end through the rule every reader uses (r2g-arango#176): the
+            # collection the relationship names. A preview may run before a load
+            # refuses an ambiguous end, so such an end is drawn to every candidate.
+            ends = [
+                [cm.target_collection for cm in edge_end_collections(self.config, edge, "from")]
+                or [edge.from_collection],
+                [cm.target_collection for cm in edge_end_collections(self.config, edge, "to")]
+                or [edge.to_collection],
+            ]
+            for coll in dict.fromkeys([*ends[0], *ends[1]]):
                 if coll not in node_set:
                     nodes.append({
                         "id": coll,
@@ -104,14 +114,16 @@ class MappingVisualizer:
                     })
                     node_set.add(coll)
 
-            links.append({
-                "source": edge.from_collection,
-                "target": edge.to_collection,
-                "edgeCollection": edge.edge_collection,
-                "fromField": ", ".join(edge.from_fields),
-                "toField": ", ".join(edge.to_fields),
-                **self._edge_provenance(edge),
-            })
+            for source in ends[0]:
+                for target in ends[1]:
+                    links.append({
+                        "source": source,
+                        "target": target,
+                        "edgeCollection": edge.edge_collection,
+                        "fromField": ", ".join(edge.from_fields),
+                        "toField": ", ".join(edge.to_fields),
+                        **self._edge_provenance(edge),
+                    })
 
         return {"nodes": nodes, "links": links}
 
@@ -211,6 +223,8 @@ class MappingVisualizer:
                 "toCollection": e.to_collection,
                 "fromField": ", ".join(e.from_fields),
                 "toField": ", ".join(e.to_fields),
+                "fromTargetCollection": e.from_target_collection,
+                "toTargetCollection": e.to_target_collection,
                 "term": e.term,
                 **self._edge_provenance(e),
             }

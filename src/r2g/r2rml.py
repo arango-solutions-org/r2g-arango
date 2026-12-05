@@ -22,6 +22,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
+from .config import AmbiguousEdgeEndError, edge_end_collection
 from .security import one_line
 from .types import MappingConfig, Schema, Table
 
@@ -299,12 +300,12 @@ def mapping_to_r2rml(
     def _relationship(generated: str) -> str:
         return plan.relationship(generated) if plan is not None else generated
 
-    entity_by_source: Dict[str, str] = {
-        cm.source_table: _entity(generated_names[cm.target_collection])
+    entity_by_collection: Dict[str, str] = {
+        cm.target_collection: _entity(generated_names[cm.target_collection])
         for cm in config.collections.values()
         if is_entity_collection(cm)
     }
-    strangers = sorted({entity for entity, _ in renames} - set(entity_by_source.values()))
+    strangers = sorted({entity for entity, _ in renames} - set(entity_by_collection.values()))
     if strangers:
         raise R2RMLError(
             f"the CSI renames properties of {', '.join(strangers)}, which this mapping does not "
@@ -316,8 +317,15 @@ def mapping_to_r2rml(
     rels_by_entity: Dict[str, List[dict]] = {}
     skipped_edges: List[str] = []
     for edge in config.edges:
-        from_entity = entity_by_source.get(edge.from_collection)
-        to_entity = entity_by_source.get(edge.to_collection)
+        # Each end through the one rule every reader uses (r2g-arango#176): the
+        # collection it names, where its table is mapped more than once.
+        try:
+            from_coll = edge_end_collection(config, edge, "from")
+            to_coll = edge_end_collection(config, edge, "to")
+        except AmbiguousEdgeEndError as exc:
+            raise R2RMLError(str(exc)) from None
+        from_entity = entity_by_collection.get(from_coll) if from_coll else None
+        to_entity = entity_by_collection.get(to_coll) if to_coll else None
         if from_entity is None or to_entity is None:
             skipped_edges.append(
                 f"{edge.edge_collection} ({edge.from_collection}->{edge.to_collection})"

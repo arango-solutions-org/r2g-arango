@@ -309,6 +309,8 @@ CHANGED: dict[str, Any] = {
     "EdgeDefinition.to_collection": "members",
     "EdgeDefinition.from_fields": ["writer_id"],
     "EdgeDefinition.to_fields": ["author_no"],
+    "EdgeDefinition.from_target_collection": "loans_open",
+    "EdgeDefinition.to_target_collection": "members_active",
     "EdgeDefinition.term": LIB + "wrote",
 }
 

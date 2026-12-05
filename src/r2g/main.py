@@ -15,7 +15,12 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager, refuse_unreachable_edges, selected_keys
+from r2g.config import (
+    ConfigManager,
+    edge_end_collection,
+    refuse_unreachable_edges,
+    selected_keys,
+)
 from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
@@ -265,7 +270,6 @@ def transform_edges(
 
         reader = DumpReader(dump_file, table=table_def)
         out_path = Path(output_file)
-        target_by_source = ConfigManager.target_by_source_table(mapping)
         transformers = [
             (
                 e,
@@ -274,8 +278,8 @@ def transform_edges(
                     table_def,
                     key_separator=mapping.key_separator,
                     source_key_fields=selected_keys(mapping).get(e.from_collection),
-                    from_name=target_by_source.get(e.from_collection),
-                    to_name=target_by_source.get(e.to_collection),
+                    from_name=edge_end_collection(mapping, e, "from"),
+                    to_name=edge_end_collection(mapping, e, "to"),
                 ),
             )
             for e in matching
@@ -427,7 +431,6 @@ def transform_all(
                 summary.append((target_coll, "document", n))
                 progress.advance(task_id)
 
-            target_by_source = ConfigManager.target_by_source_table(mapping)
             for edge, dump_path, table_def in edge_jobs:
                 progress.update(task_id, description=f"Edges: {edge.edge_collection}")
                 out_file = out_root / f"{edge.edge_collection}.jsonl"
@@ -436,8 +439,8 @@ def transform_all(
                     table_def,
                     key_separator=mapping.key_separator,
                     source_key_fields=selected_keys(mapping).get(edge.from_collection),
-                    from_name=target_by_source.get(edge.from_collection),
-                    to_name=target_by_source.get(edge.to_collection),
+                    from_name=edge_end_collection(mapping, edge, "from"),
+                    to_name=edge_end_collection(mapping, edge, "to"),
                 )
                 reader = DumpReader(str(dump_path), table=table_def)
                 n = 0

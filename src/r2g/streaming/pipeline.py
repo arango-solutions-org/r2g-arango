@@ -180,13 +180,6 @@ class StreamingPipeline:
         """The :class:`LpgLayout` when this project opted in, else ``None``."""
         return self.config.lpg if self.config.graph_layout == "lpg" else None
 
-    def _labels_for_source_table(self, source_table: str) -> list[str] | None:
-        """The full LPG label set for the collection mapping a table lands in."""
-        for cm in self.config.collections.values():
-            if cm.source_table == source_table:
-                return cm.labels
-        return None
-
     def _prepare_lpg_collections(self) -> None:
         """Create the two shared LPG collections, with their indexes, **once**.
 
@@ -596,21 +589,23 @@ class StreamingPipeline:
             if self._should_skip_collection(w, edge_name):
                 return (edge_name, 0)
 
-        from r2g.config import ConfigManager, selected_keys
+        from r2g.config import edge_end_mapping, selected_keys
 
-        target_by_source = ConfigManager.target_by_source_table(self.config)
+        # Each end through the one rule every reader uses (r2g-arango#176): the
+        # collection the relationship names, where its table is mapped more than once.
+        ends = [edge_end_mapping(self.config, edge_def, end) for end in ("from", "to")]
         transformer = EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
             source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
-            from_name=target_by_source.get(edge_def.from_collection),
-            to_name=target_by_source.get(edge_def.to_collection),
+            from_name=ends[0].target_collection if ends[0] is not None else None,
+            to_name=ends[1].target_collection if ends[1] is not None else None,
             # The endpoints' FULL label sets, so the copies on the edge match
             # what the node documents carry (P13.13). Passing only the primary
             # label would make filters on any additional label silently miss.
-            from_labels=self._labels_for_source_table(edge_def.from_collection),
-            to_labels=self._labels_for_source_table(edge_def.to_collection),
+            from_labels=ends[0].labels if ends[0] is not None else None,
+            to_labels=ends[1].labels if ends[1] is not None else None,
             lpg=lpg,
         )
 
