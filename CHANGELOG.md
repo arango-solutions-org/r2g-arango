@@ -7,6 +7,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-07
+
 ### Fixed
 
 - **An ontology that maps two classes to one table imports both (#187, PRD P6.12).** The import
@@ -1942,7 +1944,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
