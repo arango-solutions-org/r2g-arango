@@ -104,6 +104,11 @@ def save_changes(saved: MappingConfig | None, new: MappingConfig) -> list[Item]:
         if old_d.get(key) != new_d.get(key):
             items.append(Item(f"mapping/{key}", (PROJECT_WIDE,), (key,)))
 
+    def siblings(config: MappingConfig, tables: set[str], key: str) -> list[str | None]:
+        """The classes of the other collections mapped from ``tables``."""
+        return [c.term for k, c in config.collections.items()
+                if c.source_table in tables and k != key]
+
     for key in sorted(set(old.collections) | set(new.collections)):
         o: CollectionMapping | None = old.collections.get(key)
         n: CollectionMapping | None = new.collections.get(key)
@@ -111,7 +116,15 @@ def save_changes(saved: MappingConfig | None, new: MappingConfig) -> list[Item]:
         nd = None if n is None else _dump(n)
         if od == nd:
             continue
-        terms = _unique([*([o.term] if o is not None else []), *([n.term] if n is not None else [])])
+        # A collection reads its source table's rows, so a change to one is also
+        # checked under every class the table is mapped to, before and after. Without
+        # that, a second collection added on another class's table under one's own
+        # class would be approved on that class alone, and the owner's next load would
+        # write the table's rows into it (r2g-arango#179 follow-up).
+        tables = {c.source_table for c in (o, n) if c is not None}
+        terms = _unique([*([o.term] if o is not None else []),
+                         *([n.term] if n is not None else []),
+                         *siblings(old, tables, key), *siblings(new, tables, key)])
         items.append(Item(f"collections/{key}", terms, _differing(od, nd)))
 
     def by_identity(config: MappingConfig) -> dict[str, list[EdgeDefinition]]:

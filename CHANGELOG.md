@@ -14,6 +14,27 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumer that needs 0.18. Nothing r2g produces changes: 0.18.0 adds bulk-read sessions to its
   DuckDB and Databricks connectors, which r2g does not use, and leaves the analysis output and
   every schema fingerprint as they were.
+- **A table may be mapped to more than one document collection in the Studio, the MCP server and
+  a migration (PRD P1.11, P14.9, P14.18).** 0.19.0 loads such a mapping into every collection on
+  every path, but `validate_config` still refused it with "a load writes only one of them, so map
+  it once", which no longer held. That refusal came from 0.12.0's sensitive-field gate fix: while a
+  load wrote only one of the collections, the gate could exclude a column from one while the other
+  was written. Each collection is now gated on its own fields, and a security review tried fifteen
+  mappings (a decoy collection first and last, masks, exclusions and expressions on one but not
+  the other, three collections) on the load and migrate routes without getting a sensitive column
+  through, so the refusal is gone. Three things it covered for are fixed with it:
+  - **A change to a collection is checked under every class its table is mapped to.** A second
+    collection added on another class's table under one's own class was approved on that class
+    alone, and the owner's next load wrote the table's rows into it. Under a control plane, adding,
+    changing or removing a collection now also needs the classes of the other collections mapped
+    from the same table.
+  - **The entitlement report's edge levels no longer depend on the order of the collections.** An
+    edge takes the level of the collection its end uses (the highest of the table's collections
+    while the end is unnamed), so the suggested RBAC and the Rego policy grant it at that level.
+    `collection_levels`, keyed by source table, holds the highest of the table's collections.
+  - **A cross-source join-key binding names each collection that stores the key** (P6.7), not the
+    last one mapped from the table, which might exclude the column. A table mapped once binds as
+    before.
 
 ## [0.19.0] — 2026-12-07
 
