@@ -201,3 +201,84 @@ def test_the_r2rml_hash_reaches_both_collections(order):
     coverage = Coverage(covered=("accounts", "orders", "placed_by", "profiles"), unchecked=())
     assert hashed_collections(coverage, config, writes) == {
         "accounts", "orders", "placed_by", "profiles"}
+
+
+# --- What reads a table's level or key, with the collections in both orders ------------
+#
+# Found by the security review that lifted the one-collection-per-table refusal: these
+# kept one collection per table, the last one mapped, so their output turned on order.
+
+
+def _people_schema() -> Schema:
+    from r2g.types import Classification
+
+    return Schema(tables={
+        "people": Table(name="people", primary_key=["id"], columns=[
+            Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
+            Column(name="email", data_type="text"),
+            Column(name="ssn", data_type="text",
+                   classification=Classification(tags=["PII.Sensitive"]))]),
+        "orders": Table(name="orders", primary_key=["id"], columns=[
+            Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
+            Column(name="person_id", data_type="integer")]),
+    })
+
+
+FULL = {"source_table": "people", "target_collection": "people_full",
+        "field_mappings": {"email": "contact_email"}}
+PUBLIC = {"source_table": "people", "target_collection": "people_public",
+          "exclude_fields": ["ssn", "email"]}
+PEOPLE_ORDERS = ({"full": FULL, "public": PUBLIC}, {"public": PUBLIC, "full": FULL})
+
+
+@pytest.mark.parametrize("people", PEOPLE_ORDERS, ids=["full-first", "public-first"])
+def test_an_edge_takes_the_level_of_the_collection_it_names(people):
+    """placed_by names people_full, which keeps ssn, so it is restricted whatever the
+    order; the table's own level is the higher of its two collections."""
+    from r2g.governance import build_entitlement_report
+
+    config = MappingConfig.model_validate({
+        "collections": {**people, "orders": {"source_table": "orders",
+                                             "target_collection": "orders"}},
+        "edges": [{"edge_collection": "placed_by", "from_collection": "orders",
+                   "to_collection": "people", "to_target_collection": "people_full",
+                   "from_field": "person_id", "to_field": "id"}]})
+    report = build_entitlement_report(config, _people_schema(), threshold="confidential")
+    assert report.edge_levels == {"placed_by": "restricted"}
+    assert report.collection_levels["people"] == "restricted"
+    # Named the other way, the edge joins only public data.
+    config.edges[0].to_target_collection = "people_public"
+    assert build_entitlement_report(config, _people_schema()).edge_levels == {
+        "placed_by": "public"}
+
+
+@pytest.mark.parametrize("people", PEOPLE_ORDERS, ids=["full-first", "public-first"])
+def test_a_join_key_binds_the_collection_that_stores_it(people):
+    """people_public excludes email, so the email join key binds people_full, by its
+    stored name, whatever the order; another source's table stays unresolved."""
+    from r2g.csi import mapping_to_csi
+
+    config = MappingConfig.model_validate({
+        "collections": people, "edges": [],
+        "shared_keys": [{"key": "email", "concept": "Email", "bindings": [
+            {"source": "src", "table": "people", "column": "email"},
+            {"source": "crm", "table": "contacts", "column": "email"}]}]})
+    (key,) = mapping_to_csi(config, _people_schema())["conceptualModel"]["joinKeys"]
+    assert key["bindings"] == [
+        {"source": "src", "table": "people", "column": "email",
+         "entity": "PeopleFull", "field": "contact_email"},
+        {"source": "crm", "table": "contacts", "column": "email"}]
+
+
+@pytest.mark.parametrize("people", PEOPLE_ORDERS, ids=["full-first", "public-first"])
+def test_a_join_key_both_collections_store_binds_both(people):
+    from r2g.csi import mapping_to_csi
+
+    both = {k: {**v, "exclude_fields": ["ssn"]} for k, v in people.items()}
+    config = MappingConfig.model_validate({
+        "collections": both, "edges": [],
+        "shared_keys": [{"key": "email", "concept": "Email", "bindings": [
+            {"source": "src", "table": "people", "column": "email"}]}]})
+    (key,) = mapping_to_csi(config, _people_schema())["conceptualModel"]["joinKeys"]
+    assert sorted((b["entity"], b["field"]) for b in key["bindings"]) == [
+        ("PeopleFull", "contact_email"), ("PeoplePublic", "email")]

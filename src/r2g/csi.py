@@ -682,17 +682,37 @@ def _join_key_labels(config: MappingConfig, *, join_tables: bool = True) -> set:
     }
 
 
+def _keeps_column(cm: CollectionMapping, column: str) -> bool:
+    """Whether ``cm`` stores ``column``: not excluded, and included where a list is given."""
+    if cm.include_fields is not None and column not in cm.include_fields:
+        return False
+    return column not in (cm.exclude_fields or ())
+
+
+def _join_key_collections(config: MappingConfig, table: str, column: str) -> List[CollectionMapping]:
+    """The collections a join-key binding on ``table.column`` names (P6.7).
+
+    Each of the table's collections that stores the column, or every one of them when
+    none does, so a table mapped once binds as it always has. A table mapped to several
+    collections binds each that holds the key, whatever their order (r2g-arango#179),
+    rather than the last one mapped, which may not store the column at all.
+    """
+    from r2g.config import table_collections
+
+    found = table_collections(config, table)
+    return [cm for cm in found if _keeps_column(cm, column)] or found
+
+
 def _join_key_bindings(config: MappingConfig) -> List[Tuple[CollectionMapping, str]]:
     """Each declared cross-source join-key binding (P6.7) as (entity collection, label)."""
-    collection_by_source_table = {cm.source_table: cm for cm in config.collections.values()}
     bindings: List[Tuple[CollectionMapping, str]] = []
     for sk in config.shared_keys:
         for b in sk.bindings:
-            cm_b = collection_by_source_table.get(b.table)
-            if cm_b is None or not is_entity_collection(cm_b):
-                continue
-            stored = cm_b.field_mappings.get(b.column, b.column)
-            bindings.append((cm_b, owl_property_name(stored)))
+            for cm_b in _join_key_collections(config, b.table, b.column):
+                if not is_entity_collection(cm_b):
+                    continue
+                stored = cm_b.field_mappings.get(b.column, b.column)
+                bindings.append((cm_b, owl_property_name(stored)))
     return bindings
 
 
@@ -997,11 +1017,6 @@ def mapping_to_csi(
             )
         physical_entities[name] = entity_physical
 
-    # Source-table → collection, needed both for the join-key label set here and
-    # the join-key bindings emitted further below.
-    collection_by_source_table = {
-        cm.source_table: cm for cm in config.collections.values()
-    }
     # Conceptual labels that are declared cross-source join keys (P6.7). A join
     # key is deliberately shared across entities, so the collision resolver must
     # keep it bare on every binding entity — qualifying it would rename the very
@@ -1051,11 +1066,6 @@ def mapping_to_csi(
     # name a table, not a relationship.
     from r2g.config import ConfigManager
 
-    target_by_source = {
-        cm.source_table: cm.target_collection for cm in config.collections.values()
-    }
-    # ``collection_by_source_table`` (source table → CollectionMapping) is built
-    # above, before label resolution, and reused for the join-key bindings below.
     conceptual_relationships: List[Dict[str, Any]] = []
     physical_relationships: Dict[str, Dict[str, Any]] = {}
     for edge in config.edges:
@@ -1098,8 +1108,7 @@ def mapping_to_csi(
             hub.update({"source": sk.hub_source, "table": sk.hub_table, "column": sk.hub_column})
         bindings: List[Dict[str, Any]] = []
         for b in sk.bindings:
-            collection = target_by_source.get(b.table)
-            binding: Dict[str, Any] = {
+            base: Dict[str, Any] = {
                 "source": b.source,
                 "table": b.table,
                 # The SQL column, for the relational leg.
@@ -1107,22 +1116,23 @@ def mapping_to_csi(
             }
             # Only tables mapped by *this* project resolve to a conceptual
             # entity; the other sources' tables are named but unresolved here.
-            if collection is not None:
+            # A table mapped to several collections binds each one that stores
+            # the key (``_join_key_collections``).
+            mapped = _join_key_collections(config, b.table, b.column)
+            if not mapped:
+                bindings.append(base)
+            for cm_b in mapped:
+                binding = dict(base)
                 binding["entity"] = entity_name_by_collection.get(
-                    collection, owl_entity_name(collection)
+                    cm_b.target_collection, owl_entity_name(cm_b.target_collection)
                 )
                 # ``field`` is the *stored ArangoDB attribute*, matching the
                 # meaning it carries everywhere else in this document — so it
                 # must go through field_mappings. Emitting the source column
                 # here would hand the federated executor an attribute that does
                 # not exist on the documents it bind-joins.
-                cm_for_table = collection_by_source_table.get(b.table)
-                binding["field"] = (
-                    cm_for_table.field_mappings.get(b.column, b.column)
-                    if cm_for_table is not None
-                    else b.column
-                )
-            bindings.append(binding)
+                binding["field"] = cm_b.field_mappings.get(b.column, b.column)
+                bindings.append(binding)
         join_keys.append(
             {
                 "key": sk.key,
