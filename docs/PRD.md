@@ -148,7 +148,8 @@ flowchart LR
     TOPO["Topology edges"] --> PIN["EntityProxyIn<br/>(stable _key)"]
     PIN -->|hasVersion| V0["Entity v0<br/>(current: expired=NEVER)"]
     PIN -->|hasVersion| V1["Entity v1<br/>(historical: expired=T)"]
-    ENT["Entity"] -->|outbound version link| POUT["EntityProxyOut"]
+    V0 -->|outbound version link| POUT["EntityProxyOut"]
+    V1 -->|outbound version link| POUT
 ```
 
 | ID | Requirement | Description | Pre-requisite |
