@@ -329,3 +329,77 @@ def test_import_rejects_non_equivalent_serializations(tmp_path, monkeypatch):
 
     assert manager.list_ontologies() == []
     assert not any((tmp_path / "ontologies").glob("[!.]*"))
+
+
+# --- Two entities on one table (r2g-arango#187) -----------------------------------------
+
+
+def _two_on_accounts(order=("Account", "Customer"), *, customer_key=None, to_entity="Account"):
+    """The fixture bundle plus a Customer entity on ACCOUNTS, listed in ``order``."""
+    bundle = _bundle()
+    bundle["conceptualSchema"]["entities"].append({
+        "name": "Customer", "term": "https://example.test/Customer",
+        "properties": [{"name": "accountId", "term": "https://example.test/customerId"}]})
+    bundle["conceptualSchema"]["relationships"][0]["toEntity"] = to_entity
+    entities = bundle["physicalMapping"]["entities"]
+    entities["Customer"] = {"style": "TABLE", "tableName": "ACCOUNTS",
+                            "primaryKey": customer_key or ["ACCOUNT_ID"],
+                            "properties": {"accountId": {"columnName": "ACCOUNT_ID"}}}
+    bundle["physicalMapping"]["entities"] = {k: entities[k] for k in (*order, "Contact")}
+    return bundle
+
+
+@pytest.mark.parametrize("order", [("Account", "Customer"), ("Customer", "Account")])
+def test_two_entities_on_one_table_are_two_collections_whatever_the_order(order):
+    mapping, report = compile_ontology_mapping(_two_on_accounts(order), _schema())
+    assert report.issues == []
+    assert {k: (c.source_table, c.target_collection, c.term)
+            for k, c in mapping.collections.items()} == {
+        "Account": ("ACCOUNTS", "Account", "https://example.test/Account"),
+        "Customer": ("ACCOUNTS", "Customer", "https://example.test/Customer"),
+        "CONTACTS_VIEW": ("CONTACTS_VIEW", "Contact", "https://example.test/Contact"),
+    }
+    assert report.matched_entities == 3
+
+
+@pytest.mark.parametrize("to_entity", ["Account", "Customer"])
+def test_a_relationship_to_the_shared_table_names_its_entity(to_entity):
+    """P1.10: the end of a relationship on a table several collections map names one."""
+    from r2g.config import edge_end_problems
+
+    mapping, report = compile_ontology_mapping(_two_on_accounts(to_entity=to_entity), _schema())
+    assert report.issues == []
+    (edge,) = mapping.edges
+    assert (edge.to_collection, edge.to_target_collection) == ("ACCOUNTS", to_entity)
+    assert edge.from_target_collection is None  # CONTACTS_VIEW has one entity
+    assert edge_end_problems(mapping) == []
+
+
+def test_a_relationship_whose_entity_is_not_on_the_shared_table_is_reported():
+    mapping, report = compile_ontology_mapping(_two_on_accounts(to_entity="Contact"), _schema())
+    assert [i.code for i in report.issues] == ["relationship-end-ambiguous"]
+    assert mapping.edges == [] and not report.executable
+
+
+def test_entities_on_one_table_must_agree_on_its_identity():
+    mapping, report = compile_ontology_mapping(
+        _two_on_accounts(customer_key=["DISPLAY_NAME"]), _schema())
+    assert "identity-conflict" in [i.code for i in report.issues]
+    assert not report.executable
+
+
+def test_a_table_one_entity_maps_keeps_the_tables_name_as_its_key():
+    mapping, _ = compile_ontology_mapping(_bundle(), _schema())
+    assert sorted(mapping.collections) == ["ACCOUNTS", "CONTACTS_VIEW"]
+
+
+def test_an_entity_named_like_another_table_is_reported_not_overwritten():
+    """An entity on a shared table is keyed by its name; if that is another table's key,
+    neither collection silently replaces the other."""
+    bundle = _two_on_accounts()
+    entities = bundle["physicalMapping"]["entities"]
+    entities["CONTACTS_VIEW"] = entities.pop("Customer")
+    bundle["conceptualSchema"]["entities"][-1]["name"] = "CONTACTS_VIEW"
+    mapping, report = compile_ontology_mapping(bundle, _schema())
+    assert [i.code for i in report.issues].count("collection-key-collision") == 2
+    assert "CONTACTS_VIEW" not in mapping.collections and not report.executable

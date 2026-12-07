@@ -7,6 +7,22 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-07
+
+### Fixed
+
+- **An ontology that maps two classes to one table imports both (#187, PRD P6.12).** The import
+  built one collection per source table, so when two classes mapped the same table the second
+  replaced the first: the mapping kept one collection, named and classed after whichever class the
+  bundle listed last, and the reconciliation report said nothing. Under a control plane the
+  collection's class decides who may change and load it, so the other class's policy no longer
+  applied. Now each class becomes its own collection. A table that one class maps keeps the
+  table's name as its key, so existing imports are unchanged; a table that several classes map gets
+  one collection per class, keyed by the class, and a relationship on it names its class's
+  collection (P1.10). The reconciliation report refuses three cases instead of guessing: classes on
+  one table that select different identities, a relationship end whose class is not on its table,
+  and a class whose collection key is also another table's.
+
 ## [0.19.1] — 2026-12-07
 
 ### Changed
@@ -1928,7 +1944,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
