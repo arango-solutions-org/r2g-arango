@@ -2859,11 +2859,9 @@ def create_app(
         cfg = catalog.get_catalog(name)
         if cfg is None:
             raise HTTPException(status_code=404, detail=f"Catalog '{name}' not found")
-        token = cfg.token
-        if token and token.startswith("$"):
-            token = os.environ.get(token[1:], token)
+        token = resolve_env_ref(cfg.token) if cfg.token else None
         return create_catalog_provider(
-            cfg.provider_type, cfg.endpoint, name=cfg.name, token=token or None, params=cfg.params
+            cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
         )
 
     @app.get("/api/catalogs")
