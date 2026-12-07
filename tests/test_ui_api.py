@@ -1863,6 +1863,26 @@ class TestCatalogEndpoints:
         assert resp.status_code == 200
         assert resp.json()[0]["name"] == "pg"
 
+    @pytest.mark.parametrize("stored, sent", [
+        ("$R2G_CATALOG_TOKEN", "tok-from-env"),  # a reference is read
+        ("", None),                              # no token: none sent
+    ])
+    def test_browse_resolves_an_env_reference_token(self, client, monkeypatch, stored, sent):
+        monkeypatch.setenv("R2G_CATALOG_TOKEN", "tok-from-env")
+        client.post("/api/catalogs", json={
+            "name": "corp", "provider_type": "openmetadata",
+            "endpoint": "http://h:8585", "token": stored,
+        })
+        sent_tokens = []
+
+        def create(*a, **k):
+            sent_tokens.append(k["token"])
+            return self._fake_provider()
+
+        monkeypatch.setattr("r2g.catalogs.base.create_catalog_provider", create)
+        assert client.get("/api/catalogs/corp/browse").status_code == 200
+        assert sent_tokens == [sent]
+
     def test_browse_unknown_catalog_404(self, client):
         assert client.get("/api/catalogs/nope/browse").status_code == 404
 

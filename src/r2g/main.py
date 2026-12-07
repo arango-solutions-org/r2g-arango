@@ -3510,8 +3510,9 @@ def source_infer_fks(
     from r2g.connectors.base import normalize_source_type
     from r2g.fk_inference import (
         InferenceOptions,
-        create_value_sampler,
+        closing_samplers,
         infer_foreign_keys,
+        source_value_sampler,
     )
 
     mgr = _get_catalog()
@@ -3529,13 +3530,7 @@ def source_infer_fks(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = create_value_sampler(
-            source.source_type,
-            source.connection_string,
-            pg_schema=snap.pg_schema,
-            source_params=source.source_params,
-            limit=sample_limit,
-        )
+        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV sources (got "
@@ -3559,11 +3554,8 @@ def source_infer_fks(
         sampler = gated
 
     opts = InferenceOptions(min_confidence=min_confidence, sample_overlap=bool(sampler))
-    try:
+    with closing_samplers(sampler):
         candidates = infer_foreign_keys(snap.schema_data, options=opts, sampler=sampler)
-    finally:
-        if sampler is not None:
-            sampler.close()
 
     if not candidates:
         console.print("[dim]No FK candidates met the confidence threshold.[/dim]")
@@ -3671,6 +3663,7 @@ def shared_keys_infer(
     """
     from rich.table import Table as RichTable
 
+    from r2g.fk_inference import closing_samplers
     from r2g.xsk import SharedKeyOptions, infer_shared_keys
 
     mgr = _get_catalog()
@@ -3700,19 +3693,13 @@ def shared_keys_infer(
 
     samplers = {}
     if sample:
-        from r2g.fk_inference import create_value_sampler
+        from r2g.fk_inference import source_value_sampler
 
         for source_name in schemas:
             source = mgr.get_source(source_name)
             snap = mgr.get_latest_snapshot(source_name)
             try:
-                sampler = create_value_sampler(
-                    source.source_type,
-                    source.connection_string,
-                    pg_schema=snap.pg_schema,
-                    source_params=source.source_params,
-                    limit=sample_limit,
-                )
+                sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
             except Exception as err:  # noqa: BLE001
                 console.print(f"[yellow]Sampler init failed for '{source_name}': {err}[/yellow]")
                 sampler = None
@@ -3726,15 +3713,8 @@ def shared_keys_infer(
     opts = SharedKeyOptions(
         min_confidence=min_confidence, sample_overlap=sample, sample_limit=sample_limit
     )
-    try:
+    with closing_samplers(*samplers.values()):
         result = infer_shared_keys(schemas, options=opts, samplers=samplers)
-    finally:
-        for sampler in samplers.values():
-            if sampler is not None:
-                try:
-                    sampler.close()
-                except Exception:  # noqa: BLE001
-                    pass
 
     console.print(
         f"[dim]Considered {len(result.sources_considered)} sources: "
@@ -3841,7 +3821,7 @@ def source_analyze_denorm(
 
     from r2g.connectors.base import normalize_source_type
     from r2g.denorm import AnalyzeOptions, analyze_denormalization, remediation_hint, with_hints
-    from r2g.fk_inference import create_value_sampler
+    from r2g.fk_inference import closing_samplers, source_value_sampler
 
     mgr = _get_catalog()
     source = mgr.get_source(name)
@@ -3858,13 +3838,7 @@ def source_analyze_denorm(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = create_value_sampler(
-            source.source_type,
-            source.connection_string,
-            pg_schema=snap.pg_schema,
-            source_params=source.source_params,
-            limit=sample_limit,
-        )
+        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV "
@@ -3893,11 +3867,8 @@ def source_analyze_denorm(
         min_confidence=min_confidence,
         no_sample_columns=excluded,
     )
-    try:
+    with closing_samplers(sampler):
         findings = analyze_denormalization(snap.schema_data, options=opts, sampler=sampler)
-    finally:
-        if sampler is not None and hasattr(sampler, "close"):
-            sampler.close()
 
     if as_json:
         console.print_json(_json.dumps(with_hints(findings)))
@@ -3930,27 +3901,16 @@ def source_analyze_denorm(
 # ── External data catalog commands (Phase 8) ─────────────────────────
 
 
-def _resolve_env_ref(value: str) -> str:
-    """Resolve a ``$ENV_VAR`` reference to its environment value.
-
-    A leading ``$`` means "read this from the environment" (same convention as
-    source connection strings), so secrets can stay out of the catalog. A plain
-    value is returned unchanged.
-    """
-    if value and value.startswith("$"):
-        return os.environ.get(value[1:], value)
-    return value
-
-
 def _get_catalog_provider(mgr, name: str):
     """Build a live catalog provider from a registered catalog config, or exit."""
     from r2g.catalogs.base import create_catalog_provider
+    from r2g.security import resolve_env_ref
 
     cfg = mgr.get_catalog(name)
     if cfg is None:
         console.print(f"[red]Catalog '{name}' not found.[/red] Register it with `r2g catalog add`.")
         raise typer.Exit(code=1)
-    token = _resolve_env_ref(cfg.token) if cfg.token else None
+    token = resolve_env_ref(cfg.token) if cfg.token else None
     return create_catalog_provider(
         cfg.provider_type,
         cfg.endpoint,
@@ -4632,10 +4592,12 @@ def ontology_suggest(
         console.print(f"[red]Unknown --engine '{engine}'. Expected 'llm' or 'rsa'.[/red]")
         raise typer.Exit(code=1)
 
-    resolved_key = _resolve_env_ref(api_key) if api_key else None
+    from r2g.security import resolve_env_ref
+
+    resolved_key = resolve_env_ref(api_key) if api_key else None
 
     if engine_norm == "rsa":
-        from r2g.rsa_ontology import propose_ontology_from_schema
+        from r2g.rsa_ontology import propose_ontology_from_schema, rsa_provenance
 
         rsa_provider = provider if refine else None
         if not as_json:
@@ -4654,26 +4616,9 @@ def ontology_suggest(
             console.print(f"[red]Ontology analysis failed:[/red] {e}")
             raise typer.Exit(code=1)
 
-        llm_info = rsa_meta.get("llm") if isinstance(rsa_meta, dict) else None
-        provenance = {
-            "engine": "relational-schema-analyzer",
-            "refined": bool(refine),
-            "provider": provider if refine else None,
-            "model": (model or "(provider default)") if refine else None,
-            "domain_hint": domain,
-            "table_count": len(schema.tables),
-            "analyzer_confidence": rsa_meta.get("confidence") if isinstance(rsa_meta, dict) else None,
-            "detected_patterns": rsa_meta.get("detectedPatterns") if isinstance(rsa_meta, dict) else None,
-            "review_required": rsa_meta.get("reviewRequired") if isinstance(rsa_meta, dict) else None,
-            "physical_schema_fingerprint": (
-                rsa_meta.get("physicalSchemaFingerprint") if isinstance(rsa_meta, dict) else None
-            ),
-            "llm_refinement": llm_info,
-            "proposed_collections": len(proposal.collections),
-            "proposed_edges": len(proposal.edges),
-            "proposed_renames": len(proposal.renames),
-            "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-        }
+        provenance = rsa_provenance(proposal, rsa_meta, table_count=len(schema.tables),
+                                    refine=refine, provider=provider, model=model,
+                                    domain=domain)
     else:
         from r2g.llm import create_llm_provider
         from r2g.llm.base import OntologyRequest
@@ -4683,6 +4628,7 @@ def ontology_suggest(
         sampled_columns = 0
         grounding = ""
         if sample or ground:
+            from r2g.fk_inference import closing_samplers
             from r2g.llm.grounding import build_grounding
             from r2g.llm.sampling import build_sampler_for_source, collect_samples
 
@@ -4697,7 +4643,7 @@ def ontology_suggest(
                     "[yellow]Value sampling unavailable for this source; "
                     "proceeding metadata-only.[/yellow]"
                 )
-            try:
+            with closing_samplers(sampler):
                 if sample and sampler is not None:
                     samples = collect_samples(
                         sampler, schema, per_column=max(1, samples_per_column)
@@ -4705,11 +4651,6 @@ def ontology_suggest(
                     sampled_columns = sum(len(cols) for cols in samples.values())
                 if ground:
                     grounding = build_grounding(schema, sampler=sampler)
-            finally:
-                if sampler is not None:
-                    close = getattr(sampler, "close", None)
-                    if callable(close):
-                        close()
 
         try:
             digest = build_schema_digest(

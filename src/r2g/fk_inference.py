@@ -21,7 +21,9 @@ a thin r2g-facing layer over that shared core:
   :meth:`sample_values` (r2g's Phase-10c value-sampling probe, consumed by
   ``r2g.llm.sampling``). The FK-overlap ``__call__`` and the Phase-11
   denormalization probes are inherited unchanged.
-- :func:`create_value_sampler` builds the r2g sampler subclasses for a source.
+- :func:`create_value_sampler` builds the r2g sampler subclasses for a source;
+  :func:`source_value_sampler` builds one for a catalog source, and
+  :func:`closing_samplers` closes what the CLI and the Studio opened.
 
 See ``docs/internal/DESIGN-rsa-compat-layer.md`` (Stage 2, steps 4–5).
 
@@ -33,6 +35,8 @@ accepted suggestions use the existing ``EdgeDefinition`` model (see
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Optional, Sequence
 
 # The heuristic engine, options, the InferredForeignKey model, and the concrete
@@ -421,3 +425,39 @@ def create_value_sampler(
             null_values=null_values_param(params),
         )
     return None
+
+
+def source_value_sampler(source: Any, pg_schema: str, limit: int):
+    """:func:`create_value_sampler` for a catalog source (its type, connection and params).
+
+    ``pg_schema`` is the snapshot's namespace, so probes read the tables it describes.
+    """
+    return create_value_sampler(
+        source.source_type,
+        source.connection_string,
+        pg_schema=pg_schema,
+        source_params=source.source_params,
+        limit=limit,
+    )
+
+
+@contextmanager
+def closing_samplers(*samplers: Any) -> Iterator[None]:
+    """Close every sampler given on the way out, whether the work finished or failed.
+
+    ``None`` (a source with no sampler) is skipped. A sampler whose ``close`` fails is
+    logged and the others are still closed, so closing never turns a finished result
+    into an error.
+    """
+    try:
+        yield
+    finally:
+        for sampler in samplers:
+            close = getattr(sampler, "close", None)
+            if close is None:
+                continue
+            try:
+                close()
+            except Exception as err:  # noqa: BLE001
+                logger.warning("sampler_close_failed", sampler=type(sampler).__name__,
+                               error_type=type(err).__name__)

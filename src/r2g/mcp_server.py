@@ -12,7 +12,6 @@ Start with:  r2g mcp            (stdio, for Cursor / Claude Desktop)
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +83,7 @@ def _jailed_save_path(catalog_root: Path, save_path: str) -> Path:
 
 from r2g.security import redact_source_dump as _redact_source  # noqa: E402
 from r2g.security import redact_target_dump as _redact_target  # noqa: E402
+from r2g.security import resolve_env_ref  # noqa: E402
 
 # ── Catalog: Sources ─────────────────────────────────────────────────
 
@@ -254,11 +254,9 @@ def _build_catalog_provider(mgr: Any, name: str) -> Any:
     cfg = mgr.get_catalog(name)
     if cfg is None:
         raise ValueError(f"Catalog '{name}' not found. Register it with add_catalog.")
-    token = cfg.token
-    if token and token.startswith("$"):
-        token = os.environ.get(token[1:], token)
+    token = resolve_env_ref(cfg.token) if cfg.token else None
     return create_catalog_provider(
-        cfg.provider_type, cfg.endpoint, name=cfg.name, token=token or None, params=cfg.params
+        cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
     )
 
 

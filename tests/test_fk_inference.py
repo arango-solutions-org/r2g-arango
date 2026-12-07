@@ -9,8 +9,10 @@ from r2g.fk_inference import (
     MySQLValueSampler,
     PostgresValueSampler,
     SQLServerValueSampler,
+    closing_samplers,
     create_value_sampler,
     infer_foreign_keys,
+    source_value_sampler,
 )
 from r2g.types import Column, EdgeDefinition, ForeignKey, Schema, Table
 
@@ -675,6 +677,78 @@ class TestCreateValueSamplerDispatch:
 
     def test_unsupported_returns_none(self):
         assert create_value_sampler("snowflake", "snowflake://u:p@a/DB") is None
+
+
+def _source(**fields):
+    """A catalog :class:`~r2g.catalog.SourceConfig`."""
+    from datetime import datetime, timezone
+
+    from r2g.catalog import SourceConfig
+
+    now = datetime.now(timezone.utc)
+    return SourceConfig(created_at=now, updated_at=now, **fields)
+
+
+class TestSourceValueSampler:
+    def test_builds_from_the_sources_type_connection_and_params(self, tmp_path):
+        source = _source(name="files", source_type="csv", connection_string=str(tmp_path),
+                         source_params={"delimiter": ";", "null_values": ["NA"]})
+        s = source_value_sampler(source, "public", 500)
+        assert isinstance(s, CsvValueSampler)
+        assert (s.delimiter, s.null_values, s.limit) == (";", ("NA",), 500)
+
+    def test_reads_the_given_namespace(self):
+        source = _source(name="pg", connection_string="postgresql://u:p@h/db")
+        s = source_value_sampler(source, "sales", 100)
+        assert isinstance(s, PostgresValueSampler)
+        assert s.schema_name == "sales"
+
+
+class _Closable:
+    """A sampler's lifecycle surface: ``close(self) -> None``, as on RSA's samplers."""
+
+    def __init__(self, log: list[str], name: str, fails: bool = False) -> None:
+        self.log, self.name, self.fails = log, name, fails
+
+    def close(self) -> None:
+        self.log.append(self.name)
+        if self.fails:
+            raise OSError("connection reset")
+
+
+class TestClosingSamplers:
+    def test_closes_each_and_skips_none(self):
+        log: list[str] = []
+        with closing_samplers(_Closable(log, "a"), None, _Closable(log, "b")):
+            assert log == []
+        assert log == ["a", "b"]
+
+    def test_closes_when_the_work_fails_and_keeps_its_error(self):
+        log: list[str] = []
+        with pytest.raises(ValueError, match="engine"):
+            with closing_samplers(_Closable(log, "a")):
+                raise ValueError("engine")
+        assert log == ["a"]
+
+    def test_a_failing_close_is_logged_and_the_rest_still_close(self, monkeypatch):
+        import r2g.fk_inference as fk
+
+        warned: list[tuple[str, dict]] = []
+        monkeypatch.setattr(fk.logger, "warning", lambda event, **kw: warned.append((event, kw)))
+        log: list[str] = []
+        with closing_samplers(_Closable(log, "a", fails=True), _Closable(log, "b")):
+            pass
+        assert log == ["a", "b"]
+        assert warned == [("sampler_close_failed",
+                           {"sampler": "_Closable", "error_type": "OSError"})]
+
+    def test_closes_a_gated_sampler_through_to_the_one_it_wraps(self):
+        from r2g.fk_inference import GatedSampler
+
+        log: list[str] = []
+        with closing_samplers(GatedSampler(_Closable(log, "inner"), frozenset({"t.c"}))):
+            pass
+        assert log == ["inner"]
 
 
 class TestCandidateKeyTargeting:
