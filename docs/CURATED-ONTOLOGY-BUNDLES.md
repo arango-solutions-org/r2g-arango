@@ -6,7 +6,7 @@ does not give r2g permission to run the package on the operator's behalf.
 
 **Status (2026-12-02).** Steps 1–7 work today: import, reconciliation against a
 pinned snapshot, project creation and explicit rebase (PRD P6.11–P6.13, P6.15).
-Import needs relational-schema-analyzer 0.17 with its `owl` extra, which
+Import needs relational-schema-analyzer 0.17 or 0.18 with its `owl` extra, which
 `pip install 'r2g-arango[ui,ontology]'` installs; without it, import is refused
 with a message naming the missing package.
 The package itself — the ZIP, its content root, checksums, approval record,
@@ -17,7 +17,7 @@ is no download, and steps 9 onward and the sections *Approval boundary* and
 
 ## What must be ready
 
-- r2g installed with its `ontology` extra (relational-schema-analyzer 0.17
+- r2g installed with its `ontology` extra (relational-schema-analyzer 0.17 or 0.18
   with `owl`), for example `pip install 'r2g-arango[snowflake,ui,ontology]'`.
 - A registered Snowflake source. Enable **Include views** before taking the
   snapshot when the ontology maps views or materialized views.
