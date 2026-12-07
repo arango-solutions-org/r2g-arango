@@ -96,7 +96,7 @@ Each landed with tests that fail without its fix, after six independent reviews.
    CDC never produce.
 8. **Small surface fixes, one PR each:**
    - Studio table preview does not expand `$VAR` connection strings (`ui/server.py:1013`);
-     MCP does (`mcp_server.py:637`). Expand inside `preview_table_rows`. *Test.*
+     MCP does (`mcp_server.py:635`). Expand inside `preview_table_rows`. *Test.*
    - `transform-all` / `transform-nodes` / `transform-edges` ignore `graph_layout: lpg`
      (`main.py:271,395,415,827`) and write property-graph keys an LPG load would not;
      refuse LPG there, as `generators/arangoimport.py` does. *Test.*
@@ -109,8 +109,12 @@ Each landed with tests that fail without its fix, after six independent reviews.
    - `.env.example:6-12` placeholders, once copied to `.env`, override the
      integration conftest's compose defaults and silently skip the integration suite.
      *Test* (each uncommented key conftest reads equals conftest's default).
-   - Four hand-rolled `$NAME` resolvers ignore `${NAME}` (`main.py:3364`,
-     `ui/server.py:52,2300`, `mcp_server.py:258`) → `expand_env_vars`. `update_source`
+   - Resolved: one `$NAME` resolver, `security.resolve_env_ref` (`security.py:218`),
+     now reads every catalog token and API key in the CLI (`main.py:3913,4597`), the
+     Studio (`ui/server.py:2260,2862`) and the MCP server (`mcp_server.py:257`). It
+     reads a whole-string `$NAME` only, not `${NAME}` or a reference inside a longer
+     value, on purpose: a key or token is one secret, and inline expansion as
+     `expand_env_vars` does would let it pull other environment variables in. `update_source`
      does not normalise the source type (`catalog.py:439-448`) and `cdc-start` refuses
      a stored `postgres` alias (`main.py:1791-1793`) → `is_postgresql()`. *Test.* Low.
 
@@ -196,7 +200,7 @@ Each landed with tests that fail without its fix, after six independent reviews.
     `generate-csv-import`, `stream`, `selective-reload` and the Studio default to
     `replace`. Align, or document why.
 17. Every surface defaults the database to `_system`, which the Studio refuses to load
-    into (`ui/server.py:1439,2015`); the CLI and MCP write there without complaint.
+    into (`ui/server.py:1668,2577`); the CLI and MCP write there without complaint.
 18. Repository URLs name `ArthurKeen/r2g-arango` (CHANGELOG ×18, README badge,
     `pyproject.toml [project.urls]`) while PRs live on `arango-solutions-org`. The
     ArthurKeen repo is the PyPI publisher, so this may be deliberate; decide, then
