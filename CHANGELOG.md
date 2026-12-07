@@ -7,6 +7,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **r2g accepts relational-schema-analyzer 0.18.** The pin widens from `>=0.17.0,<0.18.0` to
+  `>=0.17.0,<0.19.0`, in the core dependencies and the `ontology` extra, so r2g installs beside a
+  consumer that needs 0.18. Nothing r2g produces changes: 0.18.0 adds bulk-read sessions to its
+  DuckDB and Databricks connectors, which r2g does not use, and leaves the analysis output and
+  every schema fingerprint as they were.
+
 ## [0.19.0] — 2026-12-07
 
 ### Changed
