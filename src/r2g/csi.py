@@ -1045,7 +1045,12 @@ def mapping_to_csi(
 
     # --- Conceptual + physical relationships: one per edge definition. ---
     # EdgeDefinition.from_collection / to_collection reference *source-table*
-    # names; resolve them to the collection names that actually hold the data.
+    # names; ConfigManager.edge_ends resolves them to the collection names that
+    # actually hold the data, through the one rule every reader uses
+    # (r2g-arango#176). This lookup is for the join-key bindings below, which
+    # name a table, not a relationship.
+    from r2g.config import ConfigManager
+
     target_by_source = {
         cm.source_table: cm.target_collection for cm in config.collections.values()
     }
@@ -1056,8 +1061,7 @@ def mapping_to_csi(
     for edge in config.edges:
         generated_type = owl_property_name(edge.edge_collection)
         rel_type = plan.relationship(generated_type) if plan is not None else generated_type
-        from_coll = target_by_source.get(edge.from_collection, edge.from_collection)
-        to_coll = target_by_source.get(edge.to_collection, edge.to_collection)
+        from_coll, to_coll = ConfigManager.edge_ends(config, edge)
         relationship: Dict[str, Any] = {
             "type": rel_type,
             "fromEntity": entity_name_by_collection.get(from_coll, owl_entity_name(from_coll)),

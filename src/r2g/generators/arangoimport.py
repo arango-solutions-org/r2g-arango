@@ -8,11 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from r2g.config import _base_pg_type_name, pg_type_to_json_type
+from r2g.config import _base_pg_type_name, edge_end_collection, pg_type_to_json_type
 from r2g.connectors.base import table_output_file
 from r2g.log import get_logger
 from r2g.security import one_line, scrub_dsn_credentials
-from r2g.types import CollectionMapping, MappingConfig, Schema
+from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 logger = get_logger(__name__)
 
@@ -157,6 +157,18 @@ def _target_collection_for_ref(config: MappingConfig, name: str) -> str:
     return mapping.target_collection if mapping is not None else name
 
 
+def _edge_end_collections(config: MappingConfig, edge: EdgeDefinition) -> tuple[str, str]:
+    """The collections ``edge`` starts and ends at, by the rule the loader uses
+    (r2g-arango#176): the collection it names where its table is mapped more than once.
+    An end naming no mapped table may still name a collection by key or name."""
+    return (
+        edge_end_collection(config, edge, "from")
+        or _target_collection_for_ref(config, edge.from_collection),
+        edge_end_collection(config, edge, "to")
+        or _target_collection_for_ref(config, edge.to_collection),
+    )
+
+
 def _script_environment(
     *,
     endpoint: str,
@@ -252,8 +264,7 @@ def _graph_relations(config: MappingConfig) -> list[str]:
     ends: dict[str, tuple[list[str], list[str]]] = {}
     for edge in config.edges:
         froms, tos = ends.setdefault(edge.edge_collection, ([], []))
-        for names, ref in ((froms, edge.from_collection), (tos, edge.to_collection)):
-            name = _target_collection_for_ref(config, ref)
+        for names, name in zip((froms, tos), _edge_end_collections(config, edge)):
             if name not in names:
                 names.append(name)
     return [
@@ -435,14 +446,8 @@ class ArangoImportGenerator:
                     ),
                     target_collection=edge.edge_collection,
                     edge_collection=edge.edge_collection,
-                    from_collection=_target_collection_for_ref(
-                        self.config,
-                        edge.from_collection
-                    ),
-                    to_collection=_target_collection_for_ref(
-                        self.config,
-                        edge.to_collection
-                    ),
+                    from_collection=_edge_end_collections(self.config, edge)[0],
+                    to_collection=_edge_end_collections(self.config, edge)[1],
                     from_fields=tuple(edge.from_fields),
                     to_fields=tuple(edge.to_fields),
                     command=self._build_import_command_for_script(
@@ -1079,14 +1084,7 @@ class CsvImportGenerator:
                 self.config,
                 edge.from_collection
             )
-            from_collection = _target_collection_for_ref(
-                self.config,
-                edge.from_collection
-            )
-            to_collection = _target_collection_for_ref(
-                self.config,
-                edge.to_collection
-            )
+            from_collection, to_collection = _edge_end_collections(self.config, edge)
             specs.append(
                 ImportCommandSpec(
                     mapping_id=edge.edge_collection,

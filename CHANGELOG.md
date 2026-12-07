@@ -9,6 +9,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A relationship on a table mapped to more than one collection names the collection it uses
+  (#176, PRD P1.10).** A relationship names its ends by source table, so where a mapping maps one
+  table to two collections it did not say which one it meant. The loader (bulk, streaming and
+  CDC), the named graph and the CSI and R2RML exports used the last collection mapped from the
+  table and the arangoimport script the first, so which collection got the edges depended on the
+  order of the mapping, while the permission check on a governed change counted every one. A
+  relationship now names the collection in `from_target_collection` / `to_target_collection` (its
+  `target_collection`), and every reader uses it. **A mapping that leaves it out is refused** on
+  every load path, and `validate_config` reports it, naming the relationship, the table and the
+  collections it could mean: such a mapping loaded until now, into the last collection mapped. To
+  keep the behaviour it had, name that collection; to put the relationship on both, write it twice,
+  once naming each. A mapping that maps each table once needs no change, and its file does not
+  change.
+
 - **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
   because 1.46.0 made `get_logger`'s `version` keyword-only and FastAPI's request telemetry, which
   passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
@@ -27,6 +41,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Snowflake listener passes its own. PostgreSQL change capture, `kafka-start` and
   `selective-reload` now log `cdc_mapping_hashes_settled` where they logged
   `snowflake_cdc_mapping_hashes_settled`.
+
+### Fixed
+
+- **The Studio's edge editor stores an end by its source table (#176).** It stored the name of the
+  collection picked, which the backend reads as a table, so an edge drawn to a renamed collection
+  failed validation. It stores the table, and the collection too where the table is mapped to more
+  than one. Saving the editor no longer drops the relationship's ontology property.
+- **The visualizer draws a relationship at the collection it uses**, not at its table's name, which
+  added a node of its own for a collection renamed from its table (#176).
+- **The sample mapping's relationship names its target table** (`users`), not its collection
+  (`user_vertices`), which `validate_config` refuses.
 
 ## [0.18.0] — 2026-12-04
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Set
+from typing import Any, Dict, Literal, Set
 
 import yaml
 
@@ -422,6 +422,94 @@ def key_field_issues(schema: Schema, config: MappingConfig) -> list[str]:
     return out
 
 
+class AmbiguousEdgeEndError(UnreachableEdgeError):
+    """A relationship's end names a table the mapping maps to several collections and
+    does not say which one it uses, or names a collection not mapped from it (#176)."""
+
+
+EdgeEnd = Literal["from", "to"]
+
+
+def table_collections(config: MappingConfig, table: str) -> list[CollectionMapping]:
+    """The collections ``table`` is mapped to that a relationship can start or end at:
+    its document collections, or every mapping of it when it has none."""
+    found = [cm for cm in config.collections.values() if cm.source_table == table]
+    return [cm for cm in found if cm.collection_type == "document"] or found
+
+
+def _end_of(edge: EdgeDefinition, end: EdgeEnd) -> tuple[str, str | None, str]:
+    if end == "from":
+        return edge.from_collection, edge.from_target_collection, "from_target_collection"
+    return edge.to_collection, edge.to_target_collection, "to_target_collection"
+
+
+def edge_end_collections(
+    config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd
+) -> list[CollectionMapping]:
+    """The collections ``edge``'s ``end`` uses: the one it names in
+    ``from_target_collection`` / ``to_target_collection``, else every collection its
+    table is mapped to. More than one only for a mapping :func:`edge_end_problems`
+    refuses, which a permission check reads as every one counting (#176)."""
+    table, named, _ = _end_of(edge, end)
+    found = table_collections(config, table)
+    if named:
+        return [cm for cm in found if cm.target_collection == named]
+    return found
+
+
+def _edge_end_problem(config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd) -> str | None:
+    table, named, field = _end_of(edge, end)
+    found = table_collections(config, table)
+    names = [cm.target_collection for cm in found]
+    label = (f"Relationship '{edge.edge_collection}' "
+             f"({edge.from_collection} -> {edge.to_collection})")
+    if named:
+        if named in names:
+            return None
+        mapped = f"it is mapped to {', '.join(names)}" if names else "it is not mapped"
+        return (f"{label} sets {field} to '{named}', which is not a collection mapped "
+                f"from {table}; {mapped}")
+    if len(names) > 1:
+        return (f"{label}: the mapping maps {table} to {len(names)} collections "
+                f"({', '.join(names)}), so the relationship must say which one it uses; "
+                f"set {field} to one of them")
+    return None
+
+
+def edge_end_problems(config: MappingConfig) -> list[str]:
+    """Relationship ends that do not resolve to exactly one collection (r2g-arango#176):
+    the end's table is mapped to more than one collection and the relationship does not
+    name one, or it names a collection not mapped from that table."""
+    out: list[str] = []
+    for edge in config.edges:
+        for end in ("from", "to"):
+            problem = _edge_end_problem(config, edge, end)
+            if problem:
+                out.append(problem)
+    return out
+
+
+def edge_end_mapping(
+    config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd
+) -> CollectionMapping | None:
+    """The collection mapping ``edge``'s ``end`` resolves to, the one rule every reader
+    of the mapping uses (r2g-arango#176). None when the end's table is not mapped, where
+    callers use the name as written, as they always have. Raises
+    :class:`AmbiguousEdgeEndError` for an end :func:`edge_end_problems` reports, rather
+    than picking one."""
+    problem = _edge_end_problem(config, edge, end)
+    if problem:
+        raise AmbiguousEdgeEndError(problem)
+    found = edge_end_collections(config, edge, end)
+    return found[0] if found else None
+
+
+def edge_end_collection(config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd) -> str | None:
+    """The name of the collection :func:`edge_end_mapping` resolves ``end`` to."""
+    cm = edge_end_mapping(config, edge, end)
+    return cm.target_collection if cm is not None else None
+
+
 def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     """Edges a load would write pointing at no document (r2g-arango#154).
 
@@ -435,7 +523,7 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     the same way, so each must reference its parent's loader key. No edge is resolved
     any other way yet, so such a mapping is refused rather than loaded.
     """
-    out: list[str] = key_field_issues(schema, config)
+    out: list[str] = key_field_issues(schema, config) + edge_end_problems(config)
     selected = selected_keys(config)
     for edge in config.edges:
         target = schema.tables.get(edge.to_collection)
@@ -482,18 +570,20 @@ class ConfigManager:
     """Load, save, and synthesize table-to-graph mapping configuration."""
 
     @staticmethod
-    def target_by_source_table(config: MappingConfig) -> dict[str, str]:
-        """Map each collection's ``source_table`` to its ``target_collection``.
+    def edge_ends(config: MappingConfig, edge: EdgeDefinition) -> tuple[str, str]:
+        """The collections ``edge`` starts and ends at.
 
         Edge ``from_collection`` / ``to_collection`` reference *source-table*
-        keys; this lookup resolves them to the collection names that actually
-        hold the data, so renames don't break edge endpoints. Shared by the
-        named-graph builder and every edge-transformer construction site.
+        keys; this resolves them to the collection names that actually hold the
+        data, so renames don't break edge endpoints, through the one rule every
+        reader uses (:func:`edge_end_collection`, r2g-arango#176). An end whose
+        table is not mapped keeps the name as written. Shared by the named-graph
+        builder and every edge-transformer construction site.
         """
-        return {
-            cm.source_table: cm.target_collection
-            for cm in config.collections.values()
-        }
+        return (
+            edge_end_collection(config, edge, "from") or edge.from_collection,
+            edge_end_collection(config, edge, "to") or edge.to_collection,
+        )
 
     @staticmethod
     def graph_edge_definitions(config: MappingConfig) -> list[dict[str, Any]]:
@@ -511,7 +601,6 @@ class ConfigManager:
             from r2g.lpg import graph_edge_definition
 
             return [graph_edge_definition(config.lpg)]
-        target_by_source = ConfigManager.target_by_source_table(config)
         # One definition per edge collection: relationships that share one get the union of
         # their endpoints, as ArangoDB refuses two definitions of a collection (ERR 1920).
         defs: dict[str, dict[str, Any]] = {}
@@ -521,9 +610,8 @@ class ConfigManager:
                 "from_vertex_collections": [],
                 "to_vertex_collections": [],
             })
-            for key, source in (("from_vertex_collections", edge.from_collection),
-                                ("to_vertex_collections", edge.to_collection)):
-                name = target_by_source.get(source, source)
+            for key, name in zip(("from_vertex_collections", "to_vertex_collections"),
+                                 ConfigManager.edge_ends(config, edge)):
                 if name not in d[key]:
                     d[key].append(name)
         return list(defs.values())
