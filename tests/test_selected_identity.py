@@ -173,10 +173,17 @@ class TestEdges:
 class TestEveryBuilder:
     def test_cdc_addresses_a_deleted_document_by_its_identity(self):
         """A delete carries only the old row; with the identity, its key column is enough."""
-        dt = DeltaTransformer(_schema(), _config(["contact_id"]))
-        assert dt._document_key_from_row("contacts_v", {"contact_id": "C-9"}) == "C-9"
-        assert DeltaTransformer(_schema(), _config())._document_key_from_row(
-            "contacts_v", {"contact_id": "C-9"}) is None
+        from r2g.cdc.models import ChangeEvent, ChangeOperation
+
+        event = ChangeEvent(operation=ChangeOperation.DELETE, table_name="contacts_v",
+                            old_row={"contact_id": "C-9"})
+
+        def deleted(config):
+            return [d.key for d in DeltaTransformer(_schema(), config).transform(event)
+                    if not d.is_edge]
+
+        assert deleted(_config(["contact_id"])) == ["C-9"]
+        assert deleted(_config()) == []
 
     def test_csv_direct_refuses_a_selected_identity(self):
         """arangoimport keys documents by the primary key and turns a NULL into ""."""
