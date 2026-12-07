@@ -10,38 +10,52 @@ The standard, in the three points this test can hold:
   colours. One that does not is counted as ``unthemed``. The theme is not
   published yet: while ``MERMAID_THEME`` is ``None`` no block is counted.
 * An image file shown in a document has a caption: one italic sentence under
-  it, on the next line that has text, saying what it shows. One that has none
-  is counted as ``uncaptioned``. Badges and other images fetched from a URL are
-  not ours and are not counted.
+  it, as a paragraph of its own, saying what it shows. One that has none is
+  counted as ``uncaptioned``.
 
 ``tests/docs_diagram_baseline.json`` records, per document, how many of each
 kind were there when the check arrived. Two tests hold it:
 
-* a document may not hold more than its entry says, so nothing new is written
-  outside the standard;
+* a document may not hold more of a kind than its entry says;
 * an entry may not say more than the document holds, so a diagram that was
-  brought to the standard cannot come back.
+  brought to the standard cannot come back unseen.
 
 So a number goes down by hand, in the pull request that fixes the diagram, and
-the migration is finished when the file holds ``{}``. What the tests cannot
-hold is a number going up: a pull request that adds a drawing and raises or
-adds its entry passes. It shows as a change to the baseline file, and review
-refuses it.
+the migration is finished when the file holds ``{}``. The file holds counts, not
+the diagrams themselves, so three things pass the tests and are for review to
+refuse:
+
+* a new drawing with its entry raised or added, which shows as a change to the
+  baseline file;
+* a new drawing in a document that loses another one in the same pull request,
+  which shows only in the document;
+* an entry lowered because a block was given a label, not because it was
+  redrawn.
+
+An entry is added in two cases only: a document moved and took its entry with
+it, or a kind was switched on and its counts are recorded once. To see a
+document's counts, run the tests with its entry removed: the failure lists them.
 
 What it reads: fenced code blocks, inline images (``![alt](file)``) and
-``<img src=…>`` tags, in every ``.md`` and ``.mdx`` file outside hidden and
-build directories. Reference-style images (``![alt][ref]``) are not read, and
-a comment is recognised only when it opens and closes on one line. A symbolic
+``<img src=…>`` tags written on one line, in every ``.md``, ``.mdx`` and
+``.markdown`` file. A directory is not entered, at any depth, when its name
+starts with a dot (``.github`` excepted), ends in ``.egg-info``, or is
+``build``, ``dist``, ``venv``, ``node_modules``, ``site-packages`` or
+``__pycache__``.
+
+What it does not read: a drawing in an indented code block or in ``<pre>``,
+reference-style images (``![alt][ref]``), a comment that spans lines, and an
+image given by URL, even when the URL is this repository's own file. A symbolic
 link is not followed: a document is counted once, where it lives. A file in a
 working copy that is not committed is read like any other, so a local run can
 report a document CI never sees.
 
 A block that is sample output or code and happens to hold borders or arrows is
 not a drawing: label its fence with what it is (``console``, ``sql``) and it is
-not counted. A label that only says the block is text (``text``, ``txt``,
-``plain``, ``plaintext``, ``ascii``) exempts nothing, because that is how a
-drawing is usually labelled. A tree of files or of points is a listing and is
-never counted.
+not counted. A label that only says the block is text or a drawing (``text``,
+``plain``, ``ascii``, ``diagram``, ``none`` and the others in ``PLAIN_FENCES``)
+exempts nothing, because that is how a drawing is usually labelled. A tree of
+files, packages, processes or points is a listing and is not counted.
 
 Pilot: this repository is the first to carry the check. When it settles it moves
 to arango-shared-memory ``templates/tests/``, the shared source the other
@@ -61,8 +75,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests" / "docs_diagram_baseline.json"
+#: Where the convention is written for people. One of them names this test.
+GUIDES = ("CONTRIBUTING.md", "AGENTS.md")
 
-SCANNED_SUFFIXES = frozenset({".md", ".mdx"})
+SCANNED_SUFFIXES = frozenset({".md", ".mdx", ".markdown"})
 #: Directories that hold no documents of ours. Hidden directories are skipped
 #: too, except ``.github``, whose templates and notes people read.
 SKIPPED_DIRS = frozenset(
@@ -85,11 +101,28 @@ KINDS = (DRAWN, UNTHEMED, UNCAPTIONED)
 #: What every Mermaid block opens with, once the shared theme is published: one
 #: line, or the several lines of a ``config:`` frontmatter block, which is where
 #: Mermaid sets a diagram's theme. ``None`` until then: Mermaid blocks are read
-#: and none is counted.
+#: and none is counted. To settle when it is switched on: a block whose
+#: frontmatter needs a key of its own cannot open with the theme line for line.
 MERMAID_THEME: str | None = None
 
-#: Fences a drawing hides under: no language, or one that only says "text".
-PLAIN_FENCES = frozenset({"", "text", "txt", "plain", "plaintext", "ascii"})
+#: Fences a drawing hides under: no label, or one that says only "text", "a
+#: drawing" or "do not highlight".
+PLAIN_FENCES = frozenset(
+    {
+        "",
+        "ascii",
+        "ascii-art",
+        "asciiart",
+        "diagram",
+        "drawing",
+        "nohighlight",
+        "none",
+        "plain",
+        "plaintext",
+        "text",
+        "txt",
+    }
+)
 _PLAIN_LABELS = ", ".join(f"`{name}`" for name in sorted(PLAIN_FENCES - {""}))
 
 HOW_TO_FIX = {
@@ -98,8 +131,11 @@ HOW_TO_FIX = {
         f"its fence with what it is, such as `console` or `sql` ({_PLAIN_LABELS} do not count)"
     ),
     UNTHEMED: "open the block with the shared theme, line for line",
-    UNCAPTIONED: "put one italic sentence under the image saying what it shows",
+    UNCAPTIONED: (
+        "put one italic sentence under the image, as a paragraph of its own, saying what it shows"
+    ),
 }
+
 #: How many lines of a plain block must carry a connector before it is a drawing.
 #: One line is a sentence with an arrow in it; two are a picture.
 DRAWN_LINES = 2
@@ -109,34 +145,46 @@ QUOTE = re.compile(r"^(?:\s{0,3}>\s?)+")
 #: A box corner or junction, drawn with box characters (light, heavy, double or
 #: rounded) or with ``+--``.
 JOINT = re.compile(r"[┌┐└┘├┤┬┴┼┏┓┗┛┣┫┳┻╋╔╗╚╝╠╣╦╩╬╭╮╰╯]|\+-{2,}|-{2,}\+")
-#: An arrow with a shaft. ``->`` and ``=>`` are code, and ``→`` alone is prose.
-ARROW = re.compile(r"(?:-{2,}|[─━═]+)[>▶►▷]|[<◀◄◁](?:-{2,}|[─━═]+)")
-#: A line that holds nothing but upright connectors.
-UPRIGHT = re.compile(r"^[\s│┃|║v^]*[│┃|▼▲↓↑][\s│┃|║v^▼▲↓↑]*$")
-#: One branch of a tree (files, an outline), which is a listing and not a drawing.
-TREE_BRANCH = re.compile(r"^[\s│|]*(?:[├└]─+|[|`+]-+)\s")
+#: An arrow with a shaft. ``->``, ``=>`` and ``==>`` are code or tool output, and
+#: an arrow head alone (``→``) is prose.
+ARROW = re.compile(r"(?:-{2,}|[─━═]+)[>▶►▷→]|[<◀◄◁←](?:-{2,}|[─━═]+)")
+#: A line that holds nothing but upright connectors. A caret alone is not one:
+#: that is how a compiler points at a column.
+UPRIGHT = re.compile(r"^(?=.*[│┃║|▼▲↓↑v])[\s│┃║|v^▼▲↓↑]+$")
+#: An arrow head on an upright line, which makes it a connection even in a tree.
+UPRIGHT_HEAD = re.compile(r"[▼▲↓↑v]")
+#: One branch of a tree (files, packages, processes, an outline), which is a
+#: listing and not a drawing: a branch mark, its dashes, then a name or nothing.
+TREE_BRANCH = re.compile(r"^[\s│┃|]*(?:[├└┣┗][─━┬┳]+|[|`+\\]-+)(?=\s|\w|$)")
 
 CODE_SPAN = re.compile(r"`[^`]*`")
-IMAGE = re.compile(r"!\[[^\]]*\]\(\s*(?P<target><[^>]*>|[^)\s]+)[^)]*\)")
+#: A comment that opens and closes on one line.
+HTML_COMMENT = re.compile(r"<!--.*?-->")
+#: The target is read up to the first space; ``<a b.png>`` is told apart from a URL
+#: by its start, which is all that is asked of it.
+IMAGE = re.compile(r"!\[[^\]]*\]\(\s*(?P<target>[^)\s]+)[^)]*\)")
 HTML_IMAGE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*[\"'](?P<target>[^\"']+)[\"']", re.IGNORECASE)
 #: A target fetched from somewhere else: a scheme (``https:``, ``data:``) or ``//host``.
 REMOTE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
-#: A comment that opens and closes on one line.
-HTML_COMMENT = re.compile(r"<!--.*?-->")
-#: A whole line in italics, once bold marks and code spans are taken out of it.
-CAPTION = re.compile(r"^(?:\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:.*[^_\s])?_)$")
+#: A whole paragraph in italics, once bold marks, code spans and the underscores
+#: inside words are taken out of it.
+CAPTION = re.compile(r"^(?:\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)$")
+INTRAWORD_UNDERSCORE = re.compile(r"(?<=\w)_(?=\w)")
 #: The same in HTML. Inside an HTML block Markdown italics are not rendered, so
 #: this is the only caption an ``<img>`` in a centred paragraph can have.
 HTML_CAPTION = re.compile(
-    r"^(?:<br\s*/?>\s*)?<(?P<tag>em|i)>(?:(?!</?(?P=tag)>).)+</(?P=tag)>$", re.IGNORECASE
+    r"^(?:<br\s*/?>\s*)?<(?P<tag>em|i|figcaption)\b[^>]*>(?:(?!</?(?P=tag)\b).)+</(?P=tag)>$",
+    re.IGNORECASE,
 )
+#: Closing tags of the block an HTML caption sits in.
+HTML_CLOSERS = re.compile(r"(?:\s*</(?:p|div|figure|center)>)+$", re.IGNORECASE)
 
 
 class Block(NamedTuple):
     """One fenced code block."""
 
     line: int  # the opening fence's line, counted from 1
-    language: str  # first word of the info string, lower case; "" when there is none
+    language: str  # the fence's label, lower case; "" when there is none
     body: tuple[str, ...]
 
 
@@ -152,7 +200,8 @@ def read_markdown(text: str) -> tuple[list[Block], list[tuple[int, str]]]:
 
     A fence closes on the same mark, at least as long, with nothing after it; one
     left open runs to the end of the document. A block opened inside a quote has
-    the quote marks taken off its lines.
+    the quote marks taken off its lines. The label is the first word after the
+    mark, up to a comma (``text,ignore`` is ``text``).
     """
     blocks: list[Block] = []
     prose: list[tuple[int, str]] = []
@@ -169,7 +218,7 @@ def read_markdown(text: str) -> tuple[list[Block], list[tuple[int, str]]]:
             info = fence.group("info").strip() if fence else ""
             if fence and not (fence.group("mark")[0] == "`" and "`" in info):
                 mark, quoted, start, body = fence.group("mark"), unquoted != raw, number, []
-                language = info.split()[0].lower().strip("{}.") if info else ""
+                language = info.split()[0].split(",")[0].lower().strip("{}.") if info else ""
             else:
                 prose.append((number, unquoted))
         elif (
@@ -192,15 +241,19 @@ def is_drawn(block: Block) -> bool:
     if block.language not in PLAIN_FENCES:
         return False
     lines = [line for line in block.body if "<!--" not in line]
-    listing = any(TREE_BRANCH.match(line) for line in lines)
+    # A line that carries an arrow is a connection even when it starts like a
+    # branch: that is how one call of a sequence drawing looks.
+    branches = [bool(TREE_BRANCH.match(line)) and not ARROW.search(line) for line in lines]
+    listing = any(branches)
     connected = 0
-    for line in lines:
-        if TREE_BRANCH.match(line):
+    for line, branch in zip(lines, branches):
+        if branch:
             continue
         if JOINT.search(line) or ARROW.search(line):
             connected += 1
-        elif not listing and UPRIGHT.match(line):
-            # In a file tree an upright line is spacing between branches.
+        elif UPRIGHT.match(line) and (not listing or UPRIGHT_HEAD.search(line)):
+            # In a tree a bare upright line is spacing between branches; one with
+            # an arrow head is a step of a flow that happens to branch.
             connected += 1
     return connected >= DRAWN_LINES
 
@@ -225,25 +278,33 @@ def is_themed(block: Block, theme: str) -> bool:
     return bool(wanted) and _opening("\n".join(block.body), len(wanted)) == wanted
 
 
-def is_caption(line: str) -> bool:
-    """Whether ``line`` is one sentence in italics, in Markdown or in HTML."""
-    if HTML_CAPTION.match(line):
+def is_caption(paragraph: str) -> bool:
+    """Whether ``paragraph`` is one sentence in italics, in Markdown or in HTML."""
+    if HTML_CAPTION.match(HTML_CLOSERS.sub("", paragraph)):
         return True
-    plain = CODE_SPAN.sub("code", line).replace("**", "").replace("__", "")
-    return CAPTION.match(plain) is not None
+    plain = CODE_SPAN.sub("code", paragraph).replace("**", "").replace("__", "")
+    return CAPTION.match(INTRAWORD_UNDERSCORE.sub("-", plain)) is not None
 
 
 def _has_caption(lines: list[str], number: int) -> bool:
-    """Whether the first line with text after line ``number`` is a caption."""
+    """Whether the paragraph under line ``number`` is a caption.
+
+    The paragraph is the lines with text that follow, up to the next empty one,
+    so a caption may wrap and may sit directly under the image or after a gap.
+    """
+    paragraph: list[str] = []
     for following in lines[number:]:
         stripped = QUOTE.sub("", following).strip()
         if stripped:
-            return is_caption(stripped)
-    return False
+            paragraph.append(stripped)
+        elif paragraph:
+            break
+    return bool(paragraph) and is_caption(" ".join(paragraph))
 
 
 def diagram_findings(text: str, theme: str | None = None) -> list[Finding]:
     """Each diagram in ``text`` that misses the standard, in document order."""
+    text = text.removeprefix("﻿")
     blocks, prose = read_markdown(text)
     lines = text.splitlines()
     findings = []
@@ -274,10 +335,6 @@ def _skipped_dir(name: str) -> bool:
     return name.startswith(".") and name not in KEPT_HIDDEN_DIRS
 
 
-def _skipped(relative: Path) -> bool:
-    return any(_skipped_dir(part) for part in relative.parts[:-1])
-
-
 def _documents() -> list[Path]:
     files = []
     # os.walk with pruning, so .git, virtualenvs and node_modules are never entered.
@@ -303,11 +360,46 @@ def _found() -> dict[str, list[Finding]]:
     return found
 
 
+def _once(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """One JSON object, refusing a key written twice: the second would hide the first."""
+    keys = [key for key, _ in pairs]
+    twice = sorted({key for key in keys if keys.count(key) > 1})
+    assert not twice, f"tests/docs_diagram_baseline.json writes {', '.join(twice)} twice"
+    return dict(pairs)
+
+
+def baseline_problems(baseline: object) -> list[str]:
+    """What is wrong with the way a baseline is written; empty when nothing is."""
+    if not isinstance(baseline, dict):
+        return ["the file holds one object: document, then kind, then count"]
+    problems = []
+    if list(baseline) != sorted(baseline):
+        problems.append("keep the documents in order")
+    for document, recorded in baseline.items():
+        if Path(document).is_absolute() or "\\" in document:
+            problems.append(f"{document}: write the path from the repository root, with /")
+        if not isinstance(recorded, dict) or not recorded:
+            problems.append(f"{document}: an entry holds a kind and its count, or is removed")
+            continue
+        for kind, n in recorded.items():
+            if kind not in KINDS:
+                problems.append(f"{document}: {kind!r} is not one of {', '.join(KINDS)}")
+            elif not isinstance(n, int) or isinstance(n, bool) or n < 1:
+                problems.append(f"{document}: {kind} is {n!r}; a count is a whole number from 1")
+    return problems
+
+
 def _baseline() -> dict[str, dict[str, int]]:
-    """The recorded counts; a repository with nothing to migrate has no file."""
+    """The recorded counts, well formed; a repository with nothing to migrate has no file."""
     if not BASELINE.exists():
         return {}
-    return json.loads(BASELINE.read_text(encoding="utf-8"))
+    try:
+        baseline = json.loads(BASELINE.read_text(encoding="utf-8"), object_pairs_hook=_once)
+    except json.JSONDecodeError as error:
+        raise AssertionError(f"tests/docs_diagram_baseline.json is not JSON: {error}") from error
+    problems = baseline_problems(baseline)
+    assert not problems, "tests/docs_diagram_baseline.json:\n  " + "\n  ".join(problems)
+    return baseline
 
 
 # -- the tree --------------------------------------------------------------------
@@ -321,9 +413,10 @@ def test_no_document_adds_a_diagram_outside_the_standard() -> None:
         for kind, n in counts(findings).items():
             if n <= allowed.get(kind, 0):
                 continue
-            where = ", ".join(str(f.line) for f in findings if f.kind == kind)
+            where = [str(f.line) for f in findings if f.kind == kind]
+            lines = ("line " if len(where) == 1 else "lines ") + ", ".join(where)
             problems.append(
-                f"{document}: {n} {kind} (lines {where}), {allowed.get(kind, 0)} recorded "
+                f"{document}: {n} {kind} ({lines}), {allowed.get(kind, 0)} recorded "
                 f"— {HOW_TO_FIX[kind]}"
             )
     assert not problems, (
@@ -348,17 +441,6 @@ def test_the_baseline_records_only_what_is_still_there() -> None:
     )
 
 
-def test_the_baseline_is_written_the_way_the_checks_read_it() -> None:
-    baseline = _baseline()
-    assert list(baseline) == sorted(baseline), "keep the documents in order"
-    for document, recorded in baseline.items():
-        assert not Path(document).is_absolute() and "\\" not in document, document
-        assert recorded, f"{document}: an entry with nothing in it is removed"
-        for kind, n in recorded.items():
-            assert kind in KINDS, f"{document}: {kind!r} is not one of {KINDS}"
-            assert isinstance(n, int) and not isinstance(n, bool) and n >= 1, (document, kind, n)
-
-
 def test_the_scan_reaches_this_repositorys_documents() -> None:
     """A scan that silently finds nothing would pass forever."""
     scanned = {path.relative_to(ROOT).as_posix() for path in _documents()}
@@ -366,22 +448,24 @@ def test_the_scan_reaches_this_repositorys_documents() -> None:
     assert len(scanned) > 1
 
 
-@pytest.mark.parametrize(
-    ("relative", "skipped"),
-    [
-        ("docs/PRD.md", False),
-        (".github/pull_request_template.md", False),
-        (".venv/lib/python3.11/site-packages/pkg/README.md", True),
-        ("frontend/node_modules/x/README.md", True),
-        (".claude/rules/some-rule.md", True),
-        ("pkg.egg-info/NOTES.md", True),
-    ],
-)
-def test_the_scan_skips_only_what_is_not_ours(relative: str, skipped: bool) -> None:
-    assert _skipped(Path(relative)) is skipped
+def guides_naming_this_test() -> list[str]:
+    """The guides that name this test and its baseline file."""
+    guides = [ROOT / name for name in GUIDES if (ROOT / name).is_file()]
+    return [
+        guide.name
+        for guide in guides
+        if "tests/test_docs_diagrams.py" in (text := guide.read_text(encoding="utf-8"))
+        and "tests/docs_diagram_baseline.json" in text
+    ]
 
 
-# -- a diagram drawn with characters ---------------------------------------------
+def test_a_guide_people_read_names_this_test_and_its_baseline() -> None:
+    """A rule only CI knows is met first as a failure."""
+    naming = guides_naming_this_test()
+    assert naming, f"none of {', '.join(GUIDES)} names this test and its baseline file"
+
+
+# -- the scan, on a small tree ----------------------------------------------------
 
 
 def _fenced(body: str, language: str = "") -> str:
@@ -392,10 +476,80 @@ BOXES = """\
 ┌──────────┐      ┌──────────┐
 │ Postgres │─────▶│ ArangoDB │
 └──────────┘      └──────────┘"""
+
+
+@pytest.mark.parametrize(
+    ("relative", "read"),
+    [
+        ("docs/PRD.md", True),
+        ("docs/GUIDE.MD", True),
+        ("docs/page.mdx", True),
+        ("docs/notes.markdown", True),
+        (".github/pull_request_template.md", True),
+        ("docs/notes.txt", False),
+        (".claude/rules/some-rule.md", False),
+        (".venv/lib/python3.11/site-packages/pkg/README.md", False),
+        ("env/lib/python3.11/site-packages/pkg/README.md", False),
+        ("venv/README.md", False),
+        ("frontend/node_modules/x/README.md", False),
+        ("docs/build/how-to.md", False),
+        ("dist/README.md", False),
+        ("src/__pycache__/notes.md", False),
+        ("pkg.egg-info/NOTES.md", False),
+    ],
+)
+def test_the_scan_reads_only_what_is_ours(
+    relative: str, read: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(_fenced(BOXES), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    assert (relative in _found()) is read
+
+
+def test_a_document_that_is_not_utf8_is_still_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "README.md").write_bytes(b"caf\xe9\n\n" + _fenced(BOXES).encode("utf-8"))
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    found = {document: counts(findings) for document, findings in _found().items()}
+    assert found == {"README.md": {DRAWN: 1}}
+
+
+def test_a_linked_document_is_read_once_where_it_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One guide kept under two names is one document, and a link to nothing is not an error."""
+    (tmp_path / "AGENTS.md").write_text(_fenced(BOXES), encoding="utf-8")
+    try:
+        os.symlink("AGENTS.md", tmp_path / "CLAUDE.md")
+        os.symlink("gone.md", tmp_path / "MISSING.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot make symbolic links")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    found = {document: counts(findings) for document, findings in _found().items()}
+    assert found == {"AGENTS.md": {DRAWN: 1}}
+
+
+# -- a diagram drawn with characters ---------------------------------------------
+
 PLUS_BOXES = """\
 +----------+     +----------+
 | Postgres | --> | ArangoDB |
 +----------+     +----------+"""
+HEAVY_BOXES = """\
+┏━━━━━━━━┓      ┏━━━━━━━━┓
+┃ Source ┃      ┃ Target ┃
+┗━━━━━━━━┛      ┗━━━━━━━━┛"""
+DOUBLE_BOXES = """\
+╔════════╗      ╔════════╗
+║ Source ║      ║ Target ║
+╚════════╝      ╚════════╝"""
+ROUNDED_BOXES = """\
+╭────────╮      ╭────────╮
+│ Source │      │ Target │
+╰────────╯      ╰────────╯"""
 ARROWS = """\
 Topology edges --> EntityProxyIn --hasVersion--> Entity v0
                    EntityProxyOut <-- Entity"""
@@ -403,28 +557,95 @@ FAN_IN = """\
 source.first_name ─┐
                    ├─► CONCAT ─► Person.fullName
 source.last_name  ─┘"""
-STEPS_DOWN = """\
-align the two sources
- │
- ▼
-confirm the clues"""
 LANES = """\
 Workstream A      Workstream B
     |                  |
     v                  |
     DONE -----> depends on A"""
-HEAVY_BOXES = """\
-┏━━━━━━━━┓      ┏━━━━━━━━┓
-┃ Source ┃      ┃ Target ┃
-┗━━━━━━━━┛      ┗━━━━━━━━┛"""
+FLOW_WITH_A_NOTE = """\
+tables ──read──▶ schema ──derive──▶ graph
+                   ▲
+              the mapping"""
+CALLS = """\
+client          service
+  |--- load ------>|
+  |--- check ----->|"""
+STEPS_THAT_BRANCH = """\
+a record arrives
+    │
+    ▼
+find its candidates
+    │
+    ├─ a match: merge
+    ├─ no match: create
+    │
+    ▼
+update the record"""
 
 
 @pytest.mark.parametrize(
-    "body", [BOXES, PLUS_BOXES, ARROWS, FAN_IN, STEPS_DOWN, LANES, HEAVY_BOXES]
+    "body",
+    [
+        BOXES,
+        PLUS_BOXES,
+        HEAVY_BOXES,
+        DOUBLE_BOXES,
+        ROUNDED_BOXES,
+        ARROWS,
+        FAN_IN,
+        LANES,
+        FLOW_WITH_A_NOTE,
+        CALLS,
+        STEPS_THAT_BRANCH,
+    ],
 )
 @pytest.mark.parametrize("language", ["", "text", "ASCII"])
 def test_a_drawing_in_a_plain_block_is_counted(body: str, language: str) -> None:
     assert diagram_findings(_fenced(body, language)) == [Finding(3, DRAWN)]
+
+
+@pytest.mark.parametrize(
+    "arrow",
+    ["-->", "──>", "─▶", "━►", "═▷", "──→", "<--", "◀──", "◄━", "◁═", "←──"],
+)
+def test_an_arrow_with_a_shaft_connects(arrow: str) -> None:
+    body = f"tables {arrow} schema\nschema {arrow} graph"
+    assert diagram_findings(_fenced(body)) == [Finding(3, DRAWN)]
+
+
+@pytest.mark.parametrize("arrow", ["->", "<-", "=>", "==>", "→", "←", "▶", ">"])
+def test_an_arrow_with_no_shaft_is_prose_or_code(arrow: str) -> None:
+    body = f"tables {arrow} schema\nschema {arrow} graph"
+    assert diagram_findings(_fenced(body)) == []
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("│", "▼"), ("┃", "▼"), ("|", "v"), ("║", "↓"), ("↑", "│"), ("▲", "|"), ("^ |", "|")],
+)
+def test_a_column_of_upright_connectors_is_a_drawing(first: str, second: str) -> None:
+    body = f"read the tables\n   {first}\n   {second}\nwrite the graph"
+    assert diagram_findings(_fenced(body)) == [Finding(3, DRAWN)]
+
+
+@pytest.mark.parametrize("head", ["▼", "▲", "↓", "↑", "v"])
+def test_an_arrow_head_on_an_upright_line_connects_even_beside_branches(head: str) -> None:
+    body = (
+        f"find the candidates\n    {head}\n    ├─ a match: merge\n"
+        f"    └─ no match: create\n    {head}\nupdate the record"
+    )
+    assert diagram_findings(_fenced(body)) == [Finding(3, DRAWN)]
+
+
+def test_a_corner_with_no_dash_after_it_is_a_bracket_and_not_a_branch() -> None:
+    assert diagram_findings(_fenced("┌ load\n├ check\n└ write")) == [Finding(3, DRAWN)]
+
+
+def test_a_box_corner_of_plus_and_dashes_counts_from_either_side() -> None:
+    assert diagram_findings(_fenced("reads +--x\nloads +--y")) == [Finding(3, DRAWN)]
+    assert diagram_findings(_fenced("x--+ reads\ny--+ loads")) == [Finding(3, DRAWN)]
+    assert diagram_findings(_fenced("reads +-x\nloads +-y")) == []
+    assert diagram_findings(_fenced("x-+ reads\ny-+ loads")) == []
 
 
 FILE_TREE = """\
@@ -442,37 +663,83 @@ docs/
 `-- architecture/
     `-- deployment.md"""
 SHORT_BRANCH_TREE = """\
-Input: customer record
-  +- Text attributes (name, company)
-  |   +- Encoder
+Order
+  +- Customer (name, city)
+  |   +- Address
   |
   |
-  +- Combine
-      +- Similarity"""
+  +- Items
+      +- Product"""
 OUTLINE = """\
-Next build
-  ├─ Pages emit the prefix        ← from the base path
-  ├─ Asset URLs carry it too
-  └─ The output tree is flat"""
-SCHEDULE = """\
-Day 1:  P1.8 (CI, morning) ║ P1.1 (structured) ║ P1.3 starts
-Day 2:  P1.2 (mappings) → P1.4 (canonical join) ║ P1.3 completes
-Day 3:  P1.6 (golden content) → P1.7 (demo)"""
-NUMBERED_STEPS = """\
-1. Add new function alongside old → verify (commit)
-2. Migrate one caller → verify (commit)"""
-SIGNATURES = """\
-list_data_sources()    -> list[CatalogAsset]      # db → schema → table descent
-resolve_source(asset)  -> ResolvedSource          # the discover→connect bridge
-callback = (row) => row.id"""
-ANNOTATED_PATHS = """\
+Release steps
+  ├─ Tag the commit              ← on main
+  ├─ Build the package
+  └─ Publish it"""
+PACKAGE_TREE = """\
+app@1.0.0
+├─┬ server@4.2.0
+│ ├─┬ router@1.3.0
+│ │ └── path@0.1.0
+│ └── logger@2.0.1
+└── client@0.9.0"""
+BACKTICK_TREE = """\
 docs/
-  README.md            ← this file
-  deployment.md        ← historical topology"""
-ONE_LINE_FLOW = "sub-query ─▶ translate ─▶ AQL ─▶ ArangoDB"
+`-- guide/
+    |
+    |
+    `-- intro.md"""
+PIPE_TREE = """\
+docs/
+|-- README.md
+|
+|
+|-- guide.md"""
+TIGHT_TREE = """\
+project
+├──README.md
+│
+│
+└──docs"""
+HEAVY_TREE = """\
+project
+┣━━ src
+┃   ┗━━ core
+┣━━ tests
+┗━━ docs"""
+PROCESS_TREE = """\
+service.scope
+├─1234 /usr/bin/worker --serve
+│
+│
+└─1240 /usr/bin/helper"""
+SCHEDULE = """\
+Mon:  load the tables ║ write the mapping ║ review starts
+Tue:  export the graph → check the edges  ║ review ends
+Wed:  publish the notes → hand over"""
+NUMBERED_STEPS = """\
+1. Load the tables → check the counts
+2. Export the graph → check the edges"""
+SIGNATURES = """\
+list_tables()        -> list[Table]        # schema → table descent
+resolve(table)       -> Mapping            # the table→collection step
+pick = (row) => row.id"""
+ANNOTATED_PATHS = """\
+guide/
+  intro.md             ← start here
+  reference.md         ← every option"""
+ONE_LINE_FLOW = "tables ─▶ mapping ─▶ graph ─▶ report"
 HTML_COMMENTS = """\
-<!-- quotes-retired-claim -->
-<!-- a second marker -->"""
+<!-- a first note -->
+<!-- a second note -->"""
+CARETS = """\
+total = sum(rows
+           ^
+SyntaxError: '(' was never closed
+    ^"""
+TABLE_ROWS = """\
+| id | name  |
+| 1  | Ada   |
+| 2  | Grace |"""
 
 
 @pytest.mark.parametrize(
@@ -482,15 +749,29 @@ HTML_COMMENTS = """\
         PLAIN_TREE,
         SHORT_BRANCH_TREE,
         OUTLINE,
+        PACKAGE_TREE,
+        BACKTICK_TREE,
+        PIPE_TREE,
+        TIGHT_TREE,
+        HEAVY_TREE,
+        PROCESS_TREE,
         SCHEDULE,
         NUMBERED_STEPS,
         SIGNATURES,
         ANNOTATED_PATHS,
         ONE_LINE_FLOW,
         HTML_COMMENTS,
+        CARETS,
+        TABLE_ROWS,
     ],
 )
 def test_text_that_only_looks_like_a_drawing_is_not_counted(body: str) -> None:
+    assert diagram_findings(_fenced(body)) == []
+
+
+def test_a_flow_line_with_an_outline_under_it_is_read_as_a_listing() -> None:
+    """A limit, kept on purpose: the outline's branches make the block a listing."""
+    body = "extract ───▶ revise ───▶ judge\n   │\n   ├─ first pass\n   └─ second pass"
     assert diagram_findings(_fenced(body)) == []
 
 
@@ -499,17 +780,47 @@ def test_a_block_labelled_with_what_it_is_is_not_a_drawing(language: str) -> Non
     assert diagram_findings(_fenced(PLUS_BOXES, language)) == []
 
 
-@pytest.mark.parametrize("language", sorted(PLAIN_FENCES - {""}))
-def test_the_remedy_names_each_label_that_does_not_exempt_a_block(language: str) -> None:
-    """Someone told to label a block reaches for ``text`` first, and it is still counted."""
+#: Written out, not read from ``PLAIN_FENCES``: a label dropped from the set fails here.
+PLAIN_LABELS = [
+    "ascii",
+    "ascii-art",
+    "asciiart",
+    "diagram",
+    "drawing",
+    "nohighlight",
+    "none",
+    "plain",
+    "plaintext",
+    "text",
+    "txt",
+]
+
+
+def test_the_labels_that_exempt_nothing_are_these() -> None:
+    assert sorted(PLAIN_FENCES - {""}) == PLAIN_LABELS
+
+
+@pytest.mark.parametrize("language", PLAIN_LABELS)
+def test_a_label_that_says_only_text_or_drawing_exempts_nothing(language: str) -> None:
+    """Someone told to label a block reaches for ``text`` first, so the remedy names it."""
     assert diagram_findings(_fenced(PLUS_BOXES, language)) == [Finding(3, DRAWN)]
     assert f"`{language}`" in HOW_TO_FIX[DRAWN]
+
+
+@pytest.mark.parametrize("info", ["text,ignore", "{.text}", "TEXT title=flow"])
+def test_the_label_is_the_first_word_up_to_a_comma(info: str) -> None:
+    assert diagram_findings(_fenced(PLUS_BOXES, info)) == [Finding(3, DRAWN)]
 
 
 def test_each_drawing_is_counted_where_its_block_opens() -> None:
     text = _fenced(BOXES) + _fenced(FILE_TREE) + _fenced(ARROWS)
     assert diagram_findings(text) == [Finding(3, DRAWN), Finding(25, DRAWN)]
     assert counts(diagram_findings(text)) == {DRAWN: 2}
+
+
+def test_findings_come_in_document_order_whatever_their_kind() -> None:
+    text = "![a](a.png)\n\nText.\n\n" + _fenced(BOXES)
+    assert diagram_findings(text) == [Finding(1, UNCAPTIONED), Finding(7, DRAWN)]
 
 
 def test_a_drawing_inside_a_quote_or_a_list_is_counted() -> None:
@@ -519,12 +830,42 @@ def test_a_drawing_inside_a_quote_or_a_list_is_counted() -> None:
     assert [f.kind for f in diagram_findings(listed)] == [DRAWN]
 
 
+def test_a_quoted_block_is_read_without_its_quote_marks() -> None:
+    expected = tuple(BOXES.splitlines())
+    for mark in ("> ", ">", "   > ", "> > "):
+        quoted = "\n".join(mark + line for line in ("```", *expected, "```", "after"))
+        blocks, prose = read_markdown(quoted)
+        assert [block.body for block in blocks] == [expected], mark
+        assert prose == [(6, "after")], mark
+
+
+def test_a_line_that_starts_like_a_quote_does_not_close_a_block_outside_one() -> None:
+    text = "```\n> ```\n" + BOXES + "\n```\n\nAfter.\n"
+    blocks, prose = read_markdown(text)
+    assert [(block.line, len(block.body)) for block in blocks] == [(1, 4)]
+    assert blocks[0].body[0] == "> ```"
+    assert [number for number, _ in prose] == [7, 8]
+
+
 def test_a_longer_fence_holds_shorter_ones_as_text() -> None:
     """Documentation that shows a Mermaid block is one ``markdown`` block, not a diagram."""
     text = "````markdown\n```mermaid\nflowchart LR\n```\n````\n" + _fenced(BOXES)
     blocks, _ = read_markdown(text)
     assert [(block.line, block.language) for block in blocks] == [(1, "markdown"), (8, "")]
     assert diagram_findings(text, theme="%%{init: {}}%%") == [Finding(8, DRAWN)]
+
+
+def test_a_tilde_fence_is_a_fence_and_only_tildes_close_it() -> None:
+    text = "~~~\n```\n" + BOXES + "\n```\n~~~\n\nAfter.\n"
+    blocks, prose = read_markdown(text)
+    assert [(block.line, len(block.body)) for block in blocks] == [(1, 5)]
+    assert [number for number, _ in prose] == [8, 9]
+    assert diagram_findings(text) == [Finding(1, DRAWN)]
+
+
+def test_a_fence_with_a_label_does_not_close_a_block() -> None:
+    text = "```\n```python\n" + BOXES + "\n```\n"
+    assert diagram_findings(text) == [Finding(1, DRAWN)]
 
 
 def test_a_fence_left_open_runs_to_the_end() -> None:
@@ -536,14 +877,38 @@ def test_backticks_on_one_line_do_not_open_a_block() -> None:
     assert read_markdown(text)[0] == []
 
 
+def test_a_byte_order_mark_does_not_hide_the_first_fence() -> None:
+    assert diagram_findings("﻿```\n" + BOXES + "\n```\n") == [Finding(1, DRAWN)]
+
+
 # -- a Mermaid block and the shared theme ----------------------------------------
 
 THEME = '%%{init: {"theme": "base"}}%%'
 MERMAID = "flowchart LR\n    A --> B"
+FRONTMATTER = """\
+---
+config:
+  theme: base
+  themeVariables:
+    lineColor: '#334455'
+---"""
 
 
 def test_no_mermaid_block_is_counted_until_the_theme_is_published() -> None:
+    assert MERMAID_THEME is None
     assert diagram_findings(_fenced(MERMAID, "mermaid")) == []
+
+
+def test_the_theme_switch_reaches_the_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = sys.modules[__name__]
+    (tmp_path / "README.md").write_text(_fenced(MERMAID, "mermaid"), encoding="utf-8")
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    assert _found() == {}
+    monkeypatch.setattr(module, "MERMAID_THEME", THEME)
+    found = {document: counts(findings) for document, findings in _found().items()}
+    assert found == {"README.md": {UNTHEMED: 1}}
 
 
 def test_a_mermaid_block_without_the_theme_line_is_counted() -> None:
@@ -562,15 +927,6 @@ def test_a_theme_line_that_is_not_first_or_not_the_same_does_not_pass() -> None:
     assert [f.kind for f in diagram_findings(other, THEME)] == [UNTHEMED]
 
 
-FRONTMATTER = """\
----
-config:
-  theme: base
-  themeVariables:
-    lineColor: '#002e3b'
----"""
-
-
 def test_a_theme_of_several_lines_is_matched_line_for_line() -> None:
     """Mermaid sets a diagram's theme in a ``config:`` frontmatter block, not on one line."""
     themed = _fenced(FRONTMATTER + "\n" + MERMAID, "mermaid")
@@ -584,7 +940,7 @@ def test_a_theme_of_several_lines_is_matched_line_for_line() -> None:
     [
         (("theme: base", "theme: dark"), "another value"),
         (("  theme: base", "theme: base"), "the nesting is lost"),
-        (("  themeVariables:\n    lineColor: '#002e3b'\n", ""), "lines are missing"),
+        (("  themeVariables:\n    lineColor: '#334455'\n", ""), "lines are missing"),
     ],
 )
 def test_a_block_that_departs_from_a_theme_of_several_lines_is_counted(
@@ -607,8 +963,11 @@ def test_an_empty_theme_matches_no_block() -> None:
     [
         "![The mapping studio](docs/assets/studio.png)",
         "![](docs/assets/studio.png)",
+        "![The mapping studio]( docs/assets/studio.png )",
         '![The mapping studio](docs/assets/studio.png "Studio")',
+        "![The mapping studio](<docs/assets/my studio.png>)",
         '<img src="docs/assets/studio.png" alt="The mapping studio" width="600">',
+        "<IMG alt='The mapping studio' SRC = 'docs/assets/studio.png'>",
         "Text before ![The mapping studio](./studio.svg) and after.",
     ],
 )
@@ -622,14 +981,19 @@ def test_an_image_of_ours_with_no_caption_is_counted(image: str) -> None:
     [
         "*Source fields on the left, the graph model on the right.*",
         "_Source fields on the left, the graph model on the right._",
+        "*Source fields on the left,\nthe graph model on the right.*",
         "*The studio shows **two** panes.*",
+        "*The `a*b` pattern is kept as it is written.*",
         "_The `load_all` command writes both collections._",
+        "_The load_all command writes both collections._",
         "<em>Source fields on the left, the graph model on the right.</em>",
+        '<EM class="caption">Source fields on the left.</EM>',
         "<br><i>Source fields on the left.</i>",
+        "<figcaption>Source fields on the left.</figcaption>",
     ],
 )
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])
-def test_an_image_with_an_italic_line_under_it_passes(caption: str, gap: str) -> None:
+def test_an_image_with_an_italic_paragraph_under_it_passes(caption: str, gap: str) -> None:
     text = f"![The mapping studio](docs/assets/studio.png){gap}{caption}\n\nMore text.\n"
     assert diagram_findings(text) == []
 
@@ -641,15 +1005,35 @@ def test_an_image_with_an_italic_line_under_it_passes(caption: str, gap: str) ->
         "__Figure 1__",
         "*Half* of the line is italic.",
         "*Half* of the *line*",
+        "_Half_ of the _line_",
+        "*An italic first line*\nand plain text in the same paragraph.",
+        "A plain paragraph.\n\n*An italic line further down.*",
         "<strong>Figure 1</strong>",
         "<em>Half</em> of the line.",
+        "<em>Half</em> of the <em>line</em>",
         "```\ncode\n```",
         "",
     ],
 )
-def test_what_is_not_one_italic_line_is_not_a_caption(under: str) -> None:
+def test_what_is_not_one_italic_paragraph_is_not_a_caption(under: str) -> None:
     text = f"![The mapping studio](docs/assets/studio.png)\n\n{under}\n"
     assert [f.kind for f in diagram_findings(text)] == [UNCAPTIONED]
+
+
+def test_an_image_in_a_centred_html_block_takes_an_em_caption() -> None:
+    block = (
+        '<p align="center">\n'
+        '  <img src="docs/assets/studio.png" width="600"><br>\n'
+        "  <em>Source fields on the left, the graph model on the right.</em>\n"
+        "</p>\n"
+    )
+    assert diagram_findings(block) == []
+    bare = block.replace("<em>", "").replace("</em>", "")
+    assert diagram_findings(bare) == [Finding(2, UNCAPTIONED)]
+
+
+def test_a_quoted_image_takes_a_quoted_caption() -> None:
+    assert diagram_findings("> ![a](a.png)\n>\n> *What it shows.*\n\nText.\n") == []
 
 
 @pytest.mark.parametrize(
@@ -657,6 +1041,8 @@ def test_what_is_not_one_italic_line_is_not_a_caption(under: str) -> None:
     [
         "[![CI](https://github.com/org/repo/actions/workflows/ci.yml/badge.svg)](https://x.test)",
         "![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)",
+        "![Logo](HTTPS://example.test/logo.png)",
+        "![Logo](<https://example.test/our logo.png>)",
         '<img src="//cdn.example.test/logo.png">',
         "![inline](data:image/png;base64,AAAA)",
         "Write an image as `![alt](path/to/file.png)`.",
@@ -681,50 +1067,146 @@ def test_two_images_on_one_line_are_two_findings() -> None:
     assert counts(diagram_findings(text)) == {UNCAPTIONED: 2}
 
 
+# -- the baseline file -------------------------------------------------------------
+
+
+def test_a_well_written_baseline_has_no_problems() -> None:
+    assert baseline_problems({}) == []
+    assert baseline_problems({"README.md": {UNCAPTIONED: 1}, "docs/a.md": {DRAWN: 2}}) == []
+
+
+@pytest.mark.parametrize(
+    ("baseline", "problem"),
+    [
+        ([], "the file holds one object"),
+        ({"docs/b.md": {DRAWN: 1}, "docs/a.md": {DRAWN: 1}}, "keep the documents in order"),
+        ({"/abs/a.md": {DRAWN: 1}}, "write the path from the repository root"),
+        ({"docs\\a.md": {DRAWN: 1}}, "write the path from the repository root"),
+        ({"docs/a.md": {}}, "or is removed"),
+        ({"docs/a.md": 3}, "or is removed"),
+        ({"docs/a.md": {"sketched": 1}}, "'sketched' is not one of"),
+        ({"docs/a.md": {DRAWN: 0}}, "a count is a whole number from 1"),
+        ({"docs/a.md": {DRAWN: True}}, "a count is a whole number from 1"),
+        ({"docs/a.md": {DRAWN: 1.0}}, "a count is a whole number from 1"),
+        ({"docs/a.md": {DRAWN: "1"}}, "a count is a whole number from 1"),
+    ],
+)
+def test_a_badly_written_baseline_is_named(baseline: object, problem: str) -> None:
+    problems = baseline_problems(baseline)
+    assert len(problems) == 1 and problem in problems[0], problems
+
+
+@pytest.mark.parametrize(
+    ("written", "message"),
+    [
+        ('{"docs/a.md": {"drawn": 1},}', "is not JSON"),
+        ("", "is not JSON"),
+        ('{"docs/a.md": {"drawn": 9, "drawn": 1}}', "writes drawn twice"),
+        ('{"docs/a.md": {"drawn": 9}, "docs/a.md": {"drawn": 1}}', "writes docs/a.md twice"),
+        ('{"docs/a.md": {"sketched": 1}}', "'sketched' is not one of"),
+    ],
+)
+def test_a_baseline_file_that_cannot_be_read_fails_with_what_is_wrong(
+    written: str, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = tmp_path / "docs_diagram_baseline.json"
+    baseline.write_text(written, encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE", baseline)
+    with pytest.raises(AssertionError, match=re.escape(message)):
+        _baseline()
+
+
+def test_this_repositorys_baseline_is_well_written() -> None:
+    _baseline()
+
+
 # -- the two checks on the tree, shown on a small one -----------------------------
 
 
-def test_a_new_drawing_and_a_fixed_one_are_both_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _small_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty repository at ``tmp_path``; returns where its baseline goes."""
     module = sys.modules[__name__]
     (tmp_path / "tests").mkdir()
-    (tmp_path / "README.md").write_text("# Project\n", encoding="utf-8")
     (tmp_path / "docs").mkdir()
-    (tmp_path / "docs" / "old.md").write_text(_fenced(BOXES), encoding="utf-8")
-    (tmp_path / "docs" / "new.md").write_text(_fenced(ARROWS), encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Project\n", encoding="utf-8")
     baseline = tmp_path / "tests" / "docs_diagram_baseline.json"
-    baseline.write_text(json.dumps({"docs/old.md": {DRAWN: 2}}), encoding="utf-8")
     monkeypatch.setattr(module, "ROOT", tmp_path)
     monkeypatch.setattr(module, "BASELINE", baseline)
+    return baseline
 
-    with pytest.raises(AssertionError, match=r"docs/new\.md: 1 drawn \(lines 3\), 0 recorded"):
+
+def test_a_repository_whose_guides_do_not_name_the_test_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _small_tree(tmp_path, monkeypatch)
+    assert guides_naming_this_test() == []
+    with pytest.raises(AssertionError, match="names this test and its baseline file"):
+        test_a_guide_people_read_names_this_test_and_its_baseline()
+
+    (tmp_path / "AGENTS.md").write_text("See tests/test_docs_diagrams.py.\n", encoding="utf-8")
+    assert guides_naming_this_test() == []
+    (tmp_path / "AGENTS.md").write_text("See tests/docs_diagram_baseline.json.\n", encoding="utf-8")
+    assert guides_naming_this_test() == []
+
+    both = "tests/test_docs_diagrams.py holds it; tests/docs_diagram_baseline.json counts.\n"
+    (tmp_path / "CONTRIBUTING.md").write_text(both, encoding="utf-8")
+    assert guides_naming_this_test() == ["CONTRIBUTING.md"]
+    test_a_guide_people_read_names_this_test_and_its_baseline()
+
+
+def test_a_repository_with_no_baseline_file_records_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _small_tree(tmp_path, monkeypatch)
+    assert _baseline() == {}
+    test_no_document_adds_a_diagram_outside_the_standard()
+    test_the_baseline_records_only_what_is_still_there()
+
+    (tmp_path / "docs" / "new.md").write_text(_fenced(BOXES), encoding="utf-8")
+    with pytest.raises(AssertionError, match=r"docs/new\.md: 1 drawn \(line 3\), 0 recorded"):
         test_no_document_adds_a_diagram_outside_the_standard()
+
+
+def test_a_new_diagram_is_reported_with_where_it_is_and_what_to_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = _small_tree(tmp_path, monkeypatch)
+    (tmp_path / "docs" / "old.md").write_text(_fenced(BOXES), encoding="utf-8")
+    (tmp_path / "docs" / "new.md").write_text(_fenced(ARROWS) * 2, encoding="utf-8")
+    (tmp_path / "docs" / "shot.md").write_text("![a](a.png)\n\nText.\n", encoding="utf-8")
+    baseline.write_text(json.dumps({"docs/old.md": {DRAWN: 1}}), encoding="utf-8")
+
+    with pytest.raises(AssertionError) as failure:
+        test_no_document_adds_a_diagram_outside_the_standard()
+    message = str(failure.value)
+    assert "docs/new.md: 2 drawn (lines 3, 11), 0 recorded — write it as a ```mermaid" in message
+    assert "such as `console` or `sql` (`ascii`, `ascii-art`" in message
+    assert "docs/shot.md: 1 uncaptioned (line 1), 0 recorded — put one italic sentence" in message
+    assert "docs/old.md" not in message
+
+
+def test_a_fixed_diagram_is_reported_until_its_count_is_lowered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = _small_tree(tmp_path, monkeypatch)
+    (tmp_path / "docs" / "old.md").write_text(_fenced(BOXES), encoding="utf-8")
+    baseline.write_text(json.dumps({"docs/old.md": {DRAWN: 2}}), encoding="utf-8")
     with pytest.raises(AssertionError, match=r'"docs/old\.md": "drawn" says 2.*lower it to 1'):
         test_the_baseline_records_only_what_is_still_there()
 
-    baseline.write_text(
-        json.dumps({"docs/new.md": {DRAWN: 1}, "docs/old.md": {DRAWN: 1}}), encoding="utf-8"
-    )
+    baseline.write_text(json.dumps({"docs/old.md": {DRAWN: 1}}), encoding="utf-8")
     test_no_document_adds_a_diagram_outside_the_standard()
     test_the_baseline_records_only_what_is_still_there()
-    test_the_baseline_is_written_the_way_the_checks_read_it()
 
     (tmp_path / "docs" / "old.md").write_text("Rewritten as Mermaid.\n", encoding="utf-8")
     with pytest.raises(AssertionError, match=r'"docs/old\.md": "drawn" says 1.*remove it'):
         test_the_baseline_records_only_what_is_still_there()
 
 
-def test_a_linked_document_is_read_once_where_it_lives(
+def test_an_entry_for_a_document_that_is_gone_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One guide kept under two names is one document, and a link to nothing is not an error."""
-    (tmp_path / "AGENTS.md").write_text(_fenced(ARROWS), encoding="utf-8")
-    try:
-        os.symlink("AGENTS.md", tmp_path / "CLAUDE.md")
-        os.symlink("gone.md", tmp_path / "MISSING.md")
-    except (OSError, NotImplementedError):
-        pytest.skip("this platform cannot make symbolic links")
-    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
-    found = {document: counts(findings) for document, findings in _found().items()}
-    assert found == {"AGENTS.md": {DRAWN: 1}}
+    baseline = _small_tree(tmp_path, monkeypatch)
+    baseline.write_text(json.dumps({"docs/moved.md": {DRAWN: 1}}), encoding="utf-8")
+    with pytest.raises(AssertionError, match=r'"docs/moved\.md": "drawn" says 1.*remove it'):
+        test_the_baseline_records_only_what_is_still_there()
