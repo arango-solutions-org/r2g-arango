@@ -114,9 +114,10 @@ Each landed with tests that fail without its fix, after six independent reviews.
      Studio (`ui/server.py:2260,2862`) and the MCP server (`mcp_server.py:257`). It
      reads a whole-string `$NAME` only, not `${NAME}` or a reference inside a longer
      value, on purpose: a key or token is one secret, and inline expansion as
-     `expand_env_vars` does would let it pull other environment variables in. `update_source`
-     does not normalise the source type (`catalog.py:439-448`) and `cdc-start` refuses
-     a stored `postgres` alias (`main.py:1791-1793`) → `is_postgresql()`. *Test.* Low.
+     `expand_env_vars` does would let it pull other environment variables in.
+   - `update_source` does not normalise the source type (`catalog.py:543`) and
+     `cdc-start` refuses a stored `postgres` alias (`main.py:2253`) → `is_postgresql()`.
+     *Test.* Low.
 
 ### C. Documentation and PRD guards (each lands with the fixes its test demands)
 
