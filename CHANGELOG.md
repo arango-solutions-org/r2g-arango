@@ -7,6 +7,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An ontology that maps two classes to one table imports both (#187, PRD P6.12).** The import
+  built one collection per source table, so when two classes mapped the same table the second
+  replaced the first: the mapping kept one collection, named and classed after whichever class the
+  bundle listed last, and the reconciliation report said nothing. Under a control plane the
+  collection's class decides who may change and load it, so the other class's policy no longer
+  applied. Now each class becomes its own collection. A table that one class maps keeps the
+  table's name as its key, so existing imports are unchanged; a table that several classes map gets
+  one collection per class, keyed by the class, and a relationship on it names its class's
+  collection (P1.10). The reconciliation report refuses three cases instead of guessing: classes on
+  one table that select different identities, a relationship end whose class is not on its table,
+  and a class whose collection key is also another table's.
+
 ## [0.19.1] — 2026-12-07
 
 ### Changed
