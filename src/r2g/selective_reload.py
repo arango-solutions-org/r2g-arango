@@ -199,7 +199,7 @@ class SelectiveReloader:
             logger.error("selective_reload_graph_restore_failed", graph=graph, error=str(e))
 
     def _clear_fingerprints(self) -> set[str]:
-        from r2g.cdc.snowflake_streams import FreshnessRecorder, clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import FreshnessRecorder, clear_mapping_fingerprints
 
         db = self.writer.db
         cleared: set[str] = set()

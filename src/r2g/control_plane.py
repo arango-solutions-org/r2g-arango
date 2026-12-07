@@ -336,10 +336,9 @@ def named_terms(mapping: Any) -> set[tuple[str, str, str]]:
             out.add((f"collections/{key}/{column}", "property", term))
     for edge in mapping.edges:
         if edge.term:
-            where = (f"edges/{edge.edge_collection}({edge.from_collection}."
-                     f"{','.join(edge.from_fields)} -> {edge.to_collection}."
-                     f"{','.join(edge.to_fields)})")
-            out.add((where, "property", edge.term))
+            from r2g.mapping_changes import edge_where
+
+            out.add((edge_where(edge), "property", edge.term))
     return out
 
 

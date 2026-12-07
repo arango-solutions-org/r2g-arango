@@ -10,7 +10,7 @@ One document per ArangoDB collection, keyed by the collection's name:
 * ``written_by``, ``updated_at`` and loader-specific fields, for operators.
 
 Change capture (``cdc-start``) writes these after each cycle
-(:class:`r2g.cdc.snowflake_streams.FreshnessRecorder`); a bulk load (``stream --r2rml``)
+(:class:`r2g.cdc.polled_capture.FreshnessRecorder`); a bulk load (``stream --r2rml``)
 writes them with :func:`write_load_stamps`. A record is always replaced whole, never
 merged: a field a later writer does not know about must not outlive the load that
 justified it.

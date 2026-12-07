@@ -550,9 +550,9 @@ class TestCdcStartFromCatalogSource:
         import hashlib
 
         path = self._exported(tmp_path, schema_file, config_file)
-        # r2g.cdc.snowflake_streams.logger: plan_r2rml logs, and a structlog proxy
+        # r2g.cdc.polled_capture.logger: plan_r2rml logs, and a structlog proxy
         # first used inside CliRunner keeps its (then closed) stream for later tests.
-        with patch("r2g.cdc.snowflake_streams.logger"), \
+        with patch("r2g.cdc.polled_capture.logger") as log, \
              patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
              patch("r2g.main._run_snowflake_cdc") as run_sf:
@@ -565,6 +565,8 @@ class TestCdcStartFromCatalogSource:
         assert result.exit_code == 0, plain_output(result)
         ref = run_sf.call_args.kwargs["r2rml"]
         assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        # The pre-check before ArangoDB is touched logs under Snowflake's prefix.
+        assert log.info.call_args_list[0].args == ("snowflake_cdc_mapping_checked",)
 
     @staticmethod
     def _exported(tmp_path, schema_file, config_file):
@@ -664,7 +666,7 @@ class TestUncheckedWritersClearFingerprints:
     def test_postgres_change_capture(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
              patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls, \
-             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
+             patch("r2g.cdc.polled_capture.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
             pg_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
             result = runner.invoke(app, ["cdc-start", "--source", "pg", schema_file, config_file])
         assert result.exit_code == 0, plain_output(result)
@@ -675,7 +677,7 @@ class TestUncheckedWritersClearFingerprints:
     def test_kafka(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
              patch("r2g.cdc.kafka_consumer.KafkaConsumer") as consumer_cls, \
-             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
+             patch("r2g.cdc.polled_capture.clear_mapping_fingerprints", return_value=frozenset()) as clear:
             consumer_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
             result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", "cdc.users"])
         assert result.exit_code == 0, plain_output(result)
@@ -740,7 +742,7 @@ class TestUncheckedWritersClearFingerprints:
     def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
-             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints") as clear:
+             patch("r2g.cdc.polled_capture.clear_mapping_fingerprints") as clear:
             result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", " , "])
         assert result.exit_code == 1
         assert "No topics specified" in plain_output(result)

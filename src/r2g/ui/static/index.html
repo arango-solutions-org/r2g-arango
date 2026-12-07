@@ -3232,12 +3232,12 @@ function renderTargetPane() {
             <div class="target-prop-row" data-edge="${escHtml(edge.edgeCollection)}" data-prop="_from">
               <div class="target-prop-dot" data-edge="${escHtml(edge.edgeCollection)}" data-prop="_from"></div>
               <span class="prop-name">_from</span>
-              <span class="field-type">${escHtml(edge.fromCollection)}</span>
+              <span class="field-type">${escHtml(_edgeEndName(edge, 'from'))}</span>
             </div>
             <div class="target-prop-row" data-edge="${escHtml(edge.edgeCollection)}" data-prop="_to">
               <div class="target-prop-dot" data-edge="${escHtml(edge.edgeCollection)}" data-prop="_to"></div>
               <span class="prop-name">_to</span>
-              <span class="field-type">${escHtml(edge.toCollection)}</span>
+              <span class="field-type">${escHtml(_edgeEndName(edge, 'to'))}</span>
             </div>
           </div>
         </div>
@@ -3324,6 +3324,30 @@ function _collEntryForSourceTable(table) {
   return Object.entries(editState.collections).find(
     ([k, c]) => (c.sourceTable || k) === table
   );
+}
+
+// The collection a relationship's end uses (r2g-arango#176): the one it names in
+// fromTargetCollection / toTargetCollection, where its table is mapped to more than
+// one collection, else the table (or collection) its end names.
+function _edgeEndName(edge, dir) {
+  const named = dir === 'from' ? edge.fromTargetCollection : edge.toTargetCollection;
+  return named || (dir === 'from' ? edge.fromCollection : edge.toCollection);
+}
+
+// The editor offers collections; a relationship names its end by source table, and
+// by collection as well where that table is mapped to more than one (r2g-arango#176).
+function _edgeEndFromPick(name) {
+  const entry = getCollectionEntry(name);
+  if (!entry) return { table: name, target: null };
+  const table = entry[1].sourceTable || entry[0];
+  const target = entry[1].targetCollection || entry[0];
+  return { table, target: _collKeysForTable(table).length > 1 ? target : null };
+}
+
+// The collection an editor select shows for an end: the one it uses, by name.
+function _edgeEndPick(edge, dir) {
+  const entry = getCollectionEntry(_edgeEndName(edge, dir));
+  return entry ? (entry[1].targetCollection || entry[0]) : _edgeEndName(edge, dir);
 }
 
 // Normalize a foreign key to a stable shape. FKs reach the client either from a
@@ -3512,8 +3536,8 @@ function drawConnectors() {
   }
 
   for (const edge of editState.edges) {
-    const fromEntry = getCollectionEntry(edge.fromCollection);
-    const toEntry = getCollectionEntry(edge.toCollection);
+    const fromEntry = getCollectionEntry(_edgeEndName(edge, 'from'));
+    const toEntry = getCollectionEntry(_edgeEndName(edge, 'to'));
 
     // While the edge is COLLAPSED, show a coarse table->edge spine so the
     // relationship stays visible at the fully-collapsed level (P5g.7). An edge's
@@ -3762,8 +3786,7 @@ function _collKeysForTable(tableName) {
     .map(([k]) => k);
 }
 function _edgeEndpointTable(edge, dir) {
-  const collName = dir === 'from' ? edge.fromCollection : edge.toCollection;
-  const entry = getCollectionEntry(collName);
+  const entry = getCollectionEntry(_edgeEndName(edge, dir));
   return entry ? (entry[1].sourceTable || entry[0]) : null;
 }
 function _edgesForTable(tableName) {
@@ -4130,8 +4153,8 @@ function showEdgeProps(edgeColl) {
     </div>
     <div class="prop-group">
       <div class="prop-group-title">Relationship</div>
-      <div class="prop-row"><span class="prop-label">From</span><span class="prop-value" style="color:var(--accent)">${escHtml(edge.fromCollection)}</span></div>
-      <div class="prop-row"><span class="prop-label">To</span><span class="prop-value" style="color:var(--green)">${escHtml(edge.toCollection)}</span></div>
+      <div class="prop-row"><span class="prop-label">From</span><span class="prop-value" style="color:var(--accent)">${escHtml(_edgeEndName(edge, 'from'))}</span></div>
+      <div class="prop-row"><span class="prop-label">To</span><span class="prop-value" style="color:var(--green)">${escHtml(_edgeEndName(edge, 'to'))}</span></div>
       <div class="prop-row"><span class="prop-label">FK field</span><span class="prop-value" style="color:var(--yellow)">${escHtml(edge.fromField)}</span></div>
       <div class="prop-row"><span class="prop-label">PK field</span><span class="prop-value">${escHtml(edge.toField)}</span></div>
     </div>
@@ -4868,6 +4891,8 @@ function buildMappingPayload() {
       base.from_field = fromFields[0] || '';
       base.to_field = toFields[0] || '';
     }
+    if (e.fromTargetCollection) base.from_target_collection = e.fromTargetCollection;
+    if (e.toTargetCollection) base.to_target_collection = e.toTargetCollection;
     if (e.term) base.term = e.term;
     return base;
   });
@@ -5233,6 +5258,8 @@ function applyConfigToEditState(config) {
     toCollection: e.to_collection || e.toCollection || '',
     fromField: e.from_field || (e.from_fields ? e.from_fields.join(', ') : (e.fromField || '')),
     toField: e.to_field || (e.to_fields ? e.to_fields.join(', ') : (e.toField || '')),
+    fromTargetCollection: e.from_target_collection || e.fromTargetCollection || null,
+    toTargetCollection: e.to_target_collection || e.toTargetCollection || null,
     term: e.term || null,
   }));
   editState.sharedKeys = (config.shared_keys || config.sharedKeys || []).map(sk => ({
@@ -7483,9 +7510,9 @@ function openEdgeEditor(edgeColl, draftDefaults = null) {
     <div class="prop-row"><span class="prop-label">Edge collection</span>
       <input class="prop-input" id="edge-name" value="${escHtml(edge.edgeCollection || '')}"></div>
     <div class="prop-row"><span class="prop-label">From collection</span>
-      <select class="prop-input" id="edge-from">${opts(edge.fromCollection)}</select></div>
+      <select class="prop-input" id="edge-from">${opts(_edgeEndPick(edge, 'from'))}</select></div>
     <div class="prop-row"><span class="prop-label">To collection</span>
-      <select class="prop-input" id="edge-to">${opts(edge.toCollection)}</select></div>
+      <select class="prop-input" id="edge-to">${opts(_edgeEndPick(edge, 'to'))}</select></div>
     <div class="prop-row"><span class="prop-label">From field (FK in source)</span>
       <input class="prop-input" id="edge-from-field" value="${escHtml(edge.fromField || '')}"></div>
     <div class="prop-row"><span class="prop-label">To field (PK in target)</span>
@@ -7502,6 +7529,7 @@ function openEdgeEditor(edgeColl, draftDefaults = null) {
       { label: 'Reverse', onClick: () => {
         const e = _edgeEditState.edge;
         [e.fromCollection, e.toCollection] = [e.toCollection, e.fromCollection];
+        [e.fromTargetCollection, e.toTargetCollection] = [e.toTargetCollection, e.fromTargetCollection];
         [e.fromField, e.toField] = [e.toField, e.fromField];
         openEdgeEditor(_edgeEditState.edgeColl, e);
       }},
@@ -7520,13 +7548,21 @@ function saveEdgeEditor() {
   const get = (id) => document.getElementById(id);
   const name = get('edge-name').value.trim();
   if (!name) { toast('Edge name is required', 'error'); return; }
+  // Each end is stored as the backend reads it: its source table, plus the collection
+  // where that table is mapped to more than one (r2g-arango#176).
+  const from = _edgeEndFromPick(get('edge-from').value);
+  const to = _edgeEndFromPick(get('edge-to').value);
   const next = {
     edgeCollection: name,
-    fromCollection: get('edge-from').value,
-    toCollection: get('edge-to').value,
+    fromCollection: from.table,
+    toCollection: to.table,
+    fromTargetCollection: from.target,
+    toTargetCollection: to.target,
     fromField: get('edge-from-field').value,
     toField: get('edge-to-field').value,
     isJoinEdge: get('edge-is-join').checked,
+    // Kept: the editor does not edit the ontology property, so it must not drop it.
+    term: _edgeEditState.edge.term || null,
   };
   if (_edgeEditState.isNew) {
     editState.edges.push(next);
@@ -7551,6 +7587,7 @@ function reverseEdge(edgeColl) {
   const e = editState.edges.find(x => x.edgeCollection === edgeColl);
   if (!e) return;
   [e.fromCollection, e.toCollection] = [e.toCollection, e.fromCollection];
+  [e.fromTargetCollection, e.toTargetCollection] = [e.toTargetCollection, e.fromTargetCollection];
   [e.fromField, e.toField] = [e.toField, e.fromField];
   markDirty(); renderMapper();
   toast('Reversed ' + edgeColl, 'success');
@@ -7597,10 +7634,14 @@ function promoteFkToEdge(fromTable, toTable, fk) {
   if (editState.edges.some(e => e.edgeCollection === edgeName)) {
     toast('Edge ' + edgeName + ' already exists', 'info'); return;
   }
+  // By source table, as an inferred FK edge is; the collection too where a table
+  // is mapped to more than one (r2g-arango#176). The editor opens next to change it.
   editState.edges.push({
     edgeCollection: edgeName,
-    fromCollection: fromName,
-    toCollection: toName,
+    fromCollection: fromTable,
+    toCollection: toTable,
+    fromTargetCollection: _collKeysForTable(fromTable).length > 1 ? fromName : null,
+    toTargetCollection: _collKeysForTable(toTable).length > 1 ? toName : null,
     fromField, toField,
     isJoinEdge: false,
   });

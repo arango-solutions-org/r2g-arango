@@ -168,6 +168,20 @@ class TestSelectiveReloader:
         assert defs[0]["to_vertex_collections"] == ["Orders"]
         assert len(report.actions_executed) == 1
 
+    def test_rebuild_graph_gives_a_shared_edge_collection_one_definition(
+        self, shared_edge_collection
+    ):
+        """r2g-arango#160: a reload that succeeded then failed to rebuild the graph,
+        because a collection two relationships share got two definitions (ERR 1920)."""
+        _, config, expected = shared_edge_collection
+        writer = _mock_writer()
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="rebuild_graph", collection="", reason="after reload"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, config=config, graph_name="g").execute()
+        writer.create_named_graph.assert_called_once_with("g", expected)
+        assert report.errors == []
+
     def test_rebuild_graph_without_name_skips(self):
         writer = _mock_writer()
         plan = ReloadPlan(actions=[

@@ -46,12 +46,22 @@ collections:
     exclude_fields: []
 
 # Foreign-key relationships → edge collections (from_table → to_table).
+# from_collection / to_collection name SOURCE TABLES, not collections: the loader
+# reads the rows from from_collection and resolves each end to the collection its
+# table is mapped to (here, users → user_vertices).
 edges:
   - edge_collection: orders_to_users
     from_collection: orders
-    to_collection: user_vertices
+    to_collection: users
     from_field: user_id
     to_field: id
+    # Where a table is mapped to more than one collection, a relationship to or
+    # from it must also say which collection it uses, by target_collection; a
+    # mapping that leaves it out is refused. Had users also been mapped to a
+    # second collection, say `user_profiles`, this relationship would need:
+    #   to_target_collection: user_vertices
+    # (and from_target_collection for its from end). A relationship that belongs
+    # on both collections is written twice, once naming each.
 
   - edge_collection: order_items_to_orders
     from_collection: order_items

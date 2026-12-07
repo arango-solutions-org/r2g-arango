@@ -84,57 +84,52 @@ until that row changes again.
 
 from __future__ import annotations
 
-import hashlib
 import re
 import signal
 import time
-from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, cast
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable, Iterable, Iterator
 
-from r2g.cdc.conflict import ConflictPolicy
-from r2g.cdc.delta_transformer import DeltaTransformer
+from r2g.cdc import polled_capture
 from r2g.cdc.handler import CDCHandler
-from r2g.cdc.models import ArangoDelta, ArangoOperation, ChangeEvent, ChangeOperation
+from r2g.cdc.models import ChangeEvent, ChangeOperation
+from r2g.cdc.polled_capture import (
+    ChangeCaptureError,
+    CycleResult,
+    FreshnessRecorder,
+    StreamWatermark,
+    apply_rows_as_inserts,
+    iso_utc,
+    plan_r2rml,
+    sweep_owned,
+    why_not_resyncable,
+)
 from r2g.connectors.snowflake import (
     _load_snowflake_connector,
     _parse_snowflake_url,
 )
-from r2g.freshness import FRESHNESS_COLLECTION, ensure_system_collection, strip_fingerprints
 from r2g.log import get_logger
 from r2g.mapping_provenance import (
     Coverage,
     MappingProvenanceError,
     R2RMLReference,
-    check_coverage,
-    hashed_collections,
 )
 from r2g.security import connection_error, secrets_in
 from r2g.types import MappingConfig, Schema
 
 logger = get_logger(__name__)
 
-#: Per-collection freshness goes to ``FRESHNESS_COLLECTION`` (``r2g.freshness``):
-#: ``{_key: <collection>, ingested_at: <ISO time>}``, read by contextual-data-fabric
-#: (``cdf.adapters.arango.INGEST_COLLECTION``). A system collection, so schema
-#: analyzers skip it and it never becomes a concept in a reverse-engineered CSI.
-
-#: Per-stream watermark and the counts of its last cycle.
-STREAM_STATE_COLLECTION = "_r2g_cdc_streams"
-
-#: The longest ``_key`` ArangoDB accepts, in bytes.
-ARANGO_MAX_KEY_LENGTH = 254
-
-#: The characters a stream's state key keeps from the stream's name: those
-#: ArangoDB accepts in a key, less ``%``. python-arango puts a key into the
-#: request path as it is, and the server reads ``%20`` there as a space, so a
-#: document with a percent-encoded key can be written but not then read,
-#: replaced or deleted by that key.
-_STATE_KEY_KEEPS = "A-Za-z0-9_\\-:.@()+,=;$!*'"
-_STATE_KEY_PLAIN = re.compile(f"[{_STATE_KEY_KEEPS}]+")
-_STATE_KEY_OTHER = re.compile(f"[^{_STATE_KEY_KEEPS}]")
-_STATE_KEY_DIGEST_LENGTH = 16
+#: ``written_by`` on the freshness stamps this listener writes.
+WRITTEN_BY = "r2g cdc-start (Snowflake streams)"
+#: Prefix of the shared recorder's and R2RML check's log events for this listener
+#: (``snowflake_cdc_mapping_hashes_settled``, ``snowflake_cdc_mapping_hash_dropped``,
+#: ``snowflake_cdc_mapping_checked``).
+LOG_PREFIX = "snowflake_cdc"
+#: The event a resync logs for a collection it cannot sweep. Its name predates the
+#: shared module and does not follow :data:`LOG_PREFIX`; it is kept so operators'
+#: alerts on it keep working.
+NOT_SWEPT_EVENT = "snowflake_resync_not_swept"
 
 #: Session-scoped table that consumes stream offsets (see module docstring).
 OFFSET_SINK = "R2G_OFFSET_SINK"
@@ -166,7 +161,7 @@ BASIS_SERVER_TIME = "server_time_before_read"
 BASIS_DT_DATA_TIMESTAMP = "dynamic_table_data_timestamp"
 
 
-class SnowflakeStreamError(RuntimeError):
+class SnowflakeStreamError(ChangeCaptureError):
     """A stream cannot be set up or read as configured."""
 
 
@@ -200,7 +195,7 @@ class StreamStaleError(SnowflakeStreamError):
         )
 
 
-class BatchNotAppliedError(SnowflakeStreamError):
+class BatchNotAppliedError(SnowflakeStreamError, polled_capture.BatchNotAppliedError):
     """Some deltas of a stream's batch failed; the offset was not advanced."""
 
 
@@ -236,28 +231,6 @@ class StreamTarget:
     source_object: str
     kind: str
     stream_name: str
-
-
-@dataclass
-class StreamWatermark:
-    applied_through: datetime
-    basis: str
-    events: int = 0
-    rows_read: int = 0
-    #: This cycle recreated the stream and resynced the object.
-    resynced: bool = False
-    #: Documents and edges the resync deleted because their rows are gone.
-    swept: int = 0
-    #: Collections the resync could not sweep, each with the reason.
-    not_swept: list[str] = field(default_factory=list)
-
-
-@dataclass
-class CycleResult:
-    """What one poll cycle did, per stream."""
-
-    watermarks: dict[str, StreamWatermark] = field(default_factory=dict)
-    collections_stamped: dict[str, str] = field(default_factory=dict)
 
 
 # ── Stream rows → change events ─────────────────────────────────────────────
@@ -318,293 +291,6 @@ def rows_to_events(
             old_row=old,
         ))
     return events
-
-
-# ── Freshness ───────────────────────────────────────────────────────────────
-
-
-def _iso_utc(ts: datetime) -> str:
-    return ts.astimezone(timezone.utc).isoformat()
-
-
-class FreshnessRecorder:
-    """Writes per-stream watermarks and per-collection freshness to ArangoDB."""
-
-    def __init__(
-        self,
-        db: Any,
-        collections_by_object: dict[str, set[str]],
-        *,
-        mapping_sha256: str | None = None,
-        hashed: AbstractSet[str] = frozenset(),
-    ) -> None:
-        self.db = db
-        self.collections_by_object = collections_by_object
-        #: SHA-256 of the R2RML the run was checked against (``--r2rml``), written as
-        #: ``mapping_sha256`` on the stamp of each collection in ``hashed``: those whose
-        #: every writer the R2RML covers (r2g-arango#144). ``None``: no hash recorded.
-        self.mapping_sha256 = mapping_sha256
-        self.hashed = frozenset(hashed) if mapping_sha256 is not None else frozenset()
-        #: Set by :meth:`settle_mapping_hashes`: the collections whose stamps keep the
-        #: hash, the covered ones whose stamps did not already carry it, and the stamps
-        #: the hash was removed from.
-        self.kept: frozenset[str] = frozenset()
-        self.not_granted: frozenset[str] = frozenset()
-        self.cleared: frozenset[str] = frozenset()
-        self._settled = False
-
-    def settle_mapping_hashes(self) -> frozenset[str]:
-        """Decide, before any stream is read, which stamps may carry the hash.
-
-        Change capture keeps a hash; it never grants one (decided 2026-12-02,
-        r2g-arango#144). A collection keeps ``mapping_sha256`` only when this run was
-        checked against an R2RML that covers every write into it **and** its stamp
-        already carries that same hash, which ``r2g stream --r2rml`` writes after a
-        load it checked. Every other stamp of a collection this run writes has the
-        hash removed now, with or without ``--r2rml``: the run may write into the
-        collection before its stamp is next rewritten (a batch that fails part-way,
-        a resync left pending), and the old hash must not vouch for that content.
-        Returns the collections that keep it. Idempotent.
-        """
-        if self._settled:
-            return self.kept
-        writes = sorted(set().union(*self.collections_by_object.values()))
-        existing: dict[str, dict[str, Any]] = {}
-        if writes and self.db.has_collection(FRESHNESS_COLLECTION):
-            coll = self.db.collection(FRESHNESS_COLLECTION)
-            for name in writes:
-                doc = coll.get(name)
-                if doc is not None:
-                    existing[name] = doc
-        kept = {
-            name for name in self.hashed
-            if existing.get(name, {}).get("mapping_sha256") == self.mapping_sha256
-        }
-        stale = [
-            name for name, doc in sorted(existing.items())
-            if "mapping_sha256" in doc and name not in kept
-        ]
-        cleared = strip_fingerprints(self.db, stale) if stale else []
-        self.kept = frozenset(kept)
-        self.not_granted = frozenset(self.hashed - kept)
-        self.cleared = frozenset(cleared)
-        self._settled = True
-        if self.kept or self.not_granted or self.cleared:  # nothing to say otherwise
-            logger.info(
-                "snowflake_cdc_mapping_hashes_settled", kept=sorted(self.kept),
-                not_granted=sorted(self.not_granted), cleared=sorted(self.cleared),
-            )
-        return self.kept
-
-    def _ensure(self, name: str) -> Any:
-        return ensure_system_collection(self.db, name)
-
-    def record(
-        self,
-        targets: list[StreamTarget],
-        watermarks: dict[str, StreamWatermark],
-    ) -> dict[str, str]:
-        """Persist this cycle's watermarks; return the collection stamps written.
-
-        A collection is stamped only when every stream writing to it has a
-        watermark this cycle, and with the oldest of them: the collection is
-        current only as far as its least current source.
-        """
-        self.settle_mapping_hashes()  # idempotent; the listener settles before reading
-        self._recheck_kept()
-        now = _iso_utc(datetime.now(timezone.utc))
-        stream_docs = []
-        for t in targets:
-            wm = watermarks.get(t.stream_name)
-            if wm is None:
-                continue
-            stream_docs.append({
-                "_key": _state_key(t.stream_name),
-                "stream": t.stream_name,
-                "source_object": t.source_object,
-                "object_kind": t.kind,
-                "applied_through": _iso_utc(wm.applied_through),
-                "basis": wm.basis,
-                "last_cycle_events": wm.events,
-                "last_cycle_rows_read": wm.rows_read,
-                "collections": sorted(self.collections_by_object.get(t.source_object, ())),
-                "updated_at": now,
-            })
-            if wm.resynced:
-                stream_docs[-1].update({
-                    "last_resync_at": now,
-                    "last_resync_swept": wm.swept,
-                    "last_resync_not_swept": list(wm.not_swept),
-                })
-        if stream_docs:
-            self._ensure(STREAM_STATE_COLLECTION).insert_many(
-                stream_docs, overwrite=True, raise_on_document_error=True,
-            )
-
-        feeders: dict[str, list[StreamTarget]] = {}
-        for t in targets:
-            for coll in self.collections_by_object.get(t.source_object, ()):
-                feeders.setdefault(coll, []).append(t)
-
-        stamps: dict[str, str] = {}
-        for coll, ts in sorted(feeders.items()):
-            marks = [watermarks.get(t.stream_name) for t in ts]
-            if any(m is None for m in marks):
-                continue
-            oldest = min(marks, key=lambda m: m.applied_through)  # type: ignore[union-attr]
-            stamps[coll] = _iso_utc(oldest.applied_through)  # type: ignore[union-attr]
-        if stamps:
-            self._ensure(FRESHNESS_COLLECTION).insert_many(
-                [self._stamp_document(coll, stamp, feeders[coll], now)
-                 for coll, stamp in stamps.items()],
-                overwrite=True,
-                raise_on_document_error=True,
-            )
-        return stamps
-
-    def _stamp_document(
-        self, coll: str, stamp: str, feeders: list[StreamTarget], now: str,
-    ) -> dict[str, Any]:
-        doc: dict[str, Any] = {
-            "_key": coll,
-            "ingested_at": stamp,
-            "written_by": "r2g cdc-start (Snowflake streams)",
-            "streams": sorted(t.stream_name for t in feeders),
-            "updated_at": now,
-        }
-        if self._settled and coll in self.kept:
-            doc["mapping_sha256"] = self.mapping_sha256
-        return doc
-
-    def _recheck_kept(self) -> None:
-        """Stop keeping the hash on a record another writer replaced without it.
-
-        ``kept`` is decided at the first poll; a long-running listener re-reads each
-        kept record before it rewrites it, so a reload that dropped the hash (an
-        unchecked ``r2g stream``, another run) is not overwritten with it again,
-        which would grant it. A writer that replaces the record between this read
-        and the write below can still lose its change; that window is one cycle's
-        stamp write.
-        """
-        if not self.kept:
-            return
-        if not self.db.has_collection(FRESHNESS_COLLECTION):
-            lost = set(self.kept)
-        else:
-            coll = self.db.collection(FRESHNESS_COLLECTION)
-            lost = {
-                name for name in self.kept
-                if (coll.get(name) or {}).get("mapping_sha256") != self.mapping_sha256
-            }
-        if lost:
-            self.kept = frozenset(self.kept - lost)
-            self.not_granted = frozenset(self.not_granted | lost)
-            logger.warning(
-                "snowflake_cdc_mapping_hash_dropped", collections=sorted(lost),
-                reason="the record no longer carries this fingerprint; another writer replaced it",
-            )
-
-    def mark_resync_pending(self, target: StreamTarget, reason: str) -> None:
-        """Record that *target* must be resynced before its stream is read again.
-
-        Replaces the stream's state document, so its old watermark is gone
-        too: until the resync finishes the stream has none, and the
-        collections it feeds are not stamped.
-        """
-        self._ensure(STREAM_STATE_COLLECTION).insert_many(
-            [{
-                "_key": _state_key(target.stream_name),
-                "stream": target.stream_name,
-                "source_object": target.source_object,
-                "object_kind": target.kind,
-                "resync_pending": True,
-                "resync_reason": reason,
-                "updated_at": _iso_utc(datetime.now(timezone.utc)),
-            }],
-            overwrite=True,
-            raise_on_document_error=True,
-        )
-
-    def pending_resyncs(self, targets: list[StreamTarget]) -> set[str]:
-        """Streams among *targets* whose resync an earlier run left unfinished."""
-        if not self.db.has_collection(STREAM_STATE_COLLECTION):
-            return set()
-        coll = self.db.collection(STREAM_STATE_COLLECTION)
-        pending = set()
-        for t in targets:
-            doc = coll.get(_state_key(t.stream_name))
-            if doc and doc.get("resync_pending"):
-                pending.add(t.stream_name)
-        return pending
-
-
-def _state_key(stream_name: str) -> str:
-    """The ``_key`` of a stream's state document: legal in ArangoDB, one per stream.
-
-    A stream is named after its source object, and Snowflake allows any
-    character in a quoted identifier (``"Order Items"``); ArangoDB does not
-    in a key. A name that is already a legal key is the key. Any other keeps
-    a readable form, each other character as ``_``, and ends in a digest of
-    the whole name, so ``Order Items`` and ``Order_Items`` do not share a
-    document. The same holds for a name too long to be a key.
-    """
-    if len(stream_name) <= ARANGO_MAX_KEY_LENGTH and _STATE_KEY_PLAIN.fullmatch(stream_name):
-        return stream_name
-    digest = hashlib.sha256(stream_name.encode("utf-8")).hexdigest()[:_STATE_KEY_DIGEST_LENGTH]
-    readable = _STATE_KEY_OTHER.sub("_", stream_name)
-    return f"{readable[: ARANGO_MAX_KEY_LENGTH - len(digest) - 1]}.{digest}"
-
-
-# ── Listener ────────────────────────────────────────────────────────────────
-
-
-def clear_mapping_fingerprints(db: Any, schema: Schema, mapping: MappingConfig) -> frozenset[str]:
-    """Remove ``mapping_sha256`` from the record of every collection ``mapping`` writes.
-
-    For writers that do not check a load against an R2RML (PostgreSQL change
-    capture, ``kafka-start``, ``selective-reload``): they write into collections a
-    checked load may have fingerprinted, so the fingerprint goes first, before they
-    write (r2g-arango#144). Clears the whole mapping's collections, which is never
-    less than a run writes. Returns the collections cleared.
-    """
-    transformer = DeltaTransformer(schema, mapping)
-    writes = {
-        cm.source_table: transformer.collections_for_table(cm.source_table)
-        for cm in mapping.collections.values()
-    }
-    recorder = FreshnessRecorder(db, writes)
-    recorder.settle_mapping_hashes()
-    return recorder.cleared
-
-
-def plan_r2rml(
-    schema: Schema, mapping: MappingConfig, r2rml: R2RMLReference,
-) -> tuple[Coverage, frozenset[str], dict[str, set[str]]]:
-    """Check ``r2rml`` against what change capture of ``mapping`` writes.
-
-    Pure: no database or Snowflake connection, so ``cdc-start`` runs it before it
-    touches ArangoDB. Returns the coverage, the physical collections whose every
-    writer the R2RML covers, and per mapped object present in ``schema`` the
-    physical collections it writes (the transformer change capture uses).
-
-    Raises:
-        MappingProvenanceError: the R2RML does not match the load.
-    """
-    transformer = DeltaTransformer(schema, mapping)
-    objects = sorted({
-        cm.source_table for cm in mapping.collections.values() if cm.source_table in schema.tables
-    })
-    writes = {obj: transformer.collections_for_table(obj) for obj in objects}
-    in_run = {
-        cm.target_collection for cm in mapping.collections.values() if cm.source_table in objects
-    } | {e.edge_collection for e in mapping.edges if e.from_collection in objects}
-    coverage = check_coverage(r2rml, mapping, schema, collections=in_run)
-    hashed = hashed_collections(coverage, mapping, writes)
-    logger.info(
-        "snowflake_cdc_mapping_checked", r2rml=r2rml.path, sha256=r2rml.sha256,
-        hashed=sorted(hashed), unchecked=list(coverage.unchecked),
-    )
-    return coverage, frozenset(hashed), writes
 
 
 class SnowflakeStreamListener:
@@ -674,11 +360,13 @@ class SnowflakeStreamListener:
                     "an R2RML cannot be checked against a temporal copy: its versioned "
                     "documents and proxy edges are not the rows the R2RML describes"
                 )
-            self.coverage, self.hashed, _ = plan_r2rml(schema, mapping, r2rml)
+            self.coverage, self.hashed, _ = plan_r2rml(
+                schema, mapping, r2rml, log_prefix=LOG_PREFIX,
+            )
         self.recorder = recorder or FreshnessRecorder(
             handler.writer.db, collections_by_object,
             mapping_sha256=r2rml.sha256 if r2rml is not None else None,
-            hashed=self.hashed,
+            hashed=self.hashed, written_by=WRITTEN_BY, log_prefix=LOG_PREFIX,
         )
 
         self.targets: list[StreamTarget] = []
@@ -959,7 +647,7 @@ class SnowflakeStreamListener:
         logger.info(
             "snowflake_stream_consumed",
             stream=target.stream_name, rows=len(rows), events=len(events),
-            applied_through=_iso_utc(through),
+            applied_through=iso_utc(through),
         )
         return StreamWatermark(through, basis, events=len(events), rows_read=len(rows))
 
@@ -996,7 +684,7 @@ class SnowflakeStreamListener:
         logger.info(
             "snowflake_stream_recovered",
             stream=fresh.stream_name, rows=rows_read, swept=swept,
-            not_swept=not_swept, applied_through=_iso_utc(through),
+            not_swept=not_swept, applied_through=iso_utc(through),
         )
         return StreamWatermark(
             through, basis, events=rows_read, rows_read=rows_read,
@@ -1004,39 +692,9 @@ class SnowflakeStreamListener:
         )
 
     def _why_not_recoverable(self, target: StreamTarget) -> str:
-        """Why a resync of *target* would not bring the copy up to date ("" if it would).
-
-        A resync applies every current row as an insert, relies on that
-        insert replacing the document already there, and then deletes the
-        documents no row produced. Three configurations break that:
-
-        * **Temporal mode.** An insert writes version 0 and ignores a
-          duplicate, so it changes nothing for an entity the copy already
-          holds, and nothing is deleted either.
-        * **A conflict policy other than** ``source_wins``. ``log_and_skip``
-          skips the insert, leaving every changed row as it was, and
-          ``fail`` raises on the first row the copy holds.
-        * **An object with no primary key.** Its documents are keyed by
-          every column, so identical rows collapse to one document and the
-          sweep could not tell those rows apart.
-        """
-        if self.handler.temporal:
-            return (
-                "in temporal mode an insert never replaces an existing version, "
-                "so a resync would leave every changed row as it was."
-            )
-        policy = self.handler.resolver.policy
-        if policy is not ConflictPolicy.SOURCE_WINS:
-            return (
-                "a resync writes every current row over the copy, which needs "
-                f"--conflict-policy source_wins (this run uses {policy.value})."
-            )
-        if not self.schema.tables[target.source_object].primary_key:
-            return (
-                f"{target.source_object} has no primary key in the schema, so identical "
-                "rows share one document and a resync could not tell them apart."
-            )
-        return ""
+        """Why a resync of *target* would not bring the copy up to date ("" if it
+        would); see :func:`~r2g.cdc.polled_capture.why_not_resyncable`."""
+        return why_not_resyncable(self.handler, self.schema, target.source_object)
 
     def _resync(self, target: StreamTarget) -> tuple[int, dict[str, set[str]]]:
         """Apply every current row of *target* as an insert.
@@ -1044,28 +702,23 @@ class SnowflakeStreamListener:
         Returns the rows read and, per collection, the keys written.
         """
         obj = target.source_object
-        written: dict[str, set[str]] = {}
-        rows_read = 0
         failed_before = self.handler.stats.deltas_failed
         cur = self.connection.cursor()
         try:
             cur.execute(f"SELECT * FROM {self._source_fqn(obj)}")  # noqa: S608
             cols = [d[0] for d in (cur.description or [])]
-            while True:
-                chunk = cur.fetchmany(self.fetch_size)
-                if not chunk:
-                    break
-                for values in chunk:
-                    rows_read += 1
-                    deltas = self.handler.handle_event(ChangeEvent(
-                        operation=ChangeOperation.INSERT,
-                        schema_name=self.source_schema,
-                        table_name=obj,
-                        new_row=dict(zip(cols, values)),
-                    ))
-                    for d in deltas:
-                        if d.effective_key:
-                            written.setdefault(d.collection, set()).add(d.effective_key)
+
+            def rows() -> Iterator[dict[str, Any]]:
+                while True:
+                    chunk = cur.fetchmany(self.fetch_size)
+                    if not chunk:
+                        return
+                    for values in chunk:
+                        yield dict(zip(cols, values))
+
+            rows_read, written = apply_rows_as_inserts(
+                self.handler, obj, self.source_schema, rows(),
+            )
         finally:
             cur.close()
         failed = self.handler.stats.deltas_failed - failed_before
@@ -1079,62 +732,20 @@ class SnowflakeStreamListener:
     def _sweep(
         self, obj: str, written: dict[str, set[str]], rows_read: int,
     ) -> tuple[int, list[str]]:
-        """Delete what *obj* owns but its current rows no longer produce.
+        """Delete what *obj* owns but its current rows no longer produce
+        (:func:`~r2g.cdc.polled_capture.sweep_owned`), raising this module's errors.
 
         Returns the number deleted and the collections left unswept, each
         with its reason.
         """
-        scopes = self.handler.transformer.owned_scopes(obj)
-        node_scope = next((s for s in scopes if not s.is_edge), None)
-        if rows_read and node_scope is not None and not written.get(node_scope.collection):
-            # Rows came back but none mapped to a document: sweeping now would
-            # empty the collection because of a mapping fault, not a delete.
-            raise SnowflakeStreamError(
-                f"Resyncing {obj} read {rows_read} row(s) but wrote no document to "
-                f"{node_scope.collection}; refusing to delete what the copy holds. "
-                "Check that the schema and mapping still match the object."
+        try:
+            return sweep_owned(
+                self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
             )
-
-        db = self.handler.writer.db
-        failed_before = self.handler.stats.deltas_failed
-        swept = 0
-        not_swept: list[str] = []
-        for scope in scopes:
-            if scope.shared_with:
-                reason = (
-                    f"{scope.collection}: also written by {', '.join(scope.shared_with)}, "
-                    "so documents whose rows are gone cannot be told apart"
-                )
-                logger.warning("snowflake_resync_not_swept", object=obj, reason=reason)
-                not_swept.append(reason)
-                continue
-            if not db.has_collection(scope.collection):
-                continue
-            if scope.match_field is not None:
-                query = "FOR d IN @@c FILTER d[@f] == @v RETURN d._key"
-                bind: dict[str, Any] = {
-                    "@c": scope.collection, "f": scope.match_field, "v": scope.match_value,
-                }
-            else:
-                query = "FOR d IN @@c RETURN d._key"
-                bind = {"@c": scope.collection}
-            present = set(cast("Iterable[str]", db.aql.execute(query, bind_vars=bind, stream=True)))
-            keep = written.get(scope.collection, set())
-            for key in sorted(present - keep):
-                self.handler.apply_delta(ArangoDelta(
-                    operation=ArangoOperation.DELETE,
-                    collection=scope.collection,
-                    key=key,
-                    is_edge=scope.is_edge,
-                ))
-                swept += 1
-        failed = self.handler.stats.deltas_failed - failed_before
-        if failed:
-            raise BatchNotAppliedError(
-                f"{failed} delete(s) failed sweeping {obj}; the resync stays pending "
-                "and runs again next cycle."
-            )
-        return swept, not_swept
+        except polled_capture.BatchNotAppliedError as err:
+            raise BatchNotAppliedError(str(err)) from None
+        except ChangeCaptureError as err:
+            raise SnowflakeStreamError(str(err)) from None
 
     def poll_once(self) -> CycleResult:
         """Consume every stream once, then record watermarks and freshness.
@@ -1148,11 +759,11 @@ class SnowflakeStreamListener:
         if self._pending is None:
             self._pending = self.recorder.pending_resyncs(targets)
         result = CycleResult()
-        errors: list[Exception] = []
+        errors: list[ChangeCaptureError] = []
         for t in list(targets):
             try:
                 result.watermarks[t.stream_name] = self._cycle(t)
-            except SnowflakeStreamError as err:
+            except ChangeCaptureError as err:  # SnowflakeStreamError, or a shared class
                 logger.error("snowflake_stream_cycle_failed", stream=t.stream_name, error=str(err))
                 errors.append(err)
         result.collections_stamped = self.recorder.record(self.targets, result.watermarks)
@@ -1162,7 +773,8 @@ class SnowflakeStreamListener:
             # nothing else went wrong: the caller retries on it, and must not
             # miss a stream that no retry can read.
             raise next(
-                (e for e in errors if not isinstance(e, BatchNotAppliedError)), errors[0],
+                (e for e in errors if not isinstance(e, polled_capture.BatchNotAppliedError)),
+                errors[0],
             )
         return result
 
@@ -1207,9 +819,9 @@ class SnowflakeStreamListener:
                 started = time.monotonic()
                 try:
                     self.poll_once()
-                except BatchNotAppliedError:
+                except polled_capture.BatchNotAppliedError:
                     pass  # logged; retried next cycle (a pending resync included)
-                except SnowflakeStreamError:
+                except ChangeCaptureError:
                     raise  # unreadable without recovery, or a setup fault: stop
                 except Exception as err:
                     logger.error("snowflake_cdc_cycle_error", error=str(err))

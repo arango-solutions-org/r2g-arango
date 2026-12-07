@@ -98,9 +98,9 @@ Each landed with tests that fail without its fix, after six independent reviews.
    - Studio table preview does not expand `$VAR` connection strings (`ui/server.py:1013`);
      MCP does (`mcp_server.py:637`). Expand inside `preview_table_rows`. *Test.*
    - `transform-all` / `transform-nodes` / `transform-edges` ignore `graph_layout: lpg`
-     (`main.py:266,391,411,824`) and write property-graph keys an LPG load would not;
+     (`main.py:271,395,415,827`) and write property-graph keys an LPG load would not;
      refuse LPG there, as `generators/arangoimport.py` does. *Test.*
-   - `kafka-start` (`main.py:1912-1921`) and `project create` (`main.py:3653-3654`)
+   - `kafka-start` (`main.py:1915-1924`) and `project create` (`main.py:3657-3658`)
      lack the `ARANGO_*` `envvar=` every other Arango option has. *Test* (walk the Typer
      app; every Arango option declares its env var).
    - `LoadRequest` (`ui/server.py:2383-2384`) has no bounds on `workers` / `batch_size`;
@@ -109,10 +109,10 @@ Each landed with tests that fail without its fix, after six independent reviews.
    - `.env.example:6-12` placeholders, once copied to `.env`, override the
      integration conftest's compose defaults and silently skip the integration suite.
      *Test* (each uncommented key conftest reads equals conftest's default).
-   - Four hand-rolled `$NAME` resolvers ignore `${NAME}` (`main.py:3360`,
+   - Four hand-rolled `$NAME` resolvers ignore `${NAME}` (`main.py:3364`,
      `ui/server.py:52,2300`, `mcp_server.py:258`) → `expand_env_vars`. `update_source`
      does not normalise the source type (`catalog.py:439-448`) and `cdc-start` refuses
-     a stored `postgres` alias (`main.py:1788-1790`) → `is_postgresql()`. *Test.* Low.
+     a stored `postgres` alias (`main.py:1791-1793`) → `is_postgresql()`. *Test.* Low.
 
 ### C. Documentation and PRD guards (each lands with the fixes its test demands)
 
@@ -192,7 +192,7 @@ Each landed with tests that fail without its fix, after six independent reviews.
 
 ### F. Judgment calls (no unit until decided)
 
-16. `generate-import --on-duplicate` defaults to `ignore` (`main.py:454`); the library,
+16. `generate-import --on-duplicate` defaults to `ignore` (`main.py:457`); the library,
     `generate-csv-import`, `stream`, `selective-reload` and the Studio default to
     `replace`. Align, or document why.
 17. Every surface defaults the database to `_system`, which the Studio refuses to load

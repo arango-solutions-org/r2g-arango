@@ -213,6 +213,13 @@ class EdgeDefinition(BaseModel):
     to_collection: str
     from_fields: List[str]
     to_fields: List[str]
+    #: The collection each end uses, by its ``target_collection``, for a table the mapping
+    #: maps to more than one collection (r2g-arango#176). ``from_collection`` and
+    #: ``to_collection`` name source tables, which then do not say which collection is
+    #: meant; a mapping that leaves such an end unnamed is refused
+    #: (:func:`r2g.config.edge_end_problems`). Optional, and omitted while unset.
+    from_target_collection: Optional[str] = None
+    to_target_collection: Optional[str] = None
     #: The ontology property this relationship stands for, an IRI from the project
     #: ontology (P14.8). Optional and omitted while unset; nothing reads it outside a
     #: control plane.
@@ -290,6 +297,10 @@ class EdgeDefinition(BaseModel):
         else:
             d["from_fields"] = self.from_fields
             d["to_fields"] = self.to_fields
+        if self.from_target_collection:
+            d["from_target_collection"] = self.from_target_collection
+        if self.to_target_collection:
+            d["to_target_collection"] = self.to_target_collection
         if self.term:
             d["term"] = self.term
         return d

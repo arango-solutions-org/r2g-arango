@@ -984,22 +984,37 @@ class TestTheGateHoldsUnderAControlPlane:
         assert r.status_code == 202, r.text
         assert "123-45-6789" not in str(self._document(tmp_path, configs[-1]))
 
-    def test_a_second_collection_on_the_table_is_refused(self, governed, setup):
-        """A load writes one collection per source table. A decoy listed first took the
-        gate's exclusion, and a migration asked the policy about the decoy while it
-        rewrote the other; such a mapping is refused before either."""
+    @pytest.mark.parametrize("first", [True, False], ids=["decoy-first", "decoy-last"])
+    @pytest.mark.parametrize("route", ["load", "migrate"])
+    def test_a_second_collection_on_the_table_does_not_carry_the_column(
+            self, governed, setup, route, first):
+        """A table mapped to two collections loads into both (P1.11), so the gate rates
+        each one. Before every load path wrote every collection, a decoy listed first
+        took the gate's exclusion while the other was written, and a migration asked the
+        policy about the decoy while it rewrote the other; such a mapping was refused
+        outright. Now neither collection, in either order, carries the column."""
+        from r2g.transformers.node_transformer import NodeTransformer
+
         tmp_path, configs = setup
-        (tmp_path / "customer-360.yaml").write_text(self.PLAIN)
-        self._loaded(governed, tmp_path)
-        (tmp_path / "customer-360.yaml").write_text(
-            "collections:\n  decoy:\n    source_table: t\n    target_collection: decoy\n"
-            + self.PLAIN.removeprefix("collections:\n"))
+        decoy = "  decoy:\n    source_table: t\n    target_collection: decoy\n"
+        rest = self.PLAIN.removeprefix("collections:\n")
+        two = "collections:\n" + (decoy + rest if first else
+                                   rest.replace("edges: []\n", "") + decoy + "edges: []\n")
+        if route == "migrate":
+            (tmp_path / "customer-360.yaml").write_text(self.PLAIN)
+            self._loaded(governed, tmp_path)
         loads = len(configs)
-        for route in ("load", "migrate"):
-            r = governed.post(f"/api/projects/customer-360/{route}", headers=bearer(), json={})
-            assert r.status_code == 400, (route, r.text)
-            assert "more than one document collection" in str(r.json()["detail"])
-        assert len(configs) == loads
+        (tmp_path / "customer-360.yaml").write_text(two)
+        r = governed.post(f"/api/projects/customer-360/{route}", headers=bearer(), json={})
+        assert r.status_code in (200, 202), r.text
+        written = configs[loads:]
+        assert written, "nothing was loaded"
+        table = CatalogManager(tmp_path).get_latest_snapshot("src").schema_data.tables["t"]
+        for config in written:
+            assert sorted(config.collections) == ["decoy", "t"]
+            for cm in config.collections.values():
+                doc = NodeTransformer(table, cm).transform_row(self.ROW)
+                assert "123-45-6789" not in str(doc), (cm.target_collection, doc)
 
     def test_a_sensitive_key_is_refused(self, governed, setup):
         """A key is built from the row's values, so a sensitive primary key reaches the

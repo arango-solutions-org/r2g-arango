@@ -7,6 +7,96 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-07
+
+### Changed
+
+- **r2g accepts relational-schema-analyzer 0.18.** The pin widens from `>=0.17.0,<0.18.0` to
+  `>=0.17.0,<0.19.0`, in the core dependencies and the `ontology` extra, so r2g installs beside a
+  consumer that needs 0.18. Nothing r2g produces changes: 0.18.0 adds bulk-read sessions to its
+  DuckDB and Databricks connectors, which r2g does not use, and leaves the analysis output and
+  every schema fingerprint as they were.
+- **A table may be mapped to more than one document collection in the Studio, the MCP server and
+  a migration (PRD P1.11, P14.9, P14.18).** 0.19.0 loads such a mapping into every collection on
+  every path, but `validate_config` still refused it with "a load writes only one of them, so map
+  it once", which no longer held. That refusal came from 0.12.0's sensitive-field gate fix: while a
+  load wrote only one of the collections, the gate could exclude a column from one while the other
+  was written. Each collection is now gated on its own fields, and a security review tried fifteen
+  mappings (a decoy collection first and last, masks, exclusions and expressions on one but not
+  the other, three collections) on the load and migrate routes without getting a sensitive column
+  through, so the refusal is gone. Three things it covered for are fixed with it:
+  - **A change to a collection is checked under every class its table is mapped to.** A second
+    collection added on another class's table under one's own class was approved on that class
+    alone, and the owner's next load wrote the table's rows into it. Under a control plane, adding,
+    changing or removing a collection now also needs the classes of the other collections mapped
+    from the same table.
+  - **The entitlement report's edge levels no longer depend on the order of the collections.** An
+    edge takes the level of the collection its end uses (the highest of the table's collections
+    while the end is unnamed), so the suggested RBAC and the Rego policy grant it at that level.
+    `collection_levels`, keyed by source table, holds the highest of the table's collections.
+  - **A cross-source join-key binding names each collection that stores the key** (P6.7), not the
+    last one mapped from the table, which might exclude the column. A table mapped once binds as
+    before.
+
+## [0.19.0] — 2026-12-07
+
+### Changed
+
+- **A relationship on a table mapped to more than one collection names the collection it uses
+  (#176, PRD P1.10).** A relationship names its ends by source table, so where a mapping maps one
+  table to two collections it did not say which one it meant. The loader (bulk, streaming and
+  CDC), the named graph and the CSI and R2RML exports used the last collection mapped from the
+  table and the arangoimport script the first, so which collection got the edges depended on the
+  order of the mapping, while the permission check on a governed change counted every one. A
+  relationship now names the collection in `from_target_collection` / `to_target_collection` (its
+  `target_collection`), and every reader uses it. **A mapping that leaves it out is refused** on
+  every load path, and `validate_config` reports it, naming the relationship, the table and the
+  collections it could mean: such a mapping loaded until now, into the last collection mapped. To
+  keep the behaviour it had, name that collection; to put the relationship on both, write it twice,
+  once naming each. A mapping that maps each table once needs no change, and its file does not
+  change.
+- **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
+  because 1.46.0 made `get_logger`'s `version` keyword-only and FastAPI's request telemetry, which
+  passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
+  arguments (opentelemetry-python#6018), so the Studio now installs with 1.46.1 and later; only
+  1.46.0 is excluded.
+- **What polled change capture shares has its own module (#145).** The freshness recorder, the
+  per-target state document, the mapping-fingerprint check and the resync helpers move from
+  `r2g.cdc.snowflake_streams` to `r2g.cdc.polled_capture`, so the Delta Lake listener (PRD P6.19)
+  can use the same code. Snowflake change capture behaves as before: the same stamps, state
+  documents, errors and log events. Import `STREAM_STATE_COLLECTION`, `ARANGO_MAX_KEY_LENGTH` and
+  `clear_mapping_fingerprints` from `r2g.cdc.polled_capture`, and `FRESHNESS_COLLECTION` from
+  `r2g.freshness`; `r2g.cdc.snowflake_streams` no longer has them. `FreshnessRecorder`,
+  `StreamWatermark`, `CycleResult` and `plan_r2rml` live in `r2g.cdc.polled_capture` and still import
+  from `r2g.cdc.snowflake_streams`. A `FreshnessRecorder` built without a label now writes
+  `written_by: "r2g change capture"` on its stamps, where it wrote the Snowflake listener's label;
+  the Snowflake listener passes its own. PostgreSQL change capture, `kafka-start` and
+  `selective-reload` now log `cdc_mapping_hashes_settled` where they logged
+  `snowflake_cdc_mapping_hashes_settled`.
+
+### Fixed
+
+- **A table mapped to more than one collection is loaded into each of them by the streaming load
+  and change capture (#179, PRD P1.11).** Both kept one mapping per table, the last one mapped, so
+  `r2g stream` never wrote the table's other collections, and CDC updated only that one, leaving the
+  rest as they were at the last bulk load; a relationship naming one of the others (P1.10) could
+  point at a document that was never written. Each now writes every collection, as `transform-all`
+  and the arangoimport scripts already did: the streaming load runs one job per collection (reading
+  the table once for each), and CDC inserts, updates and deletes reach every collection. A resync
+  writes and sweeps each collection, and refuses to sweep when rows came back but any of them
+  received no document (the check looked only at the first). The R2RML provenance hash is recorded
+  on each collection the R2RML covers. A table mapped to one collection behaves as before.
+- **The Studio's edge editor stores an end by its source table (#176).** It stored the name of the
+  collection picked, which the backend reads as a table, so an edge drawn to a renamed collection
+  failed validation. It stores the table, and the collection too where the table is mapped to more
+  than one. Saving the editor no longer drops the relationship's ontology property.
+- **The visualizer draws a relationship at the collection it uses**, not at its table's name, which
+  added a node of its own for a collection renamed from its table (#176).
+- **The sample mapping's relationship names its target table** (`users`), not its collection
+  (`user_vertices`), which `validate_config` refuses.
+
+## [0.18.0] — 2026-12-04
+
 ### Added
 
 - **A Delta Lake reader for change capture (#145, PRD P6.19).** `r2g.cdc.delta_lake.DeltaRsReader`
@@ -366,6 +456,28 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
+  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
+  run left the first run's extra chunk files beside a manifest that did not list them. A run that
+  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
+  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
+  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
+  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
+  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
+  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
+  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
+  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
+  kept, except one at a path the new run writes, which is overwritten as before, and anything at
+  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
+  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
+  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
+  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
+  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
+  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
+  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
+  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
+  which the next run removes.
+
 - **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
   PostgreSQL put the driver's error text in their message and chained the driver's exception,
   which any traceback prints raw. Snowflake masked its message, but only the password as given,
@@ -478,27 +590,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load wrote documents and edge endpoints that a later stream or CDC run could not
   find. A separator containing `[` or `]`, which `--merge-attributes` cannot express,
   is now refused with a pointer to JSONL mode.
-- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
-  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
-  run left the first run's extra chunk files beside a manifest that did not list them. A run that
-  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
-  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
-  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
-  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
-  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
-  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
-  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
-  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
-  kept, except one at a path the new run writes, which is overwritten as before, and anything at
-  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
-  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
-  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
-  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
-  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
-  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
-  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
-  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
-  which the next run removes.
 
 ### Security
 
@@ -1837,7 +1928,10 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
