@@ -674,21 +674,27 @@ class StreamingPipeline:
                     cycle=" -> ".join(cycle),
                     hint="Import order may not satisfy all FK dependencies",
                 )
-        cm_by_table = {cm.source_table: cm for cm in self.config.collections.values()}
+        # One job per document collection, so a table mapped to two collections fills
+        # both, as transform-all does (r2g-arango#179). Keyed by table alone, the last
+        # mapping used to win and the table's other collections were never written.
+        cms_by_table: dict[str, list[Any]] = {}
+        for cm in self.config.collections.values():
+            if cm.collection_type == "document":
+                cms_by_table.setdefault(cm.source_table, []).append(cm)
         jobs: list[tuple[str, Any]] = []
         for table_name in ordered:
-            cm = cm_by_table.get(table_name)
-            if cm is None or cm.collection_type != "document":
+            cms = cms_by_table.get(table_name)
+            if not cms:
                 continue
-            if cm.source_table not in self.schema.tables:
+            if table_name not in self.schema.tables:
                 if log:
-                    logger.warning("stream_skip_unknown_table", table=cm.source_table)
+                    logger.warning("stream_skip_unknown_table", table=table_name)
                 continue
-            if not self._should_include_table(cm.source_table, ignore_filters=ignore_filters):
+            if not self._should_include_table(table_name, ignore_filters=ignore_filters):
                 if log:
-                    logger.info("stream_skip_filtered_table", table=cm.source_table)
+                    logger.info("stream_skip_filtered_table", table=table_name)
                 continue
-            jobs.append((cm.source_table, cm))
+            jobs.extend((table_name, cm) for cm in cms)
         return jobs
 
     def _iter_edge_jobs(

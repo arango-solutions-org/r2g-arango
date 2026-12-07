@@ -44,6 +44,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A table mapped to more than one collection is loaded into each of them by the streaming load
+  and change capture (#179, PRD P1.11).** Both kept one mapping per table, the last one mapped, so
+  `r2g stream` never wrote the table's other collections, and CDC updated only that one, leaving the
+  rest as they were at the last bulk load; a relationship naming one of the others (P1.10) could
+  point at a document that was never written. Each now writes every collection, as `transform-all`
+  and the arangoimport scripts already did: the streaming load runs one job per collection (reading
+  the table once for each), and CDC inserts, updates and deletes reach every collection. A resync
+  writes and sweeps each collection, and refuses to sweep when rows came back but any of them
+  received no document (the check looked only at the first). The R2RML provenance hash is recorded
+  on each collection the R2RML covers. A table mapped to one collection behaves as before.
 - **The Studio's edge editor stores an end by its source table (#176).** It stored the name of the
   collection picked, which the backend reads as a table, so an edge drawn to a renamed collection
   failed validation. It stores the table, and the collection too where the table is mapped to more

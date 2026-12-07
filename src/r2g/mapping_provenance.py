@@ -581,7 +581,6 @@ def hashed_collections(
     """
     lpg = config.lpg if config.graph_layout == "lpg" else None
     covered = set(coverage.covered)
-    by_table = {cm.source_table: cm for cm in config.collections.values()}
     edges_by_table: Dict[str, List[EdgeDefinition]] = {}
     for edge in config.edges:
         edges_by_table.setdefault(edge.from_collection, []).append(edge)
@@ -591,12 +590,14 @@ def hashed_collections(
     def note(collection: str, is_covered: bool) -> None:
         ok[collection] = ok.get(collection, True) and is_covered
 
+    from r2g.config import table_collections
+    from r2g.csi import is_entity_collection
+
     for table, physical in writes.items():
         attributed: Dict[str, bool] = {}
-        cm = by_table.get(table)
-        if cm is not None:
-            from r2g.csi import is_entity_collection
-
+        # Every collection the change-capture transformer writes the table's rows to
+        # (r2g-arango#179): a table mapped to two collections writes both.
+        for cm in table_collections(config, table):
             if is_entity_collection(cm):
                 node = lpg.node_collection if lpg is not None else cm.target_collection
                 attributed[node] = attributed.get(node, True) and cm.target_collection in covered
