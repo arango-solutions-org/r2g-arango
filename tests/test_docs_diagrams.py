@@ -6,13 +6,13 @@ The standard, in the three points this test can hold:
 * A diagram in a Markdown document is a ``mermaid`` block or an image file. A
   diagram drawn with characters in a code block (boxes, arrows, connector
   lines) is counted as ``drawn``.
-* A Mermaid block opens with the shared theme line, so every diagram has the
-  same colours. One that does not is counted as ``unthemed``. The theme line is
-  not published yet: while ``MERMAID_THEME`` is ``None`` no block is counted.
-* An image file shown in a document has a caption: one italic sentence on the
-  next line saying what it shows. One that has none is counted as
-  ``uncaptioned``. Badges and other images fetched from a URL are not ours and
-  are not counted.
+* A Mermaid block opens with the shared theme, so every diagram has the same
+  colours. One that does not is counted as ``unthemed``. The theme is not
+  published yet: while ``MERMAID_THEME`` is ``None`` no block is counted.
+* An image file shown in a document has a caption: one italic sentence under
+  it, on the next line that has text, saying what it shows. One that has none
+  is counted as ``uncaptioned``. Badges and other images fetched from a URL are
+  not ours and are not counted.
 
 ``tests/docs_diagram_baseline.json`` records, per document, how many of each
 kind were there when the check arrived. Two tests hold it:
@@ -22,16 +22,26 @@ kind were there when the check arrived. Two tests hold it:
 * an entry may not say more than the document holds, so a diagram that was
   brought to the standard cannot come back.
 
-The numbers only go down, by hand, in the pull request that fixes the diagram.
-The migration is finished when the file holds ``{}``.
+So a number goes down by hand, in the pull request that fixes the diagram, and
+the migration is finished when the file holds ``{}``. What the tests cannot
+hold is a number going up: a pull request that adds a drawing and raises or
+adds its entry passes. It shows as a change to the baseline file, and review
+refuses it.
 
 What it reads: fenced code blocks, inline images (``![alt](file)``) and
 ``<img src=…>`` tags, in every ``.md`` and ``.mdx`` file outside hidden and
-build directories. Reference-style images (``![alt][ref]``) are not read.
+build directories. Reference-style images (``![alt][ref]``) are not read, and
+a comment is recognised only when it opens and closes on one line. A symbolic
+link is not followed: a document is counted once, where it lives. A file in a
+working copy that is not committed is read like any other, so a local run can
+report a document CI never sees.
 
 A block that is sample output or code and happens to hold borders or arrows is
 not a drawing: label its fence with what it is (``console``, ``sql``) and it is
-not counted. A tree of files or of points is a listing and is never counted.
+not counted. A label that only says the block is text (``text``, ``txt``,
+``plain``, ``plaintext``, ``ascii``) exempts nothing, because that is how a
+drawing is usually labelled. A tree of files or of points is a listing and is
+never counted.
 
 Pilot: this repository is the first to carry the check. When it settles it moves
 to arango-shared-memory ``templates/tests/``, the shared source the other
@@ -43,6 +53,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -71,29 +82,33 @@ UNTHEMED = "unthemed"
 UNCAPTIONED = "uncaptioned"
 KINDS = (DRAWN, UNTHEMED, UNCAPTIONED)
 
-#: The line every Mermaid block opens with, once the shared theme is published.
-#: ``None`` until then: Mermaid blocks are read and none is counted.
+#: What every Mermaid block opens with, once the shared theme is published: one
+#: line, or the several lines of a ``config:`` frontmatter block, which is where
+#: Mermaid sets a diagram's theme. ``None`` until then: Mermaid blocks are read
+#: and none is counted.
 MERMAID_THEME: str | None = None
-
-HOW_TO_FIX = {
-    DRAWN: (
-        "write it as a ```mermaid block or an image file; "
-        "if it is output or code, label its fence with what it is"
-    ),
-    UNTHEMED: "open the block with the shared theme line",
-    UNCAPTIONED: "put one italic sentence on the next line saying what the image shows",
-}
 
 #: Fences a drawing hides under: no language, or one that only says "text".
 PLAIN_FENCES = frozenset({"", "text", "txt", "plain", "plaintext", "ascii"})
+_PLAIN_LABELS = ", ".join(f"`{name}`" for name in sorted(PLAIN_FENCES - {""}))
+
+HOW_TO_FIX = {
+    DRAWN: (
+        "write it as a ```mermaid block or an image file; if it is output or code, label "
+        f"its fence with what it is, such as `console` or `sql` ({_PLAIN_LABELS} do not count)"
+    ),
+    UNTHEMED: "open the block with the shared theme, line for line",
+    UNCAPTIONED: "put one italic sentence under the image saying what it shows",
+}
 #: How many lines of a plain block must carry a connector before it is a drawing.
 #: One line is a sentence with an arrow in it; two are a picture.
 DRAWN_LINES = 2
 
 FENCE = re.compile(r"^\s*(?P<mark>`{3,}|~{3,})\s*(?P<info>.*)$")
 QUOTE = re.compile(r"^(?:\s{0,3}>\s?)+")
-#: A box corner or junction, drawn with box characters or with ``+--``.
-JOINT = re.compile(r"[┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬╭╮╰╯]|\+-{2,}|-{2,}\+")
+#: A box corner or junction, drawn with box characters (light, heavy, double or
+#: rounded) or with ``+--``.
+JOINT = re.compile(r"[┌┐└┘├┤┬┴┼┏┓┗┛┣┫┳┻╋╔╗╚╝╠╣╦╩╬╭╮╰╯]|\+-{2,}|-{2,}\+")
 #: An arrow with a shaft. ``->`` and ``=>`` are code, and ``→`` alone is prose.
 ARROW = re.compile(r"(?:-{2,}|[─━═]+)[>▶►▷]|[<◀◄◁](?:-{2,}|[─━═]+)")
 #: A line that holds nothing but upright connectors.
@@ -106,8 +121,15 @@ IMAGE = re.compile(r"!\[[^\]]*\]\(\s*(?P<target><[^>]*>|[^)\s]+)[^)]*\)")
 HTML_IMAGE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*[\"'](?P<target>[^\"']+)[\"']", re.IGNORECASE)
 #: A target fetched from somewhere else: a scheme (``https:``, ``data:``) or ``//host``.
 REMOTE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
-#: A whole line in italics, and not in bold.
+#: A comment that opens and closes on one line.
+HTML_COMMENT = re.compile(r"<!--.*?-->")
+#: A whole line in italics, once bold marks and code spans are taken out of it.
 CAPTION = re.compile(r"^(?:\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:.*[^_\s])?_)$")
+#: The same in HTML. Inside an HTML block Markdown italics are not rendered, so
+#: this is the only caption an ``<img>`` in a centred paragraph can have.
+HTML_CAPTION = re.compile(
+    r"^(?:<br\s*/?>\s*)?<(?P<tag>em|i)>(?:(?!</?(?P=tag)>).)+</(?P=tag)>$", re.IGNORECASE
+)
 
 
 class Block(NamedTuple):
@@ -183,10 +205,32 @@ def is_drawn(block: Block) -> bool:
     return connected >= DRAWN_LINES
 
 
+def _opening(text: str, count: int | None = None) -> list[str]:
+    """The first ``count`` lines of ``text`` that hold something.
+
+    The first line's indentation is taken off every line, so a block set inside a
+    list reads like one that is not. Indentation after that is kept: in a
+    frontmatter block it is the nesting.
+    """
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()][:count]
+    if not lines:
+        return []
+    indent = lines[0][: len(lines[0]) - len(lines[0].lstrip())]
+    return [line[len(indent) :] if line.startswith(indent) else line for line in lines]
+
+
 def is_themed(block: Block, theme: str) -> bool:
-    """Whether a Mermaid ``block`` opens with ``theme``."""
-    first = next((line.strip() for line in block.body if line.strip()), "")
-    return first == theme.strip()
+    """Whether a Mermaid ``block`` opens with ``theme``, line for line."""
+    wanted = _opening(theme)
+    return bool(wanted) and _opening("\n".join(block.body), len(wanted)) == wanted
+
+
+def is_caption(line: str) -> bool:
+    """Whether ``line`` is one sentence in italics, in Markdown or in HTML."""
+    if HTML_CAPTION.match(line):
+        return True
+    plain = CODE_SPAN.sub("code", line).replace("**", "").replace("__", "")
+    return CAPTION.match(plain) is not None
 
 
 def _has_caption(lines: list[str], number: int) -> bool:
@@ -194,7 +238,7 @@ def _has_caption(lines: list[str], number: int) -> bool:
     for following in lines[number:]:
         stripped = QUOTE.sub("", following).strip()
         if stripped:
-            return CAPTION.match(stripped) is not None
+            return is_caption(stripped)
     return False
 
 
@@ -210,7 +254,7 @@ def diagram_findings(text: str, theme: str | None = None) -> list[Finding]:
         elif is_drawn(block):
             findings.append(Finding(block.line, DRAWN))
     for number, line in prose:
-        shown = CODE_SPAN.sub("", line)
+        shown = CODE_SPAN.sub("", HTML_COMMENT.sub("", line))
         targets = [found.group("target") for found in IMAGE.finditer(shown)]
         targets += [found.group("target") for found in HTML_IMAGE.finditer(shown)]
         ours = [target for target in targets if not REMOTE.match(target.strip("<>"))]
@@ -237,11 +281,13 @@ def _skipped(relative: Path) -> bool:
 def _documents() -> list[Path]:
     files = []
     # os.walk with pruning, so .git, virtualenvs and node_modules are never entered.
+    # It does not enter a linked directory, and a linked file is left out here: a
+    # guide kept under two names is one document, and a link may point at nothing.
     for current, dirs, names in os.walk(ROOT):
         dirs[:] = sorted(name for name in dirs if not _skipped_dir(name))
         for name in sorted(names):
             path = Path(current) / name
-            if path.suffix.lower() in SCANNED_SUFFIXES:
+            if path.suffix.lower() in SCANNED_SUFFIXES and not path.is_symlink():
                 files.append(path)
     return files
 
@@ -367,9 +413,15 @@ Workstream A      Workstream B
     |                  |
     v                  |
     DONE -----> depends on A"""
+HEAVY_BOXES = """\
+┏━━━━━━━━┓      ┏━━━━━━━━┓
+┃ Source ┃      ┃ Target ┃
+┗━━━━━━━━┛      ┗━━━━━━━━┛"""
 
 
-@pytest.mark.parametrize("body", [BOXES, PLUS_BOXES, ARROWS, FAN_IN, STEPS_DOWN, LANES])
+@pytest.mark.parametrize(
+    "body", [BOXES, PLUS_BOXES, ARROWS, FAN_IN, STEPS_DOWN, LANES, HEAVY_BOXES]
+)
 @pytest.mark.parametrize("language", ["", "text", "ASCII"])
 def test_a_drawing_in_a_plain_block_is_counted(body: str, language: str) -> None:
     assert diagram_findings(_fenced(body, language)) == [Finding(3, DRAWN)]
@@ -447,6 +499,13 @@ def test_a_block_labelled_with_what_it_is_is_not_a_drawing(language: str) -> Non
     assert diagram_findings(_fenced(PLUS_BOXES, language)) == []
 
 
+@pytest.mark.parametrize("language", sorted(PLAIN_FENCES - {""}))
+def test_the_remedy_names_each_label_that_does_not_exempt_a_block(language: str) -> None:
+    """Someone told to label a block reaches for ``text`` first, and it is still counted."""
+    assert diagram_findings(_fenced(PLUS_BOXES, language)) == [Finding(3, DRAWN)]
+    assert f"`{language}`" in HOW_TO_FIX[DRAWN]
+
+
 def test_each_drawing_is_counted_where_its_block_opens() -> None:
     text = _fenced(BOXES) + _fenced(FILE_TREE) + _fenced(ARROWS)
     assert diagram_findings(text) == [Finding(3, DRAWN), Finding(25, DRAWN)]
@@ -503,6 +562,43 @@ def test_a_theme_line_that_is_not_first_or_not_the_same_does_not_pass() -> None:
     assert [f.kind for f in diagram_findings(other, THEME)] == [UNTHEMED]
 
 
+FRONTMATTER = """\
+---
+config:
+  theme: base
+  themeVariables:
+    lineColor: '#002e3b'
+---"""
+
+
+def test_a_theme_of_several_lines_is_matched_line_for_line() -> None:
+    """Mermaid sets a diagram's theme in a ``config:`` frontmatter block, not on one line."""
+    themed = _fenced(FRONTMATTER + "\n" + MERMAID, "mermaid")
+    assert diagram_findings(themed, FRONTMATTER) == []
+    in_a_list = "- a step:\n\n" + "\n".join("  " + line for line in themed.splitlines())
+    assert diagram_findings(in_a_list, FRONTMATTER) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (("theme: base", "theme: dark"), "another value"),
+        (("  theme: base", "theme: base"), "the nesting is lost"),
+        (("  themeVariables:\n    lineColor: '#002e3b'\n", ""), "lines are missing"),
+    ],
+)
+def test_a_block_that_departs_from_a_theme_of_several_lines_is_counted(
+    change: tuple[str, str], why: str
+) -> None:
+    block = _fenced(FRONTMATTER.replace(*change) + "\n" + MERMAID, "mermaid")
+    assert [f.kind for f in diagram_findings(block, FRONTMATTER)] == [UNTHEMED], why
+
+
+def test_an_empty_theme_matches_no_block() -> None:
+    """A theme set to nothing by mistake must not pass every block."""
+    assert [f.kind for f in diagram_findings(_fenced(MERMAID, "mermaid"), "")] == [UNTHEMED]
+
+
 # -- an image and its caption ----------------------------------------------------
 
 
@@ -526,6 +622,10 @@ def test_an_image_of_ours_with_no_caption_is_counted(image: str) -> None:
     [
         "*Source fields on the left, the graph model on the right.*",
         "_Source fields on the left, the graph model on the right._",
+        "*The studio shows **two** panes.*",
+        "_The `load_all` command writes both collections._",
+        "<em>Source fields on the left, the graph model on the right.</em>",
+        "<br><i>Source fields on the left.</i>",
     ],
 )
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])
@@ -538,7 +638,11 @@ def test_an_image_with_an_italic_line_under_it_passes(caption: str, gap: str) ->
     "under",
     [
         "**Figure 1**",
+        "__Figure 1__",
         "*Half* of the line is italic.",
+        "*Half* of the *line*",
+        "<strong>Figure 1</strong>",
+        "<em>Half</em> of the line.",
         "```\ncode\n```",
         "",
     ],
@@ -556,6 +660,7 @@ def test_what_is_not_one_italic_line_is_not_a_caption(under: str) -> None:
         '<img src="//cdn.example.test/logo.png">',
         "![inline](data:image/png;base64,AAAA)",
         "Write an image as `![alt](path/to/file.png)`.",
+        "<!-- ![The old screenshot](docs/assets/old.png) -->",
     ],
 )
 def test_a_fetched_image_or_one_shown_as_code_is_not_counted(line: str) -> None:
@@ -564,6 +669,11 @@ def test_a_fetched_image_or_one_shown_as_code_is_not_counted(line: str) -> None:
 
 def test_an_image_inside_a_code_block_is_not_counted() -> None:
     assert diagram_findings(_fenced("![alt](docs/a.png)", "markdown")) == []
+
+
+def test_an_image_beside_a_comment_is_still_counted() -> None:
+    text = "<!-- note --> ![a](a.png) <!-- another -->\n\nText.\n"
+    assert diagram_findings(text) == [Finding(1, UNCAPTIONED)]
 
 
 def test_two_images_on_one_line_are_two_findings() -> None:
@@ -577,7 +687,7 @@ def test_two_images_on_one_line_are_two_findings() -> None:
 def test_a_new_drawing_and_a_fixed_one_are_both_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    module = __import__(__name__, fromlist=["ROOT"])
+    module = sys.modules[__name__]
     (tmp_path / "tests").mkdir()
     (tmp_path / "README.md").write_text("# Project\n", encoding="utf-8")
     (tmp_path / "docs").mkdir()
@@ -603,3 +713,18 @@ def test_a_new_drawing_and_a_fixed_one_are_both_reported(
     (tmp_path / "docs" / "old.md").write_text("Rewritten as Mermaid.\n", encoding="utf-8")
     with pytest.raises(AssertionError, match=r'"docs/old\.md": "drawn" says 1.*remove it'):
         test_the_baseline_records_only_what_is_still_there()
+
+
+def test_a_linked_document_is_read_once_where_it_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One guide kept under two names is one document, and a link to nothing is not an error."""
+    (tmp_path / "AGENTS.md").write_text(_fenced(ARROWS), encoding="utf-8")
+    try:
+        os.symlink("AGENTS.md", tmp_path / "CLAUDE.md")
+        os.symlink("gone.md", tmp_path / "MISSING.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot make symbolic links")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    found = {document: counts(findings) for document, findings in _found().items()}
+    assert found == {"AGENTS.md": {DRAWN: 1}}

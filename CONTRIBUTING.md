@@ -104,10 +104,11 @@ OPENMETADATA_ENDPOINT=http://localhost:8585 OPENMETADATA_TOKEN=<jwt> \
   *Unreleased*.
 - **Diagrams** — a diagram in a document is a `mermaid` block or an image
   file, never a picture drawn with characters in a code block. An image
-  file gets one italic sentence on the next line as its caption.
+  file gets one italic sentence under it as its caption.
   `tests/test_docs_diagrams.py` holds this; the diagrams that predate it are
   counted in `tests/docs_diagram_baseline.json`. Fix one and lower its count
-  in the same pull request.
+  in the same pull request. A count is never raised and an entry never
+  added: the test cannot stop that, so review does.
 
 ## Pull request workflow
 
