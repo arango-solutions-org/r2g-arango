@@ -7,6 +7,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-07
+
 ### Changed
 
 - **A relationship on a table mapped to more than one collection names the collection it uses
@@ -22,7 +24,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep the behaviour it had, name that collection; to put the relationship on both, write it twice,
   once naming each. A mapping that maps each table once needs no change, and its file does not
   change.
-
 - **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
   because 1.46.0 made `get_logger`'s `version` keyword-only and FastAPI's request telemetry, which
   passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
@@ -1896,7 +1897,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
