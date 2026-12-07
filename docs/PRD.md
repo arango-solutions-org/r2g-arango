@@ -143,10 +143,12 @@ All of P5.1--P5.8 are implemented (`src/r2g/temporal/` — `TemporalConfig` / `T
 
 Stable identity (proxies) is separated from mutable state (versioned entities). Topology edges attach to proxies and are never rewritten when entities change.
 
-```
-Topology edges --> EntityProxyIn --hasVersion--> Entity v0 (current: expired=NEVER)
-                   (stable _key)  --hasVersion--> Entity v1 (historical: expired=T)
-                   EntityProxyOut <-- Entity     (outbound version link)
+```mermaid
+flowchart LR
+    TOPO["Topology edges"] --> PIN["EntityProxyIn<br/>(stable _key)"]
+    PIN -->|hasVersion| V0["Entity v0<br/>(current: expired=NEVER)"]
+    PIN -->|hasVersion| V1["Entity v1<br/>(historical: expired=T)"]
+    ENT["Entity"] -->|outbound version link| POUT["EntityProxyOut"]
 ```
 
 | ID | Requirement | Description | Pre-requisite |
@@ -293,10 +295,11 @@ Phase 5b delivers a card-based split-screen mapper with 1:1 pass-through mapping
 
 Every target property is produced by a **mapping function** that takes one or more source properties as inputs and emits a single value. The function body is an expression string in a supported engine (AQL inline expressions for bulk load; KSQL or equivalent streaming SQL for streaming loads). The default function is identity (pass-through of a single source property). Fan-in is supported natively (multiple source columns flowing into one function).
 
-```
-source.first_name ─┐
-                   ├─► function: CONCAT(@first_name, " ", @last_name) ─► Person.fullName
-source.last_name  ─┘
+```mermaid
+flowchart LR
+    FIRST["source.first_name"] --> FN["function: CONCAT(@first_name, #quot; #quot;, @last_name)"]
+    LAST["source.last_name"] --> FN
+    FN --> FULL["Person.fullName"]
 ```
 
 #### Visual workspace
