@@ -40,6 +40,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Delta Lake capture grants the mapping fingerprint after a resync (#145, PRD P6.18, P6.19).**
+  With `cdc-start --r2rml` on a `delta` source, a covered collection's `_cdf_ingest` record gets
+  `mapping_sha256` once every table writing the collection has been resynced from a snapshot in
+  the run, as each is on its first sync; the run prints the collections it granted. No r2g load
+  reads a Delta table, so before this no Delta copy could carry the fingerprint. Snowflake capture
+  still only keeps a fingerprint a checked load left (`FreshnessRecorder(grant_on_resync=...)`,
+  off by default).
 - **`cdc-start` reads `$VAR` in a catalog source's connection string (#192).** PostgreSQL,
   Snowflake and Delta Lake sources now expand `$VAR` and `${VAR}` from the environment, as loading
   from the same catalog entry already did; before, the string reached the driver unexpanded.

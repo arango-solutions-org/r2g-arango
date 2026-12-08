@@ -255,6 +255,125 @@ class TestRecorderLabels:
         assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
 
 
+class TestGrantOnResync:
+    """Delta Lake capture grants the fingerprint after a resync (decided 2026-12-08)."""
+
+    SHA = "ab" * 32
+    #: ACCOUNT writes Account and the edge collection ownedBy; CASES writes Case and ownedBy.
+    WRITES = {"ACCOUNT": {"Account", "ownedBy"}, "CASES": {"Case", "ownedBy"}}
+    ACCOUNT = _Target("ACCOUNT", "DELTA TABLE", "a")
+    CASES = _Target("CASES", "DELTA TABLE", "c")
+
+    def _recorder(self, db=None, *, grant=True, sha=SHA, hashed=("Account", "Case", "ownedBy")):
+        return FreshnessRecorder(db or FakeDB(), self.WRITES, mapping_sha256=sha,
+                                 hashed=set(hashed), grant_on_resync=grant)
+
+    @staticmethod
+    def _marks(*, resynced=(), failed=()):
+        return {
+            name: StreamWatermark(T0, "b", resynced=name in resynced)
+            for name in ("a", "c") if name not in failed
+        }
+
+    @staticmethod
+    def _sha(db, coll):
+        return db.docs[FRESHNESS_COLLECTION].get(coll, {}).get("mapping_sha256")
+
+    def test_a_collection_every_writer_of_which_resynced_is_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.settle_mapping_hashes()
+        assert rec.not_granted == {"Account", "Case", "ownedBy"}
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == rec.kept == {"Account", "Case", "ownedBy"}
+        assert rec.not_granted == frozenset()
+        assert all(self._sha(db, c) == self.SHA for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_shared_collection_waits_for_every_writer(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",)))
+        assert rec.granted == {"Account"}  # ownedBy is also written by CASES, not resynced
+        assert self._sha(db, "ownedBy") is None and self._sha(db, "Case") is None
+
+    def test_writers_resynced_in_different_cycles_of_one_run_count(self):
+        # A table whose first sync failed is resynced next cycle; the other is not
+        # resynced again, and its resync earlier in the run still counts.
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",), failed=("c",)))
+        assert rec.granted == {"Account"}  # ownedBy and Case are not stamped this cycle
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("c",)))
+        assert rec.granted == {"Account", "Case", "ownedBy"}
+        assert self._sha(db, "ownedBy") == self.SHA
+
+    def test_a_collection_not_stamped_this_cycle_waits_for_a_cycle_that_stamps_it(self):
+        # Both writers of ownedBy have resynced by cycle 2, but ACCOUNT fails that
+        # cycle, so ownedBy gets no stamp. Granting it then would leave a kept
+        # collection whose record lacks the hash, which the next check would read
+        # as another writer having removed it.
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",), failed=("c",)))
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("c",), failed=("a",)))
+        assert rec.granted == {"Account", "Case"}
+        assert "ownedBy" not in rec.kept and "ownedBy" not in db.docs[FRESHNESS_COLLECTION]
+        rec.record([self.ACCOUNT, self.CASES], self._marks())
+        assert rec.granted == rec.kept == {"Account", "Case", "ownedBy"}
+        assert self._sha(db, "ownedBy") == self.SHA
+
+    def test_a_cycle_without_a_resync_grants_nothing(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks())
+        assert rec.granted == frozenset()
+        assert all(self._sha(db, c) is None for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_collection_the_r2rml_does_not_cover_is_not_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db, hashed=("Account", "Case"))
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == {"Account", "Case"}
+        assert self._sha(db, "ownedBy") is None
+
+    def test_without_an_r2rml_nothing_is_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db, sha=None)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == frozenset()
+        assert all(self._sha(db, c) is None for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_recorder_that_does_not_grant_only_keeps(self):
+        # Snowflake capture: a resync there does not grant (r2g-arango#144).
+        db = FakeDB()
+        rec = self._recorder(db, grant=False)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == frozenset() and rec.kept == frozenset()
+        assert all(self._sha(db, c) is None for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_grant_another_writer_removed_needs_new_resyncs(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        # An unchecked reload replaces Account's record without the fingerprint.
+        db.docs[FRESHNESS_COLLECTION]["Account"] = {"_key": "Account", "ingested_at": iso_utc(T0)}
+        rec.record([self.ACCOUNT, self.CASES], self._marks())
+        assert self._sha(db, "Account") is None and "Account" in rec.not_granted
+        assert self._sha(db, "Case") == self.SHA  # untouched
+        rec.record([self.ACCOUNT, self.CASES], self._marks())  # still no resync: still none
+        assert self._sha(db, "Account") is None
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",)))
+        assert self._sha(db, "Account") == self.SHA
+
+    def test_a_grant_is_logged_under_the_listeners_prefix(self):
+        rec = FreshnessRecorder(FakeDB(), {"ACCOUNT": {"Account"}}, mapping_sha256=self.SHA,
+                                hashed={"Account"}, log_prefix="delta_cdc", grant_on_resync=True)
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            rec.record([self.ACCOUNT], {"a": StreamWatermark(T0, "b", resynced=True)})
+        names = [c.args[0] for c in log.info.call_args_list]
+        assert "delta_cdc_mapping_hash_granted" in names
+
+
 class TestPlanR2rmlLogPrefix:
     def test_the_check_is_logged_under_the_callers_prefix(self, tmp_path, schema, mapping):
         from r2g.mapping_provenance import read_r2rml

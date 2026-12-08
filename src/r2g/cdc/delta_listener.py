@@ -37,8 +37,11 @@ location under the resolved root (:func:`resolve_root`); freshness stamps go to
 ``_cdf_ingest`` exactly as Snowflake change capture writes them
 (:class:`~r2g.cdc.polled_capture.FreshnessRecorder`). Given an R2RML (``cdc-start
 --r2rml``), the run is checked against it before any table is read, and a collection
-whose stamp already carries its SHA-256 keeps it; change capture never grants one
-(r2g-arango#144, as for Snowflake).
+whose stamp already carries its SHA-256 keeps it (r2g-arango#144, as for Snowflake).
+Unlike Snowflake capture, the run also grants it to a covered collection once every
+table writing that collection has been resynced from a snapshot in the run, as a
+first sync is: no r2g load reads a Delta table, and a resync reads every row through
+the checked mapping and sweeps what no row produced.
 
 ``r2g cdc-start --source <delta source>`` runs this listener. Not built yet: reading a
 table's schema for the mapping, and the Databricks SQL backend.
@@ -282,6 +285,7 @@ class DeltaLakeListener:
             handler.writer.db, collections_by_object,
             mapping_sha256=r2rml.sha256 if r2rml is not None else None,
             hashed=self.hashed, written_by=WRITTEN_BY, log_prefix=LOG_PREFIX,
+            grant_on_resync=True,  # no load reads a Delta table; a resync is the checked load
         )
         self.targets: list[DeltaTarget] = []
         self._loop = CycleLoop(

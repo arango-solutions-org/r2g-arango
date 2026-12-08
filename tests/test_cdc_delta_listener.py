@@ -716,6 +716,34 @@ def _overwrite_and_vacuum(path, data):
 
 
 class TestLostHistory:
+    def test_a_resync_through_a_checked_r2rml_grants_a_collection_only_that_table_writes(
+        self, tmp_path, root, schema, mapping,
+    ):
+        # Another writer replaced Order's record without the fingerprint; the copy then
+        # loses the orders history and is resynced from a snapshot. Order is granted it
+        # again; placedBy and Customer, whose records still carry it, keep it.
+        from r2g.mapping_provenance import read_r2rml
+        from r2g.r2rml import mapping_to_r2rml
+
+        path = tmp_path / "mapping.ttl"
+        path.write_text(mapping_to_r2rml(mapping, schema), encoding="utf-8")
+        ref = read_r2rml(path)
+        db = MemoryDB()
+        _listener(root, schema, mapping, db, r2rml=ref).poll_once()
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        assert all(stamps[c]["mapping_sha256"] == ref.sha256 for c in ("Customer", "Order", "placedBy"))
+        stamps["Order"] = {"_key": "Order", "ingested_at": "2026-12-01T00:00:00+00:00"}
+
+        lst = _listener(root, schema, mapping, db, r2rml=ref)  # a new run
+        lst.poll_once()
+        assert "mapping_sha256" not in stamps["Order"]  # changes alone do not grant
+        assert lst.recorder.granted == frozenset()
+        _overwrite_and_vacuum(os.path.join(root, "orders"), _orders([40], [2], ["new"]))
+        result = lst.poll_once()
+        assert result.watermarks[table_location(root, "orders")].resynced
+        assert lst.recorder.granted == {"Order"}
+        assert all(stamps[c]["mapping_sha256"] == ref.sha256 for c in ("Customer", "Order", "placedBy"))
+
     def test_vacuumed_history_resyncs_the_table(self, root, synced):
         lst, db = synced
         _table(root, "orders").delete("id = 20")                       # v1
@@ -1139,19 +1167,54 @@ class TestCdcStart:
         assert "Removed the mapping fingerprint" not in out
         assert db.docs[FRESHNESS_COLLECTION]["Order"]["mapping_sha256"] == "ab" * 32
 
-    def test_with_r2rml_and_no_fingerprint_the_advice_fits_a_delta_copy(
-        self, tmp_path, schema, mapping, cli,
-    ):
+    @staticmethod
+    def _checked_r2rml(tmp_path, schema, mapping):
+        from r2g.mapping_provenance import read_r2rml
         from r2g.r2rml import mapping_to_r2rml
 
         path = tmp_path / "mapping.ttl"
         path.write_text(mapping_to_r2rml(mapping, schema), encoding="utf-8")
+        return str(path), read_r2rml(path).sha256
+
+    def test_a_first_sync_through_the_checked_r2rml_grants_the_fingerprint(
+        self, tmp_path, root, schema, mapping, cli,
+    ):
+        path, sha = self._checked_r2rml(tmp_path, schema, mapping)
         run, db = cli
-        result, out = run("--r2rml", str(path))
+        result, out = run("--r2rml", path)
         assert result.exit_code == 0, out
-        assert "No fingerprint on Customer, Order, placedBy:" in out
-        assert "No r2g load reads a Delta table yet" in out
+        assert "No fingerprint on Customer, Order, placedBy yet:" in out
         assert "Load them with" not in out
+        assert ("Granted the mapping fingerprint to Customer, Order, placedBy: every table "
+                "writing them was resynced from a snapshot through the checked R2RML") in out
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        assert all(stamps[c]["mapping_sha256"] == sha for c in ("Customer", "Order", "placedBy"))
+
+        # The next run reads changes, not a snapshot: it keeps the fingerprint.
+        _append(root, "orders", _orders([30], [1], ["open"]))
+        result, out = run("--r2rml", path)
+        assert result.exit_code == 0, out
+        assert "the fingerprint is kept on 3 collection(s)" in out and "Granted" not in out
+        assert stamps["Order"]["mapping_sha256"] == sha and "30" in _copy(db, "Order")
+
+        # A run without --r2rml removes it, as before.
+        result, out = run()
+        assert result.exit_code == 0, out
+        assert all("mapping_sha256" not in stamps[c] for c in ("Customer", "Order", "placedBy"))
+
+    def test_a_copy_synced_without_the_r2rml_is_not_granted_by_a_later_run(
+        self, tmp_path, root, schema, mapping, cli,
+    ):
+        # Its first sync was not checked, and a later run reads only changes.
+        path, _ = self._checked_r2rml(tmp_path, schema, mapping)
+        run, db = cli
+        assert run()[0].exit_code == 0
+        result, out = run("--r2rml", path)
+        assert result.exit_code == 0, out
+        assert "No fingerprint on Customer, Order, placedBy yet:" in out
+        assert "its state document in _r2g_cdc_streams is removed" in out
+        assert "Granted" not in out
+        assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
 
     def test_a_table_that_cannot_be_read_ends_the_cycle_incomplete_and_the_rest_applied(
         self, root, cli,

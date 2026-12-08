@@ -801,8 +801,10 @@ class TestCdcStartFromCatalogSource:
         assert order == ["discover", "settle", "run once=True"]
 
     @pytest.mark.parametrize(("source_type", "hint", "not_said"), [
-        ("snowflake", "Load them with `r2g stream --r2rml` first.", "No r2g load reads a Delta"),
-        ("delta", "No r2g load reads a Delta table yet", "Load them with"),
+        ("snowflake", "change capture never grants one. Load them with `r2g stream --r2rml` first.",
+         "resynced from a snapshot"),
+        ("delta", "This run grants it to each once every table writing it has been resynced "
+                  "from a snapshot", "Load them with"),
     ])
     def test_the_advice_for_a_missing_fingerprint_fits_the_source(
         self, tmp_path, schema_file, config_file, capsys, source_type, hint, not_said,
@@ -815,7 +817,7 @@ class TestCdcStartFromCatalogSource:
         listener.recorder.not_granted = frozenset({"users"})
         _settle_cdc_fingerprints(listener, ref, source_type=source_type)
         out = " ".join(capsys.readouterr().out.split())
-        assert "No fingerprint on users:" in out and hint in out and not_said not in out
+        assert "No fingerprint on users yet:" in out and hint in out and not_said not in out
 
     @pytest.mark.parametrize("source", ["dl", "sf"])
     def test_a_variable_in_the_connection_string_is_expanded(

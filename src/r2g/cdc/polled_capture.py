@@ -143,6 +143,7 @@ class FreshnessRecorder:
         hashed: AbstractSet[str] = frozenset(),
         written_by: str = "r2g change capture",
         log_prefix: str = "cdc",
+        grant_on_resync: bool = False,
     ) -> None:
         self.db = db
         self.collections_by_object = collections_by_object
@@ -162,15 +163,26 @@ class FreshnessRecorder:
         self.not_granted: frozenset[str] = frozenset()
         self.cleared: frozenset[str] = frozenset()
         self._settled = False
+        #: Grant the hash to a covered collection once every target writing it has
+        #: completed a resync in this run (Delta Lake capture, decided 2026-12-08): a
+        #: resync reads every current row through the checked mapping, as a checked
+        #: bulk load does. Off: the hash is only ever kept (r2g-arango#144).
+        self.grant_on_resync = grant_on_resync
+        #: The collections granted the hash in this run, by :meth:`record`.
+        self.granted: frozenset[str] = frozenset()
+        #: Per collection, the targets writing it whose resync completed in
+        #: this run since its record last lost the hash.
+        self._resynced: dict[str, set[str]] = {}
 
     def settle_mapping_hashes(self) -> frozenset[str]:
         """Decide, before any stream is read, which stamps may carry the hash.
 
-        Change capture keeps a hash; it never grants one (decided 2026-12-02,
-        r2g-arango#144). A collection keeps ``mapping_sha256`` only when this run was
-        checked against an R2RML that covers every write into it **and** its stamp
-        already carries that same hash, which ``r2g stream --r2rml`` writes after a
-        load it checked. Every other stamp of a collection this run writes has the
+        Change capture keeps a hash (decided 2026-12-02, r2g-arango#144). A collection
+        keeps ``mapping_sha256`` only when this run was checked against an R2RML that
+        covers every write into it **and** its stamp already carries that same hash,
+        which ``r2g stream --r2rml`` writes after a load it checked. With
+        ``grant_on_resync``, :meth:`record` may grant it later in the run; here it is
+        only kept. Every other stamp of a collection this run writes has the
         hash removed now, with or without ``--r2rml``: the run may write into the
         collection before its stamp is next rewritten (a batch that fails part-way,
         a resync left pending), and the old hash must not vouch for that content.
@@ -264,6 +276,8 @@ class FreshnessRecorder:
                 continue
             oldest = min(marks, key=lambda m: m.applied_through)  # type: ignore[union-attr]
             stamps[coll] = iso_utc(oldest.applied_through)  # type: ignore[union-attr]
+        if self.grant_on_resync:
+            self._grant_after_resyncs(targets, watermarks, feeders, stamps)
         if stamps:
             self._ensure(FRESHNESS_COLLECTION).insert_many(
                 [self._stamp_document(coll, stamp, feeders[coll], now)
@@ -286,6 +300,44 @@ class FreshnessRecorder:
         if self._settled and coll in self.kept:
             doc["mapping_sha256"] = self.mapping_sha256
         return doc
+
+    def _grant_after_resyncs(
+        self,
+        targets: Sequence[CaptureTarget],
+        watermarks: dict[str, StreamWatermark],
+        feeders: dict[str, list[CaptureTarget]],
+        stamps: dict[str, str],
+    ) -> None:
+        """Grant the hash to each covered collection every writer of which has resynced.
+
+        A resync applies every current row of its target through the checked mapping
+        and deletes what the target owns that no row produced (except in a collection
+        another table also writes, which it cannot sweep). Once every target writing a
+        collection has completed one in this run, every document this run's targets
+        hold there was written through the checked mapping, which is what
+        ``r2g stream --r2rml`` vouches for after a load, which sweeps nothing. Granted
+        only on a collection stamped this cycle, and written with this cycle's stamps.
+        """
+        for t in targets:  # without an R2RML ``hashed`` is empty: nothing is granted
+            wm = watermarks.get(t.stream_name)
+            if wm is None or not wm.resynced:
+                continue
+            for coll in self.collections_by_object.get(t.source_object, ()):
+                self._resynced.setdefault(coll, set()).add(t.stream_name)
+        granted = {
+            coll for coll in self.hashed - self.kept
+            if coll in stamps
+            and {t.stream_name for t in feeders.get(coll, ())} <= self._resynced.get(coll, set())
+        }
+        if granted:
+            self.kept = frozenset(self.kept | granted)
+            self.not_granted = frozenset(self.not_granted - granted)
+            self.granted = frozenset(self.granted | granted)
+            logger.info(
+                f"{self.log_prefix}_mapping_hash_granted", collections=sorted(granted),
+                sha256=self.mapping_sha256,
+                reason="every table writing them was resynced from a snapshot in this run",
+            )
 
     def _recheck_kept(self) -> None:
         """Stop keeping the hash on a record another writer replaced without it.
@@ -310,6 +362,8 @@ class FreshnessRecorder:
         if lost:
             self.kept = frozenset(self.kept - lost)
             self.not_granted = frozenset(self.not_granted | lost)
+            for name in lost:  # what another writer put there was not checked
+                self._resynced.pop(name, None)
             logger.warning(
                 f"{self.log_prefix}_mapping_hash_dropped", collections=sorted(lost),
                 reason="the record no longer carries this fingerprint; another writer replaced it",
