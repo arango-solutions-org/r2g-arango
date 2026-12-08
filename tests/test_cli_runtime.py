@@ -797,7 +797,69 @@ class TestCdcStartFromCatalogSource:
         args, kwargs = listener_cls.call_args
         assert args[0] == "/lake" and args[1] is handler
         assert kwargs == {"poll_interval": 60.0, "batch_size": 100, "recover": False, "r2rml": ref}
-        assert order == ["settle", "discover", "run once=True"]
+        # Discovery reads no rows, so a run it refuses leaves the fingerprints alone.
+        assert order == ["discover", "settle", "run once=True"]
+
+    @pytest.mark.parametrize(("source_type", "hint", "not_said"), [
+        ("snowflake", "Load them with `r2g stream --r2rml` first.", "No r2g load reads a Delta"),
+        ("delta", "No r2g load reads a Delta table yet", "Load them with"),
+    ])
+    def test_the_advice_for_a_missing_fingerprint_fits_the_source(
+        self, tmp_path, schema_file, config_file, capsys, source_type, hint, not_said,
+    ):
+        from r2g.main import _settle_cdc_fingerprints
+        from r2g.mapping_provenance import read_r2rml
+
+        ref = read_r2rml(self._exported(tmp_path, schema_file, config_file))
+        listener = self._delta_listener(MagicMock())
+        listener.recorder.not_granted = frozenset({"users"})
+        _settle_cdc_fingerprints(listener, ref, source_type=source_type)
+        out = " ".join(capsys.readouterr().out.split())
+        assert "No fingerprint on users:" in out and hint in out and not_said not in out
+
+    @pytest.mark.parametrize("source", ["dl", "sf"])
+    def test_a_variable_in_the_connection_string_is_expanded(
+        self, schema_file, config_file, catalog, monkeypatch, source,
+    ):
+        # As loading reads the same catalog entry (review 1 of #192, item 3).
+        monkeypatch.setenv("LAKE_ROOT", "/data/lake")
+        monkeypatch.setenv("SF_PASSWORD", "pw2")
+        conn = {"dl": "${LAKE_ROOT}/crm", "sf": "snowflake://svc:$SF_PASSWORD@acct/CRM/CORE"}
+        catalog.update_source(source, connection_string=conn[source])
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_delta_cdc") as run_dl, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            self._handler(handler_cls)
+            result = runner.invoke(app, ["cdc-start", "--source", source, schema_file, config_file])
+        assert result.exit_code == 0, plain_output(result)
+        expected = {"dl": "/data/lake/crm", "sf": "snowflake://svc:pw2@acct/CRM/CORE"}[source]
+        assert (run_dl if source == "dl" else run_sf).call_args.args[0] == expected
+
+    @pytest.mark.parametrize("option", [
+        ["--namespace", "sales"], ["--stream-schema", "S"], ["--stream-prefix", "p_"],
+        ["--no-create-streams"], ["--create-streams"], ["--slot", "x"],
+        ["--plugin", "wal2json"], ["--no-create-slot"],
+    ])
+    def test_an_option_for_streams_or_slots_is_refused_with_a_delta_source(
+        self, schema_file, config_file, catalog, option,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["cdc-start", "--source", "dl", schema_file, config_file, *option])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "not apply to a Delta Lake source" in out
+        assert option[0].lstrip("-").removeprefix("no-") in out
+        writer_cls.assert_not_called()
+
+    def test_every_option_for_streams_or_slots_is_named_at_once(self, schema_file, config_file, catalog):
+        result = runner.invoke(app, [
+            "cdc-start", "--source", "dl", schema_file, config_file,
+            "--namespace", "sales", "--slot", "x",
+        ])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "--slot, --namespace do not apply" in out  # in the order the command lists them
 
     def test_a_delta_refusal_at_discovery_closes_the_reader(self, schema_file):
         from r2g.cdc.delta_listener import DeltaCaptureError

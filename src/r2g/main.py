@@ -2016,13 +2016,25 @@ def _print_cdc_session(handler, policy) -> None:
         console.print(ct)
 
 
-def _settle_cdc_fingerprints(listener, r2rml) -> None:
+#: Where a collection with no fingerprint can get one, per change-capture source.
+_FINGERPRINT_SOURCE_HINT = {
+    "snowflake": "Load them with `r2g stream --r2rml` first.",
+    "delta": (
+        "No r2g load reads a Delta table yet, so a Delta copy keeps a fingerprint only "
+        "where a checked load of the same mapping from another source "
+        "(`r2g stream --r2rml`) left it."
+    ),
+}
+
+
+def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake") -> None:
     """Settle and report which ``_cdf_ingest`` records keep the mapping fingerprint.
 
-    Run before the listener reads anything: change capture keeps a fingerprint a
+    Run before the listener reads any rows: change capture keeps a fingerprint a
     checked load left, removes any other, and never grants one (#144). Shared by the
     Snowflake and Delta Lake listeners, which expose the same ``recorder``,
-    ``coverage`` and ``hashed``.
+    ``coverage`` and ``hashed``; ``source_type`` picks the advice for a collection
+    with no fingerprint.
     """
     kept = listener.recorder.settle_mapping_hashes()
     if listener.recorder.cleared:
@@ -2048,8 +2060,8 @@ def _settle_cdc_fingerprints(listener, r2rml) -> None:
         if not_granted:
             console.print(
                 f"  [yellow]No fingerprint on {', '.join(not_granted)}:[/yellow] their records do "
-                f"not already carry it, and change capture never grants one. Load them with "
-                f"`r2g stream --r2rml` first."
+                f"not already carry it, and change capture never grants one. "
+                f"{_FINGERPRINT_SOURCE_HINT[source_type]}"
             )
 
 
@@ -2104,8 +2116,10 @@ def _run_delta_cdc(
         recover=recover, r2rml=r2rml,
     )
     try:
-        _settle_cdc_fingerprints(listener, r2rml)
+        # Discovery reads no rows and writes nothing, so a run it refuses leaves every
+        # fingerprint where it was.
         targets = listener.discover()
+        _settle_cdc_fingerprints(listener, r2rml, source_type="delta")
     except BaseException:
         listener.close()  # run() closes the reader; a refusal before it must too
         raise
@@ -2113,12 +2127,19 @@ def _run_delta_cdc(
         console.print(f"  delta table {t.source_object} -> {t.location}")
     console.print(
         f"[green]Delta Lake CDC {'cycle' if once else 'listener'} starting[/green] "
-        f"({len(targets)} table(s) under {root}"
+        f"({len(targets)} table(s) under {listener.root}"
         + ("" if once else f", poll={poll_interval}s") + ")"
     )
     if not once:
         console.print("[dim]Press Ctrl+C to stop.[/dim]")
     listener.run(once=once)
+
+
+#: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
+_NOT_FOR_DELTA = frozenset({
+    "namespace", "stream_schema", "stream_prefix", "create_streams",
+    "slot_name", "plugin", "create_slot",
+})
 
 
 @app.command("cdc-start")
@@ -2304,7 +2325,10 @@ def cdc_start(
             raise typer.Exit(code=1)
         _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
-        source_conn = source.connection_string
+        from r2g.connectors.base import expand_env_vars
+
+        # As loading reads the same catalog entry: $VAR / ${VAR} from the environment.
+        source_conn = expand_env_vars(source.connection_string)
         if source_type not in ("postgresql", "snowflake", "delta"):
             console.print(
                 f"[red]cdc-start reads changes from PostgreSQL, Snowflake or Delta Lake; "
@@ -2314,6 +2338,19 @@ def cdc_start(
     is_snowflake = source_type == "snowflake"
     is_delta = source_type == "delta"
     polled = is_snowflake or is_delta  # polled capture: _cdf_ingest stamps, shared loop
+    if is_delta:
+        given = [
+            "/".join(p.opts + p.secondary_opts) for p in ctx.command.params
+            if p.name in _NOT_FOR_DELTA
+            and getattr(ctx.get_parameter_source(p.name), "name", "DEFAULT") != "DEFAULT"
+        ]
+        if given:
+            console.print(
+                f"[red]{', '.join(given)} {'does' if len(given) == 1 else 'do'} not apply to a "
+                f"Delta Lake source:[/red] its tables are read from <root>/<table>, with no "
+                "stream or replication slot."
+            )
+            raise typer.Exit(code=1)
     if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
             "[red]last_write_wins needs a per-change position to compare, and "
@@ -2475,11 +2512,22 @@ def cdc_start(
     except typer.Exit:
         raise
     except Exception as e:
+        from r2g.cdc.polled_capture import BatchNotAppliedError, ChangeCaptureError
         from r2g.mapping_provenance import MappingProvenanceError
 
         if isinstance(e, MappingProvenanceError):
             # A refusal that names what is missing, not a crash: no traceback.
             console.print(f"[red]CDC start refused:[/red] {e}")
+            raise typer.Exit(code=1)
+        if isinstance(e, BatchNotAppliedError):
+            # Only a single cycle (--once) ends on one; the next run reads it again.
+            log.error("cdc_cycle_incomplete", error=str(e), error_type=type(e).__name__)
+            console.print(f"[red]CDC cycle incomplete:[/red] {e}")
+            raise typer.Exit(code=1)
+        if isinstance(e, ChangeCaptureError):
+            # The listener named what it cannot keep current; no later cycle would.
+            log.error("cdc_stopped", error=str(e), error_type=type(e).__name__)
+            console.print(f"[red]CDC stopped:[/red] {e}")
             raise typer.Exit(code=1)
         log.exception("cdc_start_failed")
         console.print(f"[red]CDC start failed:[/red] {e}")

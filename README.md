@@ -883,9 +883,15 @@ changes again.
 
 `cdc-start --source <name>` with a `delta` catalog source keeps the copy current from Delta Lake
 tables through their change data feed. The source's connection string is a root (a directory,
-`s3://…` or `abfss://…`), and mapped table `T` is read from `<root>/T`. Install the `delta` extra
-(`pip install 'r2g-arango[delta]'`). Object-store credentials come from the environment variables
-delta-rs reads (`AWS_*` for S3, `AZURE_STORAGE_*` for Azure), never from the catalog.
+`file://…`, `s3://…` or `abfss://…`; `$VAR` is read from the environment), and mapped table `T` is
+read from `<root>/T`. Install the `delta` extra (`pip install 'r2g-arango[delta]'`). Object-store
+credentials come from the environment variables delta-rs reads (`AWS_*` for S3, `AZURE_STORAGE_*`
+for Azure), never from the catalog.
+
+Each table's state is named by its location under the root, so the root is resolved first: a local
+directory, however it is written (relative, `~`, `file://`, `//` or `.` in it, or through a symbolic
+link), becomes its one real path. An object-store URL is kept as written, less a trailing `/`. Changing the root, or how a URL
+is written, starts a fresh first sync.
 
 ```bash
 r2g source add --name lake --type delta --conn s3://bucket/lake
@@ -899,8 +905,10 @@ r2g cdc-start --source lake schema.json mapping.yaml --database lake --once
 
 Each table needs `delta.enableChangeDataFeed = true`, and a primary key in the schema or `key_fields`
 in the mapping; otherwise the run stops naming it. r2g cannot read a Delta table's schema or load
-one yet, so the schema file is written by hand, and `stream`, `source snapshot` and `source dump`
-refuse a `delta` source by name.
+one yet, so the schema file is written by hand (`source snapshot --from-file` records it), and
+`stream`, `source dump` and `source snapshot` without `--from-file` refuse a `delta` source by name.
+The options for Snowflake streams and PostgreSQL slots (`--namespace`, `--stream-schema`,
+`--stream-prefix`, `--create-streams`, `--slot`, `--plugin`, `--create-slot`) are refused too.
 
 The first cycle takes a snapshot of each table at its latest version, applies it, and removes what
 the copy holds that the snapshot does not, so no separate load is needed. Later cycles apply each
@@ -913,7 +921,8 @@ a table nobody writes to stays fresh.
 When the feed can no longer serve the versions since the last cycle (history vacuumed) or the table
 was recreated, r2g resyncs the table from a snapshot, as it does for a stale Snowflake stream;
 `--no-recover-streams` stops the run naming the table instead. A table that cannot be read is read
-again next cycle, and does not hold back the other tables. `--temporal` and `last_write_wins` are
+again next cycle, and does not hold back the other tables; with `--once` the command then exits 1
+with "CDC cycle incomplete", after applying the others. `--temporal` and `last_write_wins` are
 refused.
 
 `--r2rml` checks the run against the file and keeps a fingerprint a checked load left, as for

@@ -33,7 +33,7 @@ missing since discovery, is read again next cycle.
 
 The cursor and the table's id live in the table's state document in
 ``_r2g_cdc_streams`` (``cursor_version``, ``table_id``), named by the table's
-location; freshness stamps go to
+location under the resolved root (:func:`resolve_root`); freshness stamps go to
 ``_cdf_ingest`` exactly as Snowflake change capture writes them
 (:class:`~r2g.cdc.polled_capture.FreshnessRecorder`). Given an R2RML (``cdc-start
 --r2rml``), the run is checked against it before any table is read, and a collection
@@ -46,10 +46,12 @@ table's schema for the mapping, and the Databricks SQL backend.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
+from urllib.parse import unquote, urlsplit
 
 from r2g.cdc.delta_lake import (
     CHANGE_DELETE,
@@ -127,6 +129,35 @@ class DeltaTarget:
     def stream_name(self) -> str:
         """The name the table's state is kept under: its location."""
         return self.location
+
+
+def resolve_root(root: str) -> str:
+    """The root a listener reads under, spelled one way, since it names each table's state.
+
+    A local root becomes the directory's real path (``~`` expanded, ``//`` and ``.``
+    removed, a relative path resolved against the working directory, symbolic links
+    resolved), and a ``file://`` URL becomes that path, so every spelling of one
+    directory keeps one cursor. An
+    object-store URL (``s3://``, ``abfss://``, …) is kept as written, less a trailing
+    ``/``: changing how it is written starts a fresh first sync.
+
+    Raises:
+        DeltaCaptureError: the root is empty, or a ``file://`` URL names a host.
+    """
+    text = root.strip()
+    if not text:
+        raise DeltaCaptureError("The Delta source has no root location.")
+    parts = urlsplit(text)
+    if parts.scheme.lower() == "file":
+        if parts.netloc not in ("", "localhost"):
+            raise DeltaCaptureError(
+                f"The Delta root {root!r} names a host ({parts.netloc}); a file:// root must "
+                "be a local path, such as file:///data/lake."
+            )
+        text = unquote(parts.path)
+    elif "://" in text:
+        return text.rstrip("/") or text
+    return os.path.realpath(os.path.expanduser(text))
 
 
 def table_location(root: str, table: str) -> str:
@@ -221,7 +252,8 @@ class DeltaLakeListener:
                 "update is a remove and a write, which would end each entity's history. "
                 "Run it without --temporal."
             )
-        self.root = root
+        #: The root as resolved (:func:`resolve_root`); each table's state is named under it.
+        self.root = resolve_root(root)
         self.handler = handler
         self.schema = schema
         self.mapping = mapping
