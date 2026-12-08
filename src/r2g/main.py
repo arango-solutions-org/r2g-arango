@@ -2016,23 +2016,26 @@ def _print_cdc_session(handler, policy) -> None:
         console.print(ct)
 
 
-def _run_snowflake_cdc(
-    connection_string, handler, schema, mapping, *,
-    namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
-) -> None:
-    """Drive the Snowflake stream listener for ``cdc-start --source``."""
-    from r2g.cdc.snowflake_streams import SnowflakeStreamListener
+#: Where a collection with no fingerprint can get one, per change-capture source.
+_FINGERPRINT_SOURCE_HINT = {
+    "snowflake": "Load them with `r2g stream --r2rml` first.",
+    "delta": (
+        "No r2g load reads a Delta table yet, so a Delta copy keeps a fingerprint only "
+        "where a checked load of the same mapping from another source "
+        "(`r2g stream --r2rml`) left it."
+    ),
+}
 
-    listener = SnowflakeStreamListener(
-        connection_string, handler, schema, mapping,
-        source_schema=namespace, stream_schema=stream_schema,
-        stream_prefix=stream_prefix, poll_interval=poll_interval,
-        fetch_size=batch_size, recover_streams=recover_streams,
-        r2rml=r2rml,
-    )
-    # Before any stream is read: which stamps keep the mapping fingerprint, and
-    # which have it removed (change capture keeps one, never grants one; #144).
+
+def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake") -> None:
+    """Settle and report which ``_cdf_ingest`` records keep the mapping fingerprint.
+
+    Run before the listener reads any rows: change capture keeps a fingerprint a
+    checked load left, removes any other, and never grants one (#144). Shared by the
+    Snowflake and Delta Lake listeners, which expose the same ``recorder``,
+    ``coverage`` and ``hashed``; ``source_type`` picks the advice for a collection
+    with no fingerprint.
+    """
     kept = listener.recorder.settle_mapping_hashes()
     if listener.recorder.cleared:
         console.print(
@@ -2057,9 +2060,27 @@ def _run_snowflake_cdc(
         if not_granted:
             console.print(
                 f"  [yellow]No fingerprint on {', '.join(not_granted)}:[/yellow] their records do "
-                f"not already carry it, and change capture never grants one. Load them with "
-                f"`r2g stream --r2rml` first."
+                f"not already carry it, and change capture never grants one. "
+                f"{_FINGERPRINT_SOURCE_HINT[source_type]}"
             )
+
+
+def _run_snowflake_cdc(
+    connection_string, handler, schema, mapping, *,
+    namespace, stream_schema, stream_prefix, create_streams,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
+) -> None:
+    """Drive the Snowflake stream listener for ``cdc-start --source``."""
+    from r2g.cdc.snowflake_streams import SnowflakeStreamListener
+
+    listener = SnowflakeStreamListener(
+        connection_string, handler, schema, mapping,
+        source_schema=namespace, stream_schema=stream_schema,
+        stream_prefix=stream_prefix, poll_interval=poll_interval,
+        fetch_size=batch_size, recover_streams=recover_streams,
+        r2rml=r2rml,
+    )
+    _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
@@ -2077,6 +2098,50 @@ def _run_snowflake_cdc(
     listener.run(once=once)
 
 
+def _run_delta_cdc(
+    root, handler, schema, mapping, *,
+    poll_interval, batch_size, once, recover=True, r2rml=None,
+) -> None:
+    """Drive the Delta Lake listener for ``cdc-start --source`` (PRD P6.19).
+
+    ``root`` is the catalog source's connection string: mapped table ``T`` is read
+    from ``<root>/T``. Object-store credentials come from the environment variables
+    delta-rs reads (``AWS_*`` for S3, ``AZURE_STORAGE_*`` for Azure), never the catalog.
+    """
+    from r2g.cdc.delta_listener import DeltaLakeListener
+
+    listener = DeltaLakeListener(
+        root, handler, schema, mapping,
+        poll_interval=poll_interval, batch_size=batch_size,
+        recover=recover, r2rml=r2rml,
+    )
+    try:
+        # Discovery reads no rows and writes nothing, so a run it refuses leaves every
+        # fingerprint where it was.
+        targets = listener.discover()
+        _settle_cdc_fingerprints(listener, r2rml, source_type="delta")
+    except BaseException:
+        listener.close()  # run() closes the reader; a refusal before it must too
+        raise
+    for t in targets:
+        console.print(f"  delta table {t.source_object} -> {t.location}")
+    console.print(
+        f"[green]Delta Lake CDC {'cycle' if once else 'listener'} starting[/green] "
+        f"({len(targets)} table(s) under {listener.root}"
+        + ("" if once else f", poll={poll_interval}s") + ")"
+    )
+    if not once:
+        console.print("[dim]Press Ctrl+C to stop.[/dim]")
+    listener.run(once=once)
+
+
+#: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
+_NOT_FOR_DELTA = frozenset({
+    "namespace", "stream_schema", "stream_prefix", "create_streams",
+    "slot_name", "plugin", "create_slot",
+})
+
+
 @app.command("cdc-start")
 def cdc_start(
     ctx: typer.Context,
@@ -2086,7 +2151,8 @@ def cdc_start(
     source_name: Optional[str] = typer.Option(
         None, "--source",
         help="Catalog source to read changes from instead of --pg-conn "
-        "(postgresql: logical replication; snowflake: standard streams)",
+        "(postgresql: logical replication; snowflake: standard streams; "
+        "delta: each mapped table's change data feed, read from <root>/<table>)",
     ),
     schema_file: str = typer.Argument(..., help="Path to schema JSON file"),
     config_path: str = typer.Argument(..., help="Path to mapping config YAML/JSON"),
@@ -2115,8 +2181,8 @@ def cdc_start(
     ),
     poll_interval: Optional[float] = typer.Option(
         None, "--poll-interval",
-        help="Seconds between polls (default: 1 for PostgreSQL, 60 for Snowflake, "
-        "where every poll runs queries)",
+        help="Seconds between polls (default: 1 for PostgreSQL, 60 for Snowflake "
+        "and Delta Lake, where every poll runs queries or lists each table)",
     ),
     batch_size: int = typer.Option(
         1000, "--batch-size",
@@ -2175,15 +2241,17 @@ def cdc_start(
         help="Snowflake: when a stream can no longer be read (stale, or its source "
         "recreated), recreate it and resync the object, deleting documents whose "
         "rows are gone; with --no-recover-streams the run stops and names it, as it "
-        "does with --temporal, a policy other than source_wins, or an object without a key",
+        "does with --temporal, a policy other than source_wins, or an object without a key. "
+        "Delta Lake: the same when a table's change feed cannot serve the range "
+        "(history vacuumed) or the table was recreated",
     ),
     once: bool = typer.Option(
         False, "--once",
-        help="Snowflake: run one cycle and exit (for scheduled batches)",
+        help="Snowflake and Delta Lake: run one cycle and exit (for scheduled batches)",
     ),
     r2rml_file: Optional[str] = typer.Option(
         None, "--r2rml",
-        help="Snowflake: the R2RML a consumer federates this copy through. Checked, "
+        help="Snowflake and Delta Lake: the R2RML a consumer federates this copy through. Checked, "
         "both ways, before ArangoDB is touched; the run stops naming each difference. "
         "A collection whose _cdf_ingest record already carries this file's SHA-256 "
         "(from a checked bulk load, `r2g stream --r2rml`) keeps it as mapping_sha256; "
@@ -2199,6 +2267,14 @@ def cdc_start(
     ``_cdf_ingest`` (``ingested_at``), and an update that changes no mapped
     column writes nothing. A stream that can no longer be read is recreated
     and its object resynced, unless ``--no-recover-streams``.
+
+    With a Delta Lake ``--source`` (type ``delta``, its connection string a root
+    such as a directory, ``s3://…`` or ``abfss://…``) mapped table ``T`` is read
+    from ``<root>/T`` through its change data feed: a snapshot and a sweep on first
+    sync, then each new version in commit order, stamped in ``_cdf_ingest`` as for
+    Snowflake (PRD P6.19). A table whose history is gone, or that was recreated, is
+    resynced unless ``--no-recover-streams``. Object-store credentials come from
+    the environment, as delta-rs reads them.
 
     Connects to PostgreSQL via a logical replication slot and ArangoDB
     via the HTTP API.  Polls for row-level changes, transforms them
@@ -2249,28 +2325,54 @@ def cdc_start(
             raise typer.Exit(code=1)
         _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
-        source_conn = source.connection_string
-        if source_type not in ("postgresql", "snowflake"):
+        from r2g.connectors.base import expand_env_vars
+
+        # As loading reads the same catalog entry: $VAR / ${VAR} from the environment.
+        source_conn = expand_env_vars(source.connection_string)
+        if source_type not in ("postgresql", "snowflake", "delta"):
             console.print(
-                f"[red]cdc-start reads changes from PostgreSQL or Snowflake; "
+                f"[red]cdc-start reads changes from PostgreSQL, Snowflake or Delta Lake; "
                 f"source '{source_name}' is {source_type}.[/red]"
             )
             raise typer.Exit(code=1)
     is_snowflake = source_type == "snowflake"
-    if is_snowflake and policy == ConflictPolicy.LAST_WRITE_WINS:
+    is_delta = source_type == "delta"
+    polled = is_snowflake or is_delta  # polled capture: _cdf_ingest stamps, shared loop
+    if is_delta:
+        given = [
+            "/".join(p.opts + p.secondary_opts) for p in ctx.command.params
+            if p.name in _NOT_FOR_DELTA
+            and getattr(ctx.get_parameter_source(p.name), "name", "DEFAULT") != "DEFAULT"
+        ]
+        if given:
+            console.print(
+                f"[red]{', '.join(given)} {'does' if len(given) == 1 else 'do'} not apply to a "
+                f"Delta Lake source:[/red] its tables are read from <root>/<table>, with no "
+                "stream or replication slot."
+            )
+            raise typer.Exit(code=1)
+    if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
-            "[red]last_write_wins needs a per-change position to compare, and a "
-            "Snowflake stream gives none.[/red] Use source_wins (the default)."
+            "[red]last_write_wins needs a per-change position to compare, and "
+            + ("a Snowflake stream" if is_snowflake else "Delta Lake capture")
+            + " gives none.[/red] Use source_wins (the default)."
+        )
+        raise typer.Exit(code=1)
+    if is_delta and temporal:
+        console.print(
+            "[red]Delta Lake change capture does not write temporal versions yet:[/red] "
+            "every update is a remove and a write, which would end each entity's "
+            "history. Run it without --temporal."
         )
         raise typer.Exit(code=1)
     if poll_interval is None:
-        poll_interval = 60.0 if is_snowflake else 1.0
+        poll_interval = 60.0 if polled else 1.0
     r2rml_ref = None
     if r2rml_file is not None:
-        if not is_snowflake:
+        if not polled:
             console.print(
-                "[red]--r2rml needs a Snowflake --source:[/red] PostgreSQL change "
-                "capture writes no _cdf_ingest stamp to record the hash on."
+                "[red]--r2rml needs a Snowflake or Delta Lake --source:[/red] PostgreSQL "
+                "change capture writes no _cdf_ingest stamp to record the hash on."
             )
             raise typer.Exit(code=1)
         if temporal:
@@ -2303,12 +2405,16 @@ def cdc_start(
 
         if r2rml_ref is not None:
             # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
+            from r2g.cdc.delta_listener import LOG_PREFIX as DELTA_LOG_PREFIX
             from r2g.cdc.polled_capture import plan_r2rml
-            from r2g.cdc.snowflake_streams import LOG_PREFIX
+            from r2g.cdc.snowflake_streams import LOG_PREFIX as SNOWFLAKE_LOG_PREFIX
 
-            plan_r2rml(schema, mapping, r2rml_ref, log_prefix=LOG_PREFIX)
+            plan_r2rml(
+                schema, mapping, r2rml_ref,
+                log_prefix=DELTA_LOG_PREFIX if is_delta else SNOWFLAKE_LOG_PREFIX,
+            )
 
-        if not is_snowflake:
+        if not polled:
             # A document keyed by a selected identity (#157) is found for a DELETE only
             # when the old row carries that identity, which takes REPLICA IDENTITY FULL.
             from r2g.cdc.pg_listener import tables_without_full_replica_identity
@@ -2358,6 +2464,15 @@ def cdc_start(
             _print_cdc_session(handler, policy)
             writer.close()
             return
+        if is_delta:
+            _run_delta_cdc(
+                source_conn, handler, schema, mapping,
+                poll_interval=poll_interval, batch_size=batch_size, once=once,
+                recover=recover_streams, r2rml=r2rml_ref,
+            )
+            _print_cdc_session(handler, policy)
+            writer.close()
+            return
 
         # Not checked against an R2RML: a fingerprint a checked load left on these
         # collections must not vouch for what this run writes (#144).
@@ -2397,11 +2512,22 @@ def cdc_start(
     except typer.Exit:
         raise
     except Exception as e:
+        from r2g.cdc.polled_capture import BatchNotAppliedError, ChangeCaptureError
         from r2g.mapping_provenance import MappingProvenanceError
 
         if isinstance(e, MappingProvenanceError):
             # A refusal that names what is missing, not a crash: no traceback.
             console.print(f"[red]CDC start refused:[/red] {e}")
+            raise typer.Exit(code=1)
+        if isinstance(e, BatchNotAppliedError):
+            # Only a single cycle (--once) ends on one; the next run reads it again.
+            log.error("cdc_cycle_incomplete", error=str(e), error_type=type(e).__name__)
+            console.print(f"[red]CDC cycle incomplete:[/red] {e}")
+            raise typer.Exit(code=1)
+        if isinstance(e, ChangeCaptureError):
+            # The listener named what it cannot keep current; no later cycle would.
+            log.error("cdc_stopped", error=str(e), error_type=type(e).__name__)
+            console.print(f"[red]CDC stopped:[/red] {e}")
             raise typer.Exit(code=1)
         log.exception("cdc_start_failed")
         console.print(f"[red]CDC start failed:[/red] {e}")
@@ -2911,7 +3037,8 @@ def source_add(
         "--type",
         help=(
             "Source type: postgresql, mysql, sqlserver, snowflake, "
-            "clickhouse, csv, or kafka"
+            "clickhouse, csv, kafka, or delta (a root of Delta Lake tables, "
+            "read by cdc-start only)"
         ),
     ),
     conn: Optional[str] = typer.Option(

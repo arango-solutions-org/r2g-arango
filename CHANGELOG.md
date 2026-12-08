@@ -22,13 +22,31 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that fails with any error does not hold back the others, which are applied and stamped. Each
   cycle stamps `_cdf_ingest` like Snowflake capture, with r2g's clock read before the table is
   listed. A table without the feed, or with neither a primary key nor a selected identity
-  (`key_fields`), and `--temporal`, are refused by name. `cdc-start` does not run it yet; that,
-  with `--r2rml`, comes next.
+  (`key_fields`), and `--temporal`, are refused by name.
+- **`cdc-start --source` reads Delta Lake (#145, PRD P6.19).** A catalog source of the new type
+  `delta` holds a root (a directory, `file://…`, `s3://…`, `abfss://…`) as its connection string,
+  and `r2g cdc-start --source <it>` runs the Delta Lake listener on it, with `--once`,
+  `--poll-interval` (60 s by default), `--batch-size` and `--no-recover-streams`. A local root is
+  resolved to the directory's real path (`r2g.cdc.delta_listener.resolve_root`), since it names each
+  table's state; an object-store URL is kept as written. `--r2rml` checks the run against the R2RML
+  before ArangoDB is touched and keeps a fingerprint a checked load left, as for Snowflake.
+  `--temporal`, `last_write_wins` and the options for Snowflake streams and PostgreSQL slots are
+  refused before ArangoDB is touched. Object-store credentials come from the environment, as
+  delta-rs reads them. `stream`, `source dump` and `source snapshot` without `--from-file` refuse a
+  `delta` source by name (`r2g.connectors.base.SourceNotLoadable`), since r2g cannot read a Delta
+  table's schema or load one yet.
 - **`DeltaTableInfo.table_id` (#145).** `DeltaRsReader.describe` reports the table's Delta id, which
   every write, overwrite, property change and VACUUM keeps and only a drop-and-create changes.
 
 ### Changed
 
+- **`cdc-start` reads `$VAR` in a catalog source's connection string (#192).** PostgreSQL,
+  Snowflake and Delta Lake sources now expand `$VAR` and `${VAR}` from the environment, as loading
+  from the same catalog entry already did; before, the string reached the driver unexpanded.
+- **`cdc-start` says why a run stopped, without a traceback (#192).** A source the listener cannot
+  keep current (a table without the change feed, a stream that cannot be recovered) ends with
+  "CDC stopped" and the reason. A `--once` cycle in which something failed that the next run reads
+  again ends with "CDC cycle incomplete". Both exit 1, as before.
 - **The Snowflake listener's poll loop is shared (#145).** `r2g.cdc.polled_capture.CycleLoop` runs
   both listeners: a batch that failed is retried, any other change-capture error stops the run, and
   anything else is logged and reconnected, as Snowflake capture did. The Delta listener also retries

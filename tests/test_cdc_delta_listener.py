@@ -40,6 +40,7 @@ from r2g.cdc.delta_listener import (  # noqa: E402
     DeltaTarget,
     TableReadFailed,
     changes_to_events,
+    resolve_root,
     table_location,
 )
 from r2g.cdc.handler import CDCHandler  # noqa: E402
@@ -267,6 +268,66 @@ class TestTableLocation:
     def test_the_state_is_kept_under_the_location(self):
         t = DeltaTarget("orders", "s3://lake/orders")
         assert (t.stream_name, t.kind) == ("s3://lake/orders", KIND_DELTA_TABLE)
+
+
+class TestResolveRoot:
+    """Every spelling of one directory names the same state (review 1 of #192, item 2)."""
+
+    def test_spellings_of_one_local_directory_resolve_alike(self, tmp_path, monkeypatch):
+        lake = tmp_path / "lake"
+        lake.mkdir()
+        monkeypatch.chdir(tmp_path)
+        spellings = [str(lake), f"{lake}/", str(tmp_path) + "//lake", f"{lake}/.",
+                     f"{tmp_path}/x/../lake", "lake", "./lake/", f"file://{lake}",
+                     f"file://localhost{lake}/", f"  {lake}  "]
+        assert {resolve_root(r) for r in spellings} == {str(lake)}
+
+    def test_a_link_to_the_directory_resolves_to_the_directory(self, tmp_path):
+        # On macOS /var is a link to /private/var: a relative root and an absolute one
+        # spelled through the link must still name one directory.
+        lake = tmp_path / "lake"
+        lake.mkdir()
+        (tmp_path / "link").symlink_to(lake)
+        assert resolve_root(str(tmp_path / "link")) == resolve_root(str(lake))
+
+    def test_a_file_url_is_unquoted(self, tmp_path):
+        assert resolve_root(f"file://{tmp_path}/lake%20%C3%BC") == f"{tmp_path}/lake ü"
+
+    def test_home_is_expanded(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert resolve_root("~/lake") == f"{tmp_path}/lake"
+
+    @pytest.mark.parametrize(("root", "resolved"), [
+        ("s3://bucket/lake/", "s3://bucket/lake"),
+        ("abfss://c@acct.dfs.core.windows.net/lake", "abfss://c@acct.dfs.core.windows.net/lake"),
+        ("s3://bucket//lake", "s3://bucket//lake"),  # an object-store URL is kept as written
+    ])
+    def test_an_object_store_url_is_kept_as_written_less_a_trailing_slash(self, root, resolved):
+        assert resolve_root(root) == resolved
+
+    def test_a_file_url_naming_a_host_is_refused(self):
+        with pytest.raises(DeltaCaptureError, match="names a host"):
+            resolve_root("file://server/share/lake")
+
+    @pytest.mark.parametrize("root", ["", "   "])
+    def test_an_empty_root_is_refused(self, root):
+        with pytest.raises(DeltaCaptureError, match="no root"):
+            resolve_root(root)
+
+    def test_a_listener_keeps_one_cursor_whatever_the_spelling(
+        self, tmp_path, monkeypatch, root, schema, mapping,
+    ):
+        db = MemoryDB()
+        _listener(root, schema, mapping, db).poll_once()
+        assert len(db.docs[STREAM_STATE_COLLECTION]) == 2
+        _append(root, "orders", _orders([30], [1], ["open"]))  # v1
+        monkeypatch.chdir(tmp_path)
+        lst = _listener("./lake/.", schema, mapping, db)
+        assert lst.root == root
+        result = lst.poll_once()
+        assert len(db.docs[STREAM_STATE_COLLECTION]) == 2  # the same two documents
+        assert not any(w.resynced for w in result.watermarks.values())  # no second first sync
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 1
 
 
 class TestChangesToEvents:
@@ -960,3 +1021,154 @@ class TestRun:
             lst.run()
         assert lst.poll_interval == 2.5
         assert slept[0] == 1.0 and 2.0 < sum(slept) <= 2.5  # none at the default 0.0
+
+
+# ── cdc-start --source <delta> ──────────────────────────────────────────────
+
+
+class TestCdcStart:
+    """``r2g cdc-start --source <delta source>`` on real Delta tables (P6.19).
+
+    The writer is the in-memory stand-in; everything between the command line and it
+    (catalog, mapping files, handler, listener, reader) is the real code.
+    """
+
+    @pytest.fixture
+    def cli(self, tmp_path, monkeypatch, root, schema, mapping):
+        import structlog
+        from typer.testing import CliRunner
+
+        from r2g.catalog import CatalogManager
+        from r2g.config import ConfigManager
+        from r2g.main import app
+
+        monkeypatch.chdir(tmp_path)  # the command loads a .env from the working directory
+        # The command would point structlog at CliRunner's stream and cache each logger
+        # on first use, so a later test logging through it would write to a closed file.
+        monkeypatch.setattr("r2g.main.setup_logging", lambda **_: None)
+        structlog.reset_defaults()
+        catalog = CatalogManager(str(tmp_path / "catalog"))
+        catalog.add_source("lake", "delta", root)
+        monkeypatch.setattr("r2g.main._get_catalog", lambda: catalog)
+        schema_file, mapping_file = tmp_path / "schema.json", tmp_path / "mapping.yaml"
+        schema.save_to_file(str(schema_file))
+        ConfigManager.save_config(mapping, str(mapping_file))
+        db = MemoryDB()
+
+        def ran_on(_seconds):
+            raise RunawayLoop("cdc-start --once slept for another cycle")
+
+        def run(*extra: str):
+            with patch("r2g.connectors.arango_writer.ArangoWriter", return_value=_writer(db)), \
+                 patch("r2g.cdc.polled_capture.time.sleep", side_effect=ran_on):
+                result = CliRunner().invoke(app, [
+                    "cdc-start", "--source", "lake", str(schema_file), str(mapping_file),
+                    "--once", *extra,
+                ])
+            return result, " ".join(result.output.split())
+
+        yield run, db
+        structlog.reset_defaults()
+
+    def test_a_cycle_syncs_the_tables_and_the_next_applies_their_changes(self, root, cli):
+        run, db = cli
+        result, out = run()
+        assert result.exit_code == 0, out
+        assert "delta table orders -> " + table_location(root, "orders") in out
+        assert "Delta Lake CDC cycle starting (2 table(s) under " in out
+        assert set(_copy(db, "Order")) == {"10", "20"}
+        assert _edges(db) == {("Order/10", "Customer/1"), ("Order/20", "Customer/2")}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 0
+        assert db.docs[FRESHNESS_COLLECTION]["Order"]["written_by"] == WRITTEN_BY
+
+        _append(root, "orders", _orders([30], [1], ["open"]))  # v1
+        _table(root, "orders").delete("id = 10")               # v2
+        result, out = run()
+        assert result.exit_code == 0, out
+        assert set(_copy(db, "Order")) == {"20", "30"}
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 2
+
+    def test_r2rml_keeps_the_fingerprint_a_checked_load_left(
+        self, tmp_path, root, schema, mapping, cli,
+    ):
+        from r2g.mapping_provenance import read_r2rml
+        from r2g.r2rml import mapping_to_r2rml
+
+        path = tmp_path / "mapping.ttl"
+        path.write_text(mapping_to_r2rml(mapping, schema), encoding="utf-8")
+        sha = read_r2rml(path).sha256
+        run, db = cli
+        db.docs[FRESHNESS_COLLECTION] = {
+            n: {"_key": n, "ingested_at": "2026-12-01T00:00:00+00:00",
+                "written_by": "r2g stream", "mapping_sha256": sha}
+            for n in ("Customer", "Order", "placedBy")
+        }
+        result, out = run("--r2rml", str(path))
+        assert result.exit_code == 0, out
+        assert "covers this run; the fingerprint is kept on 3 collection(s)" in out
+        stamps = db.docs[FRESHNESS_COLLECTION]
+        for n in ("Customer", "Order", "placedBy"):
+            assert stamps[n]["mapping_sha256"] == sha
+            assert stamps[n]["written_by"] == WRITTEN_BY
+
+    def test_without_r2rml_an_old_fingerprint_is_removed(self, root, cli):
+        run, db = cli
+        db.docs[FRESHNESS_COLLECTION] = {
+            "Order": {"_key": "Order", "ingested_at": "2026-12-01T00:00:00+00:00",
+                      "mapping_sha256": "ab" * 32},
+        }
+        result, out = run()
+        assert result.exit_code == 0, out
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of Order" in out
+        assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Order"]
+
+    def test_a_table_without_the_change_feed_stops_the_run_naming_it(self, root, cli):
+        shutil.rmtree(os.path.join(root, "orders"))
+        deltalake.write_deltalake(os.path.join(root, "orders"), _orders([10], [1], ["open"]))
+        run, db = cli
+        db.docs[FRESHNESS_COLLECTION] = {
+            "Order": {"_key": "Order", "ingested_at": "2026-12-01T00:00:00+00:00",
+                      "mapping_sha256": "ab" * 32},
+        }
+        result, out = run()
+        assert result.exit_code == 1
+        assert "CDC stopped: orders:" in out and "delta.enableChangeDataFeed" in out
+        assert "Traceback" not in out and "CDC start failed" not in out
+        assert "Order" not in db.docs  # refused at discovery, before any table is read
+        # A refused run writes nothing, so it removes no fingerprint either.
+        assert "Removed the mapping fingerprint" not in out
+        assert db.docs[FRESHNESS_COLLECTION]["Order"]["mapping_sha256"] == "ab" * 32
+
+    def test_with_r2rml_and_no_fingerprint_the_advice_fits_a_delta_copy(
+        self, tmp_path, schema, mapping, cli,
+    ):
+        from r2g.r2rml import mapping_to_r2rml
+
+        path = tmp_path / "mapping.ttl"
+        path.write_text(mapping_to_r2rml(mapping, schema), encoding="utf-8")
+        run, db = cli
+        result, out = run("--r2rml", str(path))
+        assert result.exit_code == 0, out
+        assert "No fingerprint on Customer, Order, placedBy:" in out
+        assert "No r2g load reads a Delta table yet" in out
+        assert "Load them with" not in out
+
+    def test_a_table_that_cannot_be_read_ends_the_cycle_incomplete_and_the_rest_applied(
+        self, root, cli,
+    ):
+        run, db = cli
+        assert run()[0].exit_code == 0
+        stamp = db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"]
+        _append(root, "customers", _customers([3], ["Cy"]))
+        _append(root, "orders", _orders([30], [1], ["open"]))
+        for name in os.listdir(os.path.join(root, "orders")):
+            if name.endswith(".parquet"):
+                with open(os.path.join(root, "orders", name), "wb") as f:
+                    f.write(b"not parquet")
+        result, out = run()
+        assert result.exit_code == 1  # a scheduler sees the cycle did not finish
+        assert "CDC cycle incomplete: orders:" in out and "read again next cycle" in out
+        assert "Traceback" not in out
+        assert set(_copy(db, "Customer")) == {"1", "2", "3"}
+        assert db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"] > stamp
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 0

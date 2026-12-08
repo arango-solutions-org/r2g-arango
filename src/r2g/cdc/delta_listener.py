@@ -33,20 +33,25 @@ missing since discovery, is read again next cycle.
 
 The cursor and the table's id live in the table's state document in
 ``_r2g_cdc_streams`` (``cursor_version``, ``table_id``), named by the table's
-location; freshness stamps go to
+location under the resolved root (:func:`resolve_root`); freshness stamps go to
 ``_cdf_ingest`` exactly as Snowflake change capture writes them
-(:class:`~r2g.cdc.polled_capture.FreshnessRecorder`).
+(:class:`~r2g.cdc.polled_capture.FreshnessRecorder`). Given an R2RML (``cdc-start
+--r2rml``), the run is checked against it before any table is read, and a collection
+whose stamp already carries its SHA-256 keeps it; change capture never grants one
+(r2g-arango#144, as for Snowflake).
 
-Not in this module: ``cdc-start`` wiring and the mapping-fingerprint check (``--r2rml``),
-reading a table's schema for the mapping, and the Databricks SQL backend.
+``r2g cdc-start --source <delta source>`` runs this listener. Not built yet: reading a
+table's schema for the mapping, and the Databricks SQL backend.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
+from urllib.parse import unquote, urlsplit
 
 from r2g.cdc.delta_lake import (
     CHANGE_DELETE,
@@ -72,11 +77,13 @@ from r2g.cdc.polled_capture import (
     FreshnessRecorder,
     StreamWatermark,
     apply_rows_as_inserts,
+    plan_r2rml,
     sweep_owned,
     why_not_resyncable,
 )
 from r2g.config import selected_keys
 from r2g.log import get_logger
+from r2g.mapping_provenance import Coverage, R2RMLReference
 from r2g.types import MappingConfig, Schema
 
 logger = get_logger(__name__)
@@ -122,6 +129,35 @@ class DeltaTarget:
     def stream_name(self) -> str:
         """The name the table's state is kept under: its location."""
         return self.location
+
+
+def resolve_root(root: str) -> str:
+    """The root a listener reads under, spelled one way, since it names each table's state.
+
+    A local root becomes the directory's real path (``~`` expanded, ``//`` and ``.``
+    removed, a relative path resolved against the working directory, symbolic links
+    resolved), and a ``file://`` URL becomes that path, so every spelling of one
+    directory keeps one cursor. An
+    object-store URL (``s3://``, ``abfss://``, …) is kept as written, less a trailing
+    ``/``: changing how it is written starts a fresh first sync.
+
+    Raises:
+        DeltaCaptureError: the root is empty, or a ``file://`` URL names a host.
+    """
+    text = root.strip()
+    if not text:
+        raise DeltaCaptureError("The Delta source has no root location.")
+    parts = urlsplit(text)
+    if parts.scheme.lower() == "file":
+        if parts.netloc not in ("", "localhost"):
+            raise DeltaCaptureError(
+                f"The Delta root {root!r} names a host ({parts.netloc}); a file:// root must "
+                "be a local path, such as file:///data/lake."
+            )
+        text = unquote(parts.path)
+    elif "://" in text:
+        return text.rstrip("/") or text
+    return os.path.realpath(os.path.expanduser(text))
 
 
 def table_location(root: str, table: str) -> str:
@@ -188,7 +224,10 @@ class DeltaLakeListener:
     """Keeps an ArangoDB copy current from Delta tables (see module docstring).
 
     ``schema`` and ``mapping`` are the ones the copy was loaded with; one Delta table
-    is read per mapped table present in ``schema``, at ``<root>/<table>``.
+    is read per mapped table present in ``schema``, at ``<root>/<table>``. With
+    ``r2rml``, the run is checked against it here, before any table is read
+    (:func:`~r2g.cdc.polled_capture.plan_r2rml`; a mismatch raises
+    :class:`~r2g.mapping_provenance.MappingProvenanceError`).
     """
 
     def __init__(
@@ -205,6 +244,7 @@ class DeltaLakeListener:
         recover: bool = True,
         recorder: FreshnessRecorder | None = None,
         clock: Callable[[], datetime] | None = None,
+        r2rml: R2RMLReference | None = None,
     ) -> None:
         if handler.temporal:
             raise DeltaCaptureError(
@@ -212,7 +252,8 @@ class DeltaLakeListener:
                 "update is a remove and a write, which would end each entity's history. "
                 "Run it without --temporal."
             )
-        self.root = root
+        #: The root as resolved (:func:`resolve_root`); each table's state is named under it.
+        self.root = resolve_root(root)
         self.handler = handler
         self.schema = schema
         self.mapping = mapping
@@ -228,9 +269,19 @@ class DeltaLakeListener:
         collections_by_object = {
             obj: handler.transformer.collections_for_table(obj) for obj in self.objects
         }
+        #: With ``r2rml``: what it covers, and the physical collections whose every
+        #: writer it covers (r2g-arango#144). Which of those keep the hash is settled
+        #: at the first poll.
+        self.coverage: Coverage | None = None
+        self.hashed: frozenset[str] = frozenset()
+        if r2rml is not None:
+            self.coverage, self.hashed, _ = plan_r2rml(
+                schema, mapping, r2rml, log_prefix=LOG_PREFIX,
+            )
         self.recorder = recorder or FreshnessRecorder(
             handler.writer.db, collections_by_object,
-            written_by=WRITTEN_BY, log_prefix=LOG_PREFIX,
+            mapping_sha256=r2rml.sha256 if r2rml is not None else None,
+            hashed=self.hashed, written_by=WRITTEN_BY, log_prefix=LOG_PREFIX,
         )
         self.targets: list[DeltaTarget] = []
         self._loop = CycleLoop(
