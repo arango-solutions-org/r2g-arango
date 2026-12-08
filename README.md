@@ -21,6 +21,8 @@
 
 ![R2G Mapping Studio showing relational source fields mapped to a target graph model](docs/assets/r2g-mapping-studio.png)
 
+*The Mapping Studio: source tables on the left, the target graph model on the right, and a line for each mapping between them.*
+
 `r2g` turns relational schemas into ArangoDB graph schemas mechanically:
 tables become document collections, foreign keys become edges, join tables
 become edges, and types are coerced from PostgreSQL representations into
