@@ -535,8 +535,11 @@ def sweep_owned(
         BatchNotAppliedError: a delete failed; the resync stays pending.
     """
     scopes = handler.transformer.owned_scopes(obj)
-    node_scope = next((s for s in scopes if not s.is_edge), None)
-    if rows_read and node_scope is not None and not written.get(node_scope.collection):
+    # Every document scope, not only the first: a table mapped to several
+    # collections owns one in each (r2g-arango#179).
+    for node_scope in (s for s in scopes if not s.is_edge):
+        if not rows_read or written.get(node_scope.collection):
+            continue
         # Rows came back but none mapped to a document: sweeping now would
         # empty the collection because of a mapping fault, not a delete.
         raise ChangeCaptureError(

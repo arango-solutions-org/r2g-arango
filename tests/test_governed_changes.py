@@ -277,6 +277,20 @@ def test_adding_and_removing_a_table_are_checked_on_its_class():
         ("collections/staff", (AGENT,), ("added",))]
 
 
+def test_a_second_collection_on_a_table_is_checked_on_the_tables_classes_too():
+    """A collection reads its table's rows, so a second one on ``books`` under Author is
+    also checked on Book: on Author alone, an analyst could have the owner's next load
+    write Book's rows into a collection classed Author (r2g-arango#179 follow-up)."""
+    def copy(d):
+        d["collections"]["books_copy"] = {"source_table": "books",
+                                          "target_collection": "books_copy", "term": AUTHOR}
+    items = save_changes(mapping(), mapping(edited(copy)))
+    assert [(i.where, i.terms) for i in items] == [("collections/books_copy", (AUTHOR, BOOK))]
+    # Removing it later is checked the same way, and a table mapped once is unchanged.
+    assert [(i.where, i.terms) for i in save_changes(mapping(edited(copy)), mapping())] == [
+        ("collections/books_copy", (AUTHOR, BOOK))]
+
+
 def test_nothing_changed_is_nothing_to_check():
     assert save_changes(mapping(), mapping()) == []
 
@@ -309,6 +323,8 @@ CHANGED: dict[str, Any] = {
     "EdgeDefinition.to_collection": "members",
     "EdgeDefinition.from_fields": ["writer_id"],
     "EdgeDefinition.to_fields": ["author_no"],
+    "EdgeDefinition.from_target_collection": "loans_open",
+    "EdgeDefinition.to_target_collection": "members_active",
     "EdgeDefinition.term": LIB + "wrote",
 }
 
@@ -403,6 +419,29 @@ def test_moving_a_table_out_of_agent_needs_both_classes(studio, cp):
     assert r.status_code == 200
     (_, entry), = [x for x in cp.recorded if x[1].decision.permitted]
     assert entry.term == AGENT and entry.diff == "changed: term"
+
+
+def test_a_second_collection_on_another_classs_table_is_refused(studio, cp):
+    """The analyst may act under Agent, which includes Author, but not under Book."""
+    def no_wrote(d):
+        # books then starts no relationship, whose end the copy would have to name (P1.10).
+        d["edges"] = [e for e in d["edges"] if e["edge_collection"] != "wrote"]
+
+    def copy(d):
+        no_wrote(d)
+        d["collections"]["books_copy"] = {"source_table": "books",
+                                          "target_collection": "books_copy", "term": AUTHOR}
+    r = studio.put("/api/projects/library-catalog/mapping", headers=as_(OWNER),
+                   json=edited(no_wrote))
+    assert r.status_code == 200, r.text
+    r = studio.put("/api/projects/library-catalog/mapping", headers=as_(ANALYST),
+                   json=edited(copy))
+    assert r.status_code == 403
+    assert [x["term"] for x in r.json()["detail"]["refused"]] == [BOOK]
+    # Positive control: the owner, who may act on Book, may add it.
+    r = studio.put("/api/projects/library-catalog/mapping", headers=as_(OWNER),
+                   json=edited(copy))
+    assert r.status_code == 200, r.text
 
 
 def test_every_question_is_asked_before_anything_is_written(studio, cp, tmp_path,

@@ -20,12 +20,15 @@ It operates purely on already-annotated :class:`~r2g.types.Schema` columns and a
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 
 from pydantic import BaseModel, Field
 
 from r2g.naming import edge_collection_name as _edge_name
-from r2g.types import Classification, CollectionMapping, MappingConfig, Schema
+from r2g.types import Classification, CollectionMapping, EdgeDefinition, MappingConfig, Schema
+
+if TYPE_CHECKING:
+    from r2g.config import EdgeEnd
 
 # Ordered low→high. Index is the rank; comparisons use the rank.
 SENSITIVITY_ORDER: tuple[str, ...] = ("public", "internal", "confidential", "restricted")
@@ -234,6 +237,13 @@ def recompute_mosaic(
     levels_map = tag_levels or DEFAULT_TAG_LEVELS
     col_levels = _column_levels(schema, levels_map)
     result = MosaicLevels()
+    # Per target collection: a table mapped to several collections carries a level for
+    # each, and an edge takes the level of the collection its end uses (r2g-arango#179).
+    by_collection: dict[str, str] = {}
+
+    def higher(table: dict[str, str], key: str, level: str) -> None:
+        """Keep the higher level where two entries share a key, whatever the order."""
+        table[key] = max_sensitivity([table.get(key, PUBLIC), level])
 
     for cm in config.collections.values():
         table_cols = col_levels.get(cm.source_table, {})
@@ -246,7 +256,7 @@ def recompute_mosaic(
         for fx in cm.field_expressions:
             sources = fx.sources or ([fx.target] if fx.target in table_cols else [])
             lvl = max_sensitivity(table_cols.get(s, PUBLIC) for s in sources)
-            result.fields[f"{cm.source_table}.{fx.target}"] = lvl
+            higher(result.fields, f"{cm.source_table}.{fx.target}", lvl)
             prop_levels.append(lvl)
             expr_targets.add(fx.target)
 
@@ -255,15 +265,27 @@ def recompute_mosaic(
             if col in expr_targets:
                 continue
             lvl = table_cols.get(col, PUBLIC)
-            result.fields[f"{cm.source_table}.{col}"] = lvl
+            higher(result.fields, f"{cm.source_table}.{col}", lvl)
             prop_levels.append(lvl)
 
-        result.collections[cm.source_table] = max_sensitivity(prop_levels)
+        level = max_sensitivity(prop_levels)
+        higher(by_collection, cm.target_collection, level)
+        # Keyed by source table: the highest of the table's collections.
+        higher(result.collections, cm.source_table, level)
+
+    from r2g.config import edge_end_collections
+
+    def end_level(edge: EdgeDefinition, end: EdgeEnd, table: str) -> str:
+        """The named collection's level; every candidate's highest while it is unnamed."""
+        found = edge_end_collections(config, edge, end)
+        if not found:
+            return result.collections.get(table, PUBLIC)
+        return max_sensitivity([by_collection.get(c.target_collection, PUBLIC) for c in found])
 
     for edge in config.edges:
         contributors: list[str] = [
-            result.collections.get(edge.from_collection, PUBLIC),
-            result.collections.get(edge.to_collection, PUBLIC),
+            end_level(edge, "from", edge.from_collection),
+            end_level(edge, "to", edge.to_collection),
         ]
         from_cols = col_levels.get(edge.from_collection, {})
         to_cols = col_levels.get(edge.to_collection, {})

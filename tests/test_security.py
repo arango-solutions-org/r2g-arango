@@ -17,8 +17,24 @@ from r2g.security import (
     load_secret_key,
     redact_connection_string,
     redact_for_display,
+    resolve_env_ref,
     scrub_dsn_credentials,
 )
+
+
+class TestResolveEnvRef:
+    def test_a_reference_reads_the_environment(self, monkeypatch):
+        monkeypatch.setenv("R2G_TEST_REF", "from-env")
+        assert resolve_env_ref("$R2G_TEST_REF") == "from-env"
+
+    def test_an_unset_reference_is_returned_as_written(self, monkeypatch):
+        monkeypatch.delenv("R2G_TEST_REF", raising=False)
+        assert resolve_env_ref("$R2G_TEST_REF") == "$R2G_TEST_REF"
+
+    @pytest.mark.parametrize("value", ["", "plain", "pa$$word", " $R2G_TEST_REF"])
+    def test_anything_not_starting_with_a_dollar_is_unchanged(self, monkeypatch, value):
+        monkeypatch.setenv("R2G_TEST_REF", "from-env")
+        assert resolve_env_ref(value) == value
 
 
 class TestScrubDsnCredentials:

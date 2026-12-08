@@ -20,7 +20,7 @@ from r2g.keys import UnkeyableRowError, row_key
 from r2g.log import get_logger
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
-from r2g.types import EdgeDefinition, MappingConfig, Schema
+from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 logger = get_logger(__name__)
 
@@ -52,13 +52,15 @@ class DeltaTransformer:
     """Convert a stream of ChangeEvents into ArangoDeltas.
 
     For each change event the transformer:
-    1. Looks up the target collection mapping for the source table.
-    2. Transforms the row through NodeTransformer (for documents).
+    1. Looks up every collection the source table is mapped to.
+    2. Transforms the row through NodeTransformer once per collection, so a
+       table mapped to two collections keeps both current, as the bulk and
+       streaming loads fill both (r2g-arango#179).
     3. Finds all edges sourced from the affected table and builds
        edge deltas through EdgeTransformer.
 
-    On DELETE the transformer emits delete operations for both the
-    document and any edges that originated from the deleted row.
+    On DELETE the transformer emits delete operations for the document in
+    each collection and any edges that originated from the deleted row.
     On UPDATE edges are replaced to reflect new FK values.
     """
 
@@ -75,20 +77,25 @@ class DeltaTransformer:
         # the graph in the same shape the initial load produced. Indexes are
         # provisioned by that initial load; CDC only ensures the collections.
         self._lpg = config.lpg if config.graph_layout == "lpg" else None
-        self._cm_by_table = {
-            cm.source_table: (key, cm)
-            for key, cm in config.collections.items()
+        from r2g.config import table_collections
+
+        # Every collection a table is mapped to, in mapping order (r2g-arango#179).
+        # Keyed by table alone, the last mapping used to win, so a change reached
+        # only one of a table's collections and the others went stale.
+        self._cms_by_table: dict[str, list[CollectionMapping]] = {
+            table: table_collections(config, table)
+            for table in dict.fromkeys(cm.source_table for cm in config.collections.values())
         }
         self._edges_by_source: dict[str, list[EdgeDefinition]] = {}
         for edge in config.edges:
             self._edges_by_source.setdefault(edge.from_collection, []).append(edge)
 
-    def _build_node_transformer(self, table_name: str) -> NodeTransformer | None:
+    def _build_node_transformer(
+        self, table_name: str, cm: CollectionMapping
+    ) -> NodeTransformer | None:
         table_def = self.schema.tables.get(table_name)
-        mapping_entry = self._cm_by_table.get(table_name)
-        if table_def is None or mapping_entry is None:
+        if table_def is None:
             return None
-        _, cm = mapping_entry
         return NodeTransformer(
             table_def,
             collection_mapping=cm,
@@ -103,31 +110,27 @@ class DeltaTransformer:
         table_def = self.schema.tables.get(table_name)
         if table_def is None:
             return None
-        from r2g.config import ConfigManager
+        from r2g.config import edge_end_mapping, selected_keys
 
-        target_by_source = ConfigManager.target_by_source_table(self.config)
-        from r2g.config import selected_keys
-
+        # Each end through the one rule every reader uses (r2g-arango#176): the
+        # collection the relationship names, where its table is mapped more than once.
+        ends = [edge_end_mapping(self.config, edge_def, end) for end in ("from", "to")]
         return EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
             source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
-            from_name=target_by_source.get(edge_def.from_collection),
-            to_name=target_by_source.get(edge_def.to_collection),
+            from_name=ends[0].target_collection if ends[0] is not None else None,
+            to_name=ends[1].target_collection if ends[1] is not None else None,
             # Full endpoint label sets, matching what the node documents carry
             # (P13.13) — a CDC-written edge must be filterable identically to a
             # bulk-loaded one, or the two paths disagree on the same graph.
-            from_labels=self._labels_for_source_table(edge_def.from_collection),
-            to_labels=self._labels_for_source_table(edge_def.to_collection),
+            from_labels=ends[0].labels if ends[0] is not None else None,
+            to_labels=ends[1].labels if ends[1] is not None else None,
             lpg=self._lpg,
         )
 
-    def _labels_for_source_table(self, source_table: str) -> list[str] | None:
-        entry = self._cm_by_table.get(source_table)
-        return entry[1].labels if entry is not None else None
-
-    def _node_collection(self, cm: Any) -> str:
+    def _node_collection(self, cm: CollectionMapping) -> str:
         """Where a document delta is written for this mapping."""
         return self._lpg.node_collection if self._lpg is not None else cm.target_collection
 
@@ -138,14 +141,14 @@ class DeltaTransformer:
     def collections_for_table(self, table_name: str) -> set[str]:
         """Every collection a change to *table_name* can write to.
 
-        The table's document collection plus the edge collections of edges
+        The table's document collections plus the edge collections of edges
         sourced from it, in the target layout (one shared pair under LPG).
         Empty when the table is not mapped.
         """
-        mapping_entry = self._cm_by_table.get(table_name)
-        if mapping_entry is None:
+        cms = self._cms_by_table.get(table_name)
+        if not cms:
             return set()
-        names = {self._node_collection(mapping_entry[1])}
+        names = {self._node_collection(cm) for cm in cms}
         for edge_def in self._edges_by_source.get(table_name, []):
             names.add(self._edge_collection(edge_def))
         return names
@@ -159,12 +162,12 @@ class DeltaTransformer:
         so the shared collections are matched on it. Under the ``pg`` layout a
         collection belongs to the table outright, unless the mapping has
         another table writing to the same collection; ``shared_with`` names
-        those, and such a scope cannot be swept safely.
+        those, and such a scope cannot be swept safely. A table mapped to
+        several collections owns one document scope in each.
         """
-        entry = self._cm_by_table.get(table_name)
-        if entry is None:
+        cms = self._cms_by_table.get(table_name)
+        if not cms:
             return []
-        _, cm = entry
         edge_defs = self._edges_by_source.get(table_name, [])
         if self._lpg is not None:
             scopes = [OwnedScope(self._lpg.node_collection, False, self._lpg.source_field, table_name)]
@@ -174,11 +177,13 @@ class DeltaTransformer:
                 )
             return scopes
 
-        others = sorted(
-            c.source_table for c in self.config.collections.values()
-            if c.target_collection == cm.target_collection and c.source_table != table_name
-        )
-        scopes = [OwnedScope(cm.target_collection, False, shared_with=tuple(others))]
+        scopes = []
+        for target in dict.fromkeys(cm.target_collection for cm in cms):
+            others = sorted({
+                c.source_table for c in self.config.collections.values()
+                if c.target_collection == target and c.source_table != table_name
+            })
+            scopes.append(OwnedScope(target, False, shared_with=tuple(others)))
         for coll in sorted({e.edge_collection for e in edge_defs}):
             writers = {
                 e.from_collection for e in self.config.edges
@@ -191,13 +196,12 @@ class DeltaTransformer:
         return scopes
 
     def _document_key_from_row(
-        self, table_name: str, row: dict[str, Any]
+        self, table_name: str, row: dict[str, Any], cm: CollectionMapping
     ) -> str | None:
         table_def = self.schema.tables.get(table_name)
         if table_def is None:
             return None
-        mapping_entry = self._cm_by_table.get(table_name)
-        key_fields = mapping_entry[1].key_fields if mapping_entry is not None else None
+        key_fields = cm.key_fields
         if (not key_fields and not table_def.primary_key
                 and any(c.name not in row for c in table_def.columns)):
             # A keyless table is keyed by every column, so only the full old row
@@ -218,47 +222,49 @@ class DeltaTransformer:
             # instead of ``nodes/Account_42`` — deleting nothing, or, if another
             # table happens to own that key, the wrong document. Deletes are
             # idempotent, so the miss would leave no trace.
-            mapping_entry = self._cm_by_table.get(table_name)
-            if mapping_entry is None:
-                return None
-            _, cm = mapping_entry
             key = f"{cm.target_collection}{self.config.key_separator}{key}"
         return key
 
     def transform(self, event: ChangeEvent) -> list[ArangoDelta]:
-        """Produce zero or more ArangoDeltas from a single ChangeEvent."""
+        """Produce zero or more ArangoDeltas from a single ChangeEvent.
+
+        One document delta per collection the table is mapped to, then the
+        edge deltas of the relationships sourced from it.
+        """
         deltas: list[ArangoDelta] = []
         table_name = event.table_name
 
-        mapping_entry = self._cm_by_table.get(table_name)
-        if mapping_entry is None:
+        cms = self._cms_by_table.get(table_name)
+        if not cms:
             logger.debug("cdc_skip_unmapped_table", table=table_name)
             return deltas
 
-        _, cm = mapping_entry
         arango_op = _OP_MAP[event.operation]
 
         if event.is_delete:
-            doc_key = self._document_key_from_row(table_name, event.old_row or {})
-            if doc_key:
-                deltas.append(ArangoDelta(
-                    operation=ArangoOperation.DELETE,
-                    collection=self._node_collection(cm),
-                    key=doc_key,
-                ))
-            self._emit_edge_deletes(deltas, table_name, event.old_row or {})
+            old_row = event.old_row or {}
+            for cm in cms:
+                doc_key = self._document_key_from_row(table_name, old_row, cm)
+                if doc_key:
+                    deltas.append(ArangoDelta(
+                        operation=ArangoOperation.DELETE,
+                        collection=self._node_collection(cm),
+                        key=doc_key,
+                    ))
+            self._emit_edge_deletes(deltas, table_name, old_row)
         else:
-            node_xform = self._build_node_transformer(table_name)
-            if node_xform is None:
-                return deltas
             row = event.new_row or {}
-            doc = node_xform.transform_row(row)  # UnkeyableRowError: a NULL identity
-            deltas.append(ArangoDelta(
-                operation=arango_op,
-                collection=self._node_collection(cm),
-                document=doc,
-                key=doc.get("_key"),
-            ))
+            for cm in cms:
+                node_xform = self._build_node_transformer(table_name, cm)
+                if node_xform is None:
+                    return deltas
+                doc = node_xform.transform_row(row)  # UnkeyableRowError: a NULL identity
+                deltas.append(ArangoDelta(
+                    operation=arango_op,
+                    collection=self._node_collection(cm),
+                    document=doc,
+                    key=doc.get("_key"),
+                ))
             self._emit_edge_upserts(deltas, table_name, row, arango_op)
 
         return deltas

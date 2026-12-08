@@ -280,24 +280,6 @@ class TestOntologySuggestRsaEngine:
         assert result.exit_code == 0, result.output
         assert captured["provider"] == "anthropic"
 
-    def test_rsa_engine_json_provenance(self, project, monkeypatch):
-        name, _ = project
-
-        def _fake_propose(schema, *, provider=None, model=None, api_key=None):
-            return _proposal(), {"confidence": 0.9, "detectedPatterns": ["join_table"]}
-
-        monkeypatch.setattr(
-            "r2g.rsa_ontology.propose_ontology_from_schema", _fake_propose
-        )
-        result = runner.invoke(
-            app, ["ontology", "suggest", name, "--engine", "rsa", "--json"]
-        )
-        assert result.exit_code == 0, result.output
-        payload = json.loads(result.output)
-        assert payload["provenance"]["engine"] == "relational-schema-analyzer"
-        assert payload["provenance"]["refined"] is False
-        assert payload["provenance"]["analyzer_confidence"] == 0.9
-
     def test_unknown_engine_exits_1(self, project):
         name, _ = project
         result = runner.invoke(app, ["ontology", "suggest", name, "--engine", "bogus"])

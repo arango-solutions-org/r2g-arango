@@ -180,13 +180,6 @@ class StreamingPipeline:
         """The :class:`LpgLayout` when this project opted in, else ``None``."""
         return self.config.lpg if self.config.graph_layout == "lpg" else None
 
-    def _labels_for_source_table(self, source_table: str) -> list[str] | None:
-        """The full LPG label set for the collection mapping a table lands in."""
-        for cm in self.config.collections.values():
-            if cm.source_table == source_table:
-                return cm.labels
-        return None
-
     def _prepare_lpg_collections(self) -> None:
         """Create the two shared LPG collections, with their indexes, **once**.
 
@@ -596,21 +589,23 @@ class StreamingPipeline:
             if self._should_skip_collection(w, edge_name):
                 return (edge_name, 0)
 
-        from r2g.config import ConfigManager, selected_keys
+        from r2g.config import edge_end_mapping, selected_keys
 
-        target_by_source = ConfigManager.target_by_source_table(self.config)
+        # Each end through the one rule every reader uses (r2g-arango#176): the
+        # collection the relationship names, where its table is mapped more than once.
+        ends = [edge_end_mapping(self.config, edge_def, end) for end in ("from", "to")]
         transformer = EdgeTransformer(
             edge_def,
             table_def,
             key_separator=self.config.key_separator,
             source_key_fields=selected_keys(self.config).get(edge_def.from_collection),
-            from_name=target_by_source.get(edge_def.from_collection),
-            to_name=target_by_source.get(edge_def.to_collection),
+            from_name=ends[0].target_collection if ends[0] is not None else None,
+            to_name=ends[1].target_collection if ends[1] is not None else None,
             # The endpoints' FULL label sets, so the copies on the edge match
             # what the node documents carry (P13.13). Passing only the primary
             # label would make filters on any additional label silently miss.
-            from_labels=self._labels_for_source_table(edge_def.from_collection),
-            to_labels=self._labels_for_source_table(edge_def.to_collection),
+            from_labels=ends[0].labels if ends[0] is not None else None,
+            to_labels=ends[1].labels if ends[1] is not None else None,
             lpg=lpg,
         )
 
@@ -679,21 +674,27 @@ class StreamingPipeline:
                     cycle=" -> ".join(cycle),
                     hint="Import order may not satisfy all FK dependencies",
                 )
-        cm_by_table = {cm.source_table: cm for cm in self.config.collections.values()}
+        # One job per document collection, so a table mapped to two collections fills
+        # both, as transform-all does (r2g-arango#179). Keyed by table alone, the last
+        # mapping used to win and the table's other collections were never written.
+        cms_by_table: dict[str, list[Any]] = {}
+        for cm in self.config.collections.values():
+            if cm.collection_type == "document":
+                cms_by_table.setdefault(cm.source_table, []).append(cm)
         jobs: list[tuple[str, Any]] = []
         for table_name in ordered:
-            cm = cm_by_table.get(table_name)
-            if cm is None or cm.collection_type != "document":
+            cms = cms_by_table.get(table_name)
+            if not cms:
                 continue
-            if cm.source_table not in self.schema.tables:
+            if table_name not in self.schema.tables:
                 if log:
-                    logger.warning("stream_skip_unknown_table", table=cm.source_table)
+                    logger.warning("stream_skip_unknown_table", table=table_name)
                 continue
-            if not self._should_include_table(cm.source_table, ignore_filters=ignore_filters):
+            if not self._should_include_table(table_name, ignore_filters=ignore_filters):
                 if log:
-                    logger.info("stream_skip_filtered_table", table=cm.source_table)
+                    logger.info("stream_skip_filtered_table", table=table_name)
                 continue
-            jobs.append((cm.source_table, cm))
+            jobs.extend((table_name, cm) for cm in cms)
         return jobs
 
     def _iter_edge_jobs(

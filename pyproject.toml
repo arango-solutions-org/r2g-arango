@@ -1,6 +1,6 @@
 [project]
 name = "r2g-arango"
-version = "0.18.0"
+version = "0.19.2"
 description = "Project relational and structured data sources as a graph in ArangoDB."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -90,7 +90,7 @@ dependencies = [
     # 0.16.0 has the `redact` module r2g's connection errors use (r2g-arango#119). From
     # 0.15, an empty column is "not measured" rather than 0.0, and JSON-LD ids are full
     # IRIs. Raised 2026-12-01.
-    "relational-schema-analyzer>=0.17.0,<0.18.0",
+    "relational-schema-analyzer>=0.17.0,<0.19.0",
     # Reads the R2RML a loader is given with --r2rml, to check it covers the load and
     # record its SHA-256 on each collection (src/r2g/mapping_provenance.py,
     # r2g-arango#144). Same band as the [test] extra, which already parsed R2RML.
@@ -133,7 +133,7 @@ llm = ["httpx>=0.27.0,<1.0"]
 # Curated-ontology import (PRD P6.11): relational-schema-analyzer's OWL importer
 # needs its `owl` extra (rdflib). RSA itself is a core dependency (see
 # [project].dependencies); this adds only what reading OWL needs.
-ontology = ["relational-schema-analyzer[owl]>=0.17.0,<0.18.0"]
+ontology = ["relational-schema-analyzer[owl]>=0.17.0,<0.19.0"]
 all = ["r2g-arango[postgres,mysql,sqlserver,snowflake,clickhouse,kafka,delta,ui,mcp,openmetadata,llm,ontology]"]
 # fakesnow (an in-process Snowflake emulator) is here, not only in dev: CI's test
 # job installs [all,test], and tests/test_cli_suggest_keys.py skips without it.
