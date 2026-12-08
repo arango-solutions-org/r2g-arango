@@ -5,6 +5,7 @@ import pytest
 from r2g.connectors.base import (
     SUPPORTED_SOURCE_TYPES,
     SourceConnector,
+    SourceNotLoadable,
     create_source_connector,
     expand_env_vars,
     is_mysql,
@@ -17,8 +18,30 @@ from r2g.connectors.postgres import PostgresConnector
 
 class TestSupportedTypes:
     def test_tuple_includes_all_known_types(self):
-        for t in ("postgresql", "mysql", "sqlserver", "snowflake", "csv", "kafka"):
+        for t in ("postgresql", "mysql", "sqlserver", "snowflake", "csv", "kafka", "delta"):
             assert t in SUPPORTED_SOURCE_TYPES
+
+
+class TestDeltaSource:
+    """A ``delta`` source is a root of Delta tables, read only by ``cdc-start`` (#145)."""
+
+    def test_the_catalog_registers_a_delta_root(self, tmp_path):
+        from r2g.catalog import CatalogManager
+
+        mgr = CatalogManager(str(tmp_path / "catalog"))
+        source = mgr.add_source("lake", "delta", "s3://bucket/lake")
+        assert source.source_type == "delta"
+        assert mgr.get_source("lake").connection_string == "s3://bucket/lake"
+
+    @pytest.mark.parametrize("conn", ["s3://bucket/lake", ""])
+    def test_no_connector_is_made_for_it_and_the_refusal_names_cdc_start(self, conn):
+        # Loading, dumping and introspecting all go through this factory; an empty
+        # root is refused for the same reason, not as a missing connection string.
+        with pytest.raises(SourceNotLoadable, match=r"r2g cdc-start --source.*#145"):
+            create_source_connector("delta", conn)
+
+    def test_the_refusal_is_a_value_error_so_callers_report_it(self):
+        assert issubclass(SourceNotLoadable, ValueError)
 
 
 class TestNormalization:

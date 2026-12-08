@@ -157,3 +157,51 @@ def test_a_copy_follows_its_delta_tables_through_changes_and_lost_history(listen
     # VACUUM commits versions of its own, so the cursor is the table's latest version.
     assert state[CURSOR_FIELD] == deltalake.DeltaTable(path).version()
     assert "resync_pending" not in state
+
+
+def test_cdc_start_keeps_a_copy_current_from_a_delta_source(tmp_path, monkeypatch, arango_test_db):
+    """``r2g cdc-start --source <delta source> --once``, from the command line to ArangoDB."""
+    import structlog
+    from typer.testing import CliRunner
+
+    from r2g.catalog import CatalogManager
+    from r2g.config import ConfigManager
+    from r2g.main import app
+
+    db_name, db = arango_test_db
+    root = str(tmp_path / "lake")
+    deltalake.write_deltalake(os.path.join(root, "customers"), _customers([1, 2], ["Ann", "Bo"]),
+                              configuration=FEED_ON)
+    deltalake.write_deltalake(os.path.join(root, "orders"),
+                              _orders([10, 20], [1, 2], ["open", "open"]), configuration=FEED_ON)
+    monkeypatch.chdir(tmp_path)  # the command loads a .env from the working directory
+    monkeypatch.setattr("r2g.main.setup_logging", lambda **_: None)  # keep loggers off CliRunner's stream
+    structlog.reset_defaults()
+    catalog = CatalogManager(str(tmp_path / "catalog"))
+    catalog.add_source("lake", "delta", root)
+    monkeypatch.setattr("r2g.main._get_catalog", lambda: catalog)
+    SCHEMA.save_to_file(str(tmp_path / "schema.json"))
+    ConfigManager.save_config(MAPPING, str(tmp_path / "mapping.yaml"))
+
+    def cycle():
+        result = CliRunner().invoke(app, [
+            "cdc-start", "--source", "lake", str(tmp_path / "schema.json"),
+            str(tmp_path / "mapping.yaml"), "--once", "--endpoint", ARANGO_ENDPOINT,
+            "--database", db_name, "--username", ARANGO_USER, "--password", ARANGO_PASSWORD,
+        ])
+        assert result.exit_code == 0, result.output
+
+    try:
+        cycle()
+        assert _keys(db, "Order") == {"10", "20"}
+        deltalake.write_deltalake(os.path.join(root, "orders"), _orders([30], [2], ["open"]),
+                                  mode="append")
+        deltalake.DeltaTable(os.path.join(root, "orders")).delete("id = 10")
+        cycle()
+        assert _keys(db, "Order") == {"20", "30"}
+        assert _edges(db) == {("Order/20", "Customer/2"), ("Order/30", "Customer/2")}
+        state = db.collection(STREAM_STATE_COLLECTION).get(state_key(table_location(root, "orders")))
+        assert state[CURSOR_FIELD] == 2
+        assert db.collection(FRESHNESS_COLLECTION).get("Order")["written_by"] == WRITTEN_BY
+    finally:
+        structlog.reset_defaults()

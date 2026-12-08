@@ -26,7 +26,8 @@ What stays **local to r2g** (and why):
   identical protocol returns the ``PhysicalSchema`` base), which r2g's callers
   (snapshotting, classification annotate, schema diff) rely on.
 - `SUPPORTED_SOURCE_TYPES` — r2g's registry includes ``kafka`` (an r2g-only
-  connector) and omits RSA's analysis-only ``duckdb`` / ``databricks`` sources.
+  connector) and ``delta`` (a root of Delta Lake tables, read only by change
+  capture so far), and omits RSA's analysis-only ``duckdb`` / ``databricks`` sources.
 - `create_source_connector` — the factory dispatches to r2g's concrete
   connectors (including ``kafka``) and their bulk-read sessions, which drive
   r2g's data-migration path and are intentionally kept local (see
@@ -162,7 +163,15 @@ SUPPORTED_SOURCE_TYPES: tuple[str, ...] = (
     "clickhouse",
     "csv",
     "kafka",
+    "delta",
 )
+
+#: The catalog source type for Delta Lake tables under one root (r2g-arango#145).
+DELTA_SOURCE_TYPE = "delta"
+
+
+class SourceNotLoadable(ValueError):
+    """The source type is registered, but nothing can be loaded or introspected from it yet."""
 
 
 def require_connection_string(connection_string: str | None, source_type: str | None) -> None:
@@ -199,10 +208,18 @@ def create_source_connector(
     ``topic``). Snowflake accepts ``include_views`` so curated mappings can
     reconcile view-backed entities without hiding the setting in a URL.
     PostgreSQL ignores it.
+
+    A ``delta`` source raises :class:`SourceNotLoadable`: only change capture reads it.
     """
 
     key = normalize_source_type(source_type)
     params = source_params or {}
+    if key == DELTA_SOURCE_TYPE:
+        raise SourceNotLoadable(
+            "A delta source is read only by `r2g cdc-start --source`, which keeps a copy "
+            "current from its tables' change data feed. Reading its schema and loading or "
+            "dumping its tables are not built yet (r2g-arango#145)."
+        )
     require_connection_string(connection_string, key)
     # Resolve $VAR / ${VAR} credential references (env / r2g secrets) so the
     # catalog never has to store secrets and imported sources connect cleanly.
