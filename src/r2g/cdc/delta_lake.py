@@ -5,8 +5,9 @@ its contract, with no loader wired to it yet. A change-capture source snapshots 
 table once at its latest version, then reads only the commits after the version it
 last applied, from the table's change data feed.
 
-:class:`DeltaTableReader` is the contract the listener will use, so a second backend
-(Databricks SQL, ``table_changes()``) can implement it and pass the same tests.
+:class:`DeltaTableReader` is the contract the listener (:mod:`r2g.cdc.delta_listener`)
+uses, so a second backend (Databricks SQL, ``table_changes()``) can implement it and
+pass the same tests.
 :class:`DeltaRsReader` implements it with delta-rs (``deltalake``), on a local path or
 any URI delta-rs opens (``s3://``, ``abfss://``, ``gs://``) given ``storage_options``.
 
@@ -94,6 +95,10 @@ class DeltaTableInfo:
     timestamp: datetime
     columns: Tuple[str, ...]
     change_feed_enabled: bool
+    #: The table's identity (``metaData.id``): kept by every write, overwrite, property
+    #: change and VACUUM, and new when the table is dropped and created again. ``None``
+    #: from a reader that cannot tell.
+    table_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -223,7 +228,9 @@ class DeltaRsReader:
             version = int(table.version())
             history = list(table.history(1))
             columns = tuple(field.name for field in table.schema().fields)
-            configuration = table.metadata().configuration
+            metadata = table.metadata()
+            configuration = metadata.configuration
+            table_id = str(metadata.id) if metadata.id else None
         except self._read_errors as err:
             raise DeltaReadError(f"{location}: cannot describe the table: {err}") from err
         if not history or "timestamp" not in history[0]:
@@ -234,6 +241,7 @@ class DeltaRsReader:
             timestamp=timestamp,
             columns=columns,
             change_feed_enabled=_feed_enabled(configuration),
+            table_id=table_id,
         )
 
     def read_snapshot(

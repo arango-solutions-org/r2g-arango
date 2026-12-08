@@ -85,8 +85,6 @@ until that row changes again.
 from __future__ import annotations
 
 import re
-import signal
-import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterable, Iterator
@@ -96,6 +94,7 @@ from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeEvent, ChangeOperation
 from r2g.cdc.polled_capture import (
     ChangeCaptureError,
+    CycleLoop,
     CycleResult,
     FreshnessRecorder,
     StreamWatermark,
@@ -335,7 +334,6 @@ class SnowflakeStreamListener:
         self.schema = schema
         self.mapping = mapping
         self.stream_prefix = stream_prefix
-        self.poll_interval = poll_interval
         self.fetch_size = max(1, fetch_size)
         self.recover_streams = recover_streams
         #: Streams whose resync is unfinished; loaded from ArangoDB on first poll.
@@ -372,7 +370,20 @@ class SnowflakeStreamListener:
         self.targets: list[StreamTarget] = []
         self._conn: Any = None
         self._sink_ready = False
-        self._running = False
+        #: Calls ``poll_once`` through the instance, so a replaced method is the one run.
+        self._loop = CycleLoop(
+            lambda: self.poll_once(), lambda: self.close(),
+            poll_interval=poll_interval, log_prefix=LOG_PREFIX,
+        )
+
+    @property
+    def poll_interval(self) -> float:
+        """Seconds between cycle starts; a change takes effect from the next cycle."""
+        return self._loop.poll_interval
+
+    @poll_interval.setter
+    def poll_interval(self, seconds: float) -> None:
+        self._loop.poll_interval = seconds
 
     # -- connection ---------------------------------------------------------
 
@@ -796,44 +807,15 @@ class SnowflakeStreamListener:
     # -- loop ---------------------------------------------------------------
 
     def run(self, *, once: bool = False) -> None:
-        """Poll until stopped (SIGINT/SIGTERM or :meth:`stop`), or one cycle with ``once``."""
-        if once:
-            try:
-                self.poll_once()
-            finally:
-                self.close()
-            return
+        """Poll until stopped (SIGINT/SIGTERM or :meth:`stop`), or one cycle with ``once``.
 
-        self._running = True
-        prev_int = signal.getsignal(signal.SIGINT)
-        prev_term = signal.getsignal(signal.SIGTERM)
-
-        def _stop(signum: int, _frame: Any) -> None:
-            logger.info("snowflake_cdc_signal", signal=signum)
-            self._running = False
-
-        signal.signal(signal.SIGINT, _stop)
-        signal.signal(signal.SIGTERM, _stop)
-        try:
-            while self._running:
-                started = time.monotonic()
-                try:
-                    self.poll_once()
-                except polled_capture.BatchNotAppliedError:
-                    pass  # logged; retried next cycle (a pending resync included)
-                except ChangeCaptureError:
-                    raise  # unreadable without recovery, or a setup fault: stop
-                except Exception as err:
-                    logger.error("snowflake_cdc_cycle_error", error=str(err))
-                    self.close()  # reconnect next cycle
-                remaining = self.poll_interval - (time.monotonic() - started)
-                while self._running and remaining > 0:
-                    time.sleep(min(1.0, remaining))
-                    remaining -= 1.0
-        finally:
-            signal.signal(signal.SIGINT, prev_int)
-            signal.signal(signal.SIGTERM, prev_term)
-            self.close()
+        A batch that failed to apply is retried next cycle (a pending resync
+        included); an unreadable stream with recovery off, or any other
+        change-capture error, stops the run; anything else is logged and the
+        connection is closed so the next cycle reconnects
+        (:class:`~r2g.cdc.polled_capture.CycleLoop`).
+        """
+        self._loop.run(once=once)
 
     def stop(self) -> None:
-        self._running = False
+        self._loop.stop()
