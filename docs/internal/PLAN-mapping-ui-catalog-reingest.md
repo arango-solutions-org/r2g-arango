@@ -722,11 +722,16 @@ flowchart TB
         direction LR
         G1["G1 (FieldExpression types)"] ~~~ G2["G2 (server graph-data)"]
     end
-    subgraph UI["UI additions, parallelizable"]
+    subgraph PANES["UI additions, parallelizable"]
         direction LR
-        G5["G5 (source ER edges)"] ~~~ G6["G6 (target graph edges)"] ~~~ G3["G3 (function circles)"] ~~~ G4["G4 (fan-in drop)"]
+        G5["G5 (source ER edges)"] ~~~ G6["G6 (target graph edges)"]
     end
-    BACKEND --> UI --> G7["G7 (evaluator, deferred)"]
+    subgraph CANVAS[" "]
+        direction LR
+        G3["G3 (function circles)"] ~~~ G4["G4 (fan-in drop)"]
+    end
+    BACKEND --> PANES --> G7["G7 (evaluator, deferred)"]
+    BACKEND --> CANVAS --> G7
 ```
 
 ### Estimated effort (Phase 5c)

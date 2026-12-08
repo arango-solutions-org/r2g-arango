@@ -146,8 +146,8 @@ Stable identity (proxies) is separated from mutable state (versioned entities). 
 ```mermaid
 flowchart LR
     TOPO["Topology edges"] --> PIN["EntityProxyIn<br/>(stable _key)"]
-    PIN -->|hasVersion| V0["Entity v0<br/>(current: expired=NEVER)"]
-    PIN -->|hasVersion| V1["Entity v1<br/>(historical: expired=T)"]
+    PIN -->|hasVersion| V0["Entity v0<br/>(historical: expired=T)"]
+    PIN -->|hasVersion| V1["Entity v1<br/>(current: expired=NEVER)"]
     V0 -->|outbound version link| POUT["EntityProxyOut"]
     V1 -->|outbound version link| POUT
 ```
