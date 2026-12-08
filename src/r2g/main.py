@@ -2016,19 +2016,27 @@ def _print_cdc_session(handler, policy) -> None:
         console.print(ct)
 
 
-#: Why a covered collection has no fingerprint yet, and how it gets one, per source.
+#: Why a covered collection this run cannot grant has no fingerprint, per source.
 _FINGERPRINT_SOURCE_HINT = {
     "snowflake": (
-        "their records do not already carry it, and change capture never grants one. "
+        "their records do not already carry it, and Snowflake capture never grants one. "
         "Load them with `r2g stream --r2rml` first."
     ),
     "delta": (
-        "their records do not already carry it. This run grants it to each once every "
-        "table writing it has been resynced from a snapshot, as a first sync is; a table "
-        "already synced is resynced only when its history is lost or its state document "
-        "in _r2g_cdc_streams is removed."
+        "their records do not already carry it, and change capture cannot grant it: "
+        "another table also writes each (or it is a shared collection of the LPG layout), "
+        "so a resync cannot remove what an earlier writer left there. No r2g load reads "
+        "a Delta table, so they get no fingerprint."
     ),
 }
+
+#: Why a collection a resync replaces whole has no fingerprint yet (Delta Lake).
+_FINGERPRINT_AFTER_RESYNC_HINT = (
+    "their records do not already carry it. This run grants it to each when the table "
+    "writing it is resynced from a snapshot, as a first sync is; a table already synced "
+    "is resynced again only when its history is lost, it is recreated, its cursor is "
+    "ahead of it, or its state document in _r2g_cdc_streams is removed."
+)
 
 
 def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake") -> None:
@@ -2036,10 +2044,10 @@ def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake")
 
     Run before the listener reads any rows: change capture keeps a fingerprint a
     checked load left and removes any other (#144); Snowflake capture never grants
-    one, and Delta Lake capture grants one after a resync (see ``FreshnessRecorder``). Shared by the
-    Snowflake and Delta Lake listeners, which expose the same ``recorder``,
-    ``coverage`` and ``hashed``; ``source_type`` picks the advice for a collection
-    with no fingerprint.
+    one, and Delta Lake capture grants one to a collection its resync replaces whole
+    (``FreshnessRecorder.grant_on_resync``). Shared by the Snowflake and Delta Lake
+    listeners, which expose the same ``recorder``, ``coverage`` and ``hashed``;
+    ``source_type`` picks the advice for a collection that cannot be granted one.
     """
     kept = listener.recorder.settle_mapping_hashes()
     if listener.recorder.cleared:
@@ -2061,10 +2069,17 @@ def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake")
                 f"not cover every write into them (unchecked: "
                 f"{', '.join(listener.coverage.unchecked) or 'a table that shares them'})"
             )
-        not_granted = sorted(listener.recorder.not_granted)
-        if not_granted:
+        grantable = listener.recorder.grant_on_resync
+        after_resync = sorted(listener.recorder.not_granted & grantable)
+        if after_resync:
             console.print(
-                f"  [yellow]No fingerprint on {', '.join(not_granted)} yet:[/yellow] "
+                f"  [yellow]No fingerprint on {', '.join(after_resync)} yet:[/yellow] "
+                f"{_FINGERPRINT_AFTER_RESYNC_HINT}"
+            )
+        never = sorted(listener.recorder.not_granted - grantable)
+        if never:
+            console.print(
+                f"  [yellow]No fingerprint on {', '.join(never)}:[/yellow] "
                 f"{_FINGERPRINT_SOURCE_HINT[source_type]}"
             )
 
@@ -2142,8 +2157,8 @@ def _run_delta_cdc(
         granted = sorted(listener.recorder.granted)
         if granted:
             console.print(
-                f"  Granted the mapping fingerprint to {', '.join(granted)}: every table "
-                "writing them was resynced from a snapshot through the checked R2RML"
+                f"  Granted the mapping fingerprint to {', '.join(granted)}: the table "
+                "writing each was resynced from a snapshot through the checked R2RML"
             )
 
 
@@ -2268,8 +2283,8 @@ def cdc_start(
         "A collection whose _cdf_ingest record already carries this file's SHA-256 "
         "(from a checked bulk load, `r2g stream --r2rml`) keeps it as mapping_sha256. "
         "Snowflake capture never grants it; Delta Lake capture grants it to a collection "
-        "once every table writing it has been resynced from a snapshot in the run, as a "
-        "first sync is. Not with --temporal",
+        "when the one table writing it is resynced from a snapshot, as a first sync is. "
+        "Not with --temporal",
     ),
 ) -> None:
     """Start the CDC listener (continuous polling for source changes).

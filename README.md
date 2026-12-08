@@ -834,7 +834,7 @@ is built from the primary key, and each foreign-key edge matches one reference i
 exactly its join columns. If they disagree, the run stops and names each difference.
 
 **Change capture keeps the fingerprint; Snowflake capture never grants it.** (Delta Lake capture
-grants it after a resync; see Delta Lake CDC below.) Before the first stream is read, a
+grants it to a collection a resync replaces whole; see Delta Lake CDC below.) Before the first stream is read, a
 collection keeps `mapping_sha256` only if the file covers every write into it **and** its
 `_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
 a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
@@ -928,14 +928,17 @@ refused.
 
 `--r2rml` checks the run against the file and keeps a fingerprint a checked load left, as for
 Snowflake. No r2g load reads a Delta table, so Delta capture also **grants** the fingerprint, which
-Snowflake capture never does: a collection gets it once every table writing it has been resynced
-from a snapshot in the run, as each table is on its first sync. A resync reads every current row
-through the checked mapping and deletes what the table owns that no row produced, which is at least
-what a checked bulk load does. So start a Delta copy with `--r2rml` from its first run. A copy first
-synced without it gets the fingerprint only when its tables are resynced: when their history is
-lost, or after their state documents are removed from `_r2g_cdc_streams`. As for every grant, a
-record another writer later replaces without the fingerprint is not given it back until its tables
-are resynced again.
+Snowflake capture never does. A checked bulk load replaces each collection whole
+(`--drop-collections`); a resync of the only table writing a collection does the same, since it
+rewrites every current row through the checked mapping and deletes every other document there. So
+a collection gets the fingerprint when the one table writing it is resynced from a snapshot, as
+each table is on its first sync. A collection another table also writes, and the shared `nodes`
+and `edges` of the LPG layout, never get it from change capture: a resync cannot remove what
+another writer left there. Start a Delta copy with `--r2rml` from its first run. A copy first
+synced without it gets the fingerprint only when a table is resynced again: when its history is
+lost, it is recreated, its cursor is ahead of it, or its state document is removed from
+`_r2g_cdc_streams`. A record another writer later replaces without the fingerprint is not given it
+back until the table writing it is resynced again.
 
 ### Kafka CDC
 

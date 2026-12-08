@@ -800,14 +800,18 @@ class TestCdcStartFromCatalogSource:
         # Discovery reads no rows, so a run it refuses leaves the fingerprints alone.
         assert order == ["discover", "settle", "run once=True"]
 
-    @pytest.mark.parametrize(("source_type", "hint", "not_said"), [
-        ("snowflake", "change capture never grants one. Load them with `r2g stream --r2rml` first.",
-         "resynced from a snapshot"),
-        ("delta", "This run grants it to each once every table writing it has been resynced "
-                  "from a snapshot", "Load them with"),
+    @pytest.mark.parametrize(("source_type", "grantable", "said", "not_said"), [
+        ("snowflake", frozenset(), "No fingerprint on users: their records do not already "
+         "carry it, and Snowflake capture never grants one. Load them with `r2g stream "
+         "--r2rml` first.", "resynced from a snapshot"),
+        ("delta", frozenset({"users"}), "No fingerprint on users yet: their records do not "
+         "already carry it. This run grants it to each when the table writing it is "
+         "resynced from a snapshot", "Load them with"),
+        ("delta", frozenset(), "No fingerprint on users: their records do not already carry "
+         "it, and change capture cannot grant it: another table also writes each", "yet:"),
     ])
     def test_the_advice_for_a_missing_fingerprint_fits_the_source(
-        self, tmp_path, schema_file, config_file, capsys, source_type, hint, not_said,
+        self, tmp_path, schema_file, config_file, capsys, source_type, grantable, said, not_said,
     ):
         from r2g.main import _settle_cdc_fingerprints
         from r2g.mapping_provenance import read_r2rml
@@ -815,9 +819,10 @@ class TestCdcStartFromCatalogSource:
         ref = read_r2rml(self._exported(tmp_path, schema_file, config_file))
         listener = self._delta_listener(MagicMock())
         listener.recorder.not_granted = frozenset({"users"})
+        listener.recorder.grant_on_resync = grantable
         _settle_cdc_fingerprints(listener, ref, source_type=source_type)
         out = " ".join(capsys.readouterr().out.split())
-        assert "No fingerprint on users yet:" in out and hint in out and not_said not in out
+        assert said in out and not_said not in out
 
     @pytest.mark.parametrize("source", ["dl", "sf"])
     def test_a_variable_in_the_connection_string_is_expanded(
