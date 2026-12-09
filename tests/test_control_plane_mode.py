@@ -163,6 +163,18 @@ class TestTheExportsRead:
         assert governed.get("/api/projects/someone-elses/exports",
                             headers=bearer()).status_code == 404
 
+    def test_its_term_parity_lists_only_the_opened_projects_terms(self, governed, tmp_path):
+        # G1: Studio terms are read from the opened project's mapping, unverified without exports.
+        for name, term in (("customer-360", "https://ex.org/c360#Customer"),
+                           ("someone-elses", "https://ex.org/other#Secret")):
+            (tmp_path / f"{name}.yaml").write_text(
+                "collections:\n  customers:\n    source_table: customers\n"
+                f"    target_collection: customers\n    term: {term}\nedges: []\n")
+        parity = governed.get(self.path, headers=bearer()).json()["term_parity"]
+        assert parity["status"] == "not_comparable"
+        assert parity["reason"] == "an export is not verified"
+        assert [r["studio_term"] for r in parity["rows"]] == ["https://ex.org/c360#Customer"]
+
     @pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
     def test_it_cannot_be_written(self, governed, method):
         response = getattr(governed, method)(self.path, headers=bearer())

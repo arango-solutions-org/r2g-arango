@@ -24,7 +24,20 @@
     artifact_changed: 'The file no longer matches its export record.',
     not_utf8: 'The file is not UTF-8 text.',
     invalid_csi: 'The file is not valid CSI.',
+    mapping_unreadable: 'The saved mapping cannot be read.',
+    unpaired: 'Nothing in the export pairs with it.',
+    ambiguous_alignment: 'More than one exported element could pair with it, so none is chosen.',
   };
+  // #54 G1 term parity: [symbol, label, pill class]. The symbol and label carry the meaning, not the colour.
+  const TERM_STATUS = {
+    match: ['✓', 'Match', 'current'],
+    mismatch: ['✗', 'Mismatch', 'malformed'],
+    missing_studio_term: ['–', 'No term selected', ''],
+    missing_export_term: ['–', 'Not in export', 'stale'],
+    not_comparable: ['?', 'Not compared', 'unverified'],
+    not_comparable_for_csi: ['i', 'CSI has no IRI', ''],
+  };
+  const TERM_KIND = { class: 'Table', property: 'Column', relationship: 'Relationship' };
   const OVERALL = {
     none: 'No exported mapping yet.',
     partial: 'Only one of the two exports is available.',
@@ -68,6 +81,7 @@
       .exports-table th, .exports-table td { border-bottom:1px solid var(--border); padding:3px 4px; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
       .exports-note { font-size:11px; color:var(--text-muted); margin:4px 0; }
       .exports-diff { font-size:11px; color:var(--yellow); margin:0 0 6px; overflow-wrap:anywhere; }
+      .exports-terms td:first-child { width:22%; }
       .exports-code { width:100%; min-height:220px; flex:1; resize:none; box-sizing:border-box; border:1px solid var(--border); border-radius:6px; background:var(--surface2); color:var(--text); padding:10px; font:12px/1.45 Courier,monospace; white-space:pre; }
     `;
     document.head.appendChild(style);
@@ -171,6 +185,55 @@
     return `${data.state === 'none' ? '' : `<div class="exports-note">${esc(reason)}</div>`}${sides.join('')}`;
   }
 
+  function sentence(text) {
+    return /[.!?]$/.test(text) ? text : `${text}.`;
+  }
+
+  function termPill(side) {
+    const [symbol, label, kind] = TERM_STATUS[side.status] || ['?', side.status, ''];
+    const why = side.reason ? reasonText(side.reason) : '';
+    return `<span class="exports-pill ${esc(kind)}"${why ? ` title="${esc(why)}"` : ''}><span aria-hidden="true">${esc(symbol)}</span> ${esc(label)}</span>${
+      why ? `<div class="exports-note">${esc(why)}</div>` : ''}`;
+  }
+
+  function iri(value) {
+    return value ? `<code title="${esc(value)}">${esc(value)}</code>` : '<span class="exports-note">none</span>';
+  }
+
+  function termRow(row) {
+    const where = row.kind === 'relationship' ? row.edge_collection
+      : row.kind === 'class' ? row.collection : `${row.collection}.${row.column}`;
+    const csi = row.csi.name || row.csi.field
+      ? `<code>${esc(row.csi.name ?? 'none')}</code> <span class="exports-note">field</span> <code>${esc(row.csi.field ?? 'none')}</code>`
+      : '<span class="exports-note">none</span>';
+    return `<tr><td>${esc(TERM_KIND[row.kind] || row.kind)} <code>${esc(where)}</code></td>
+      <td>${iri(row.studio_term)}</td>
+      <td>${iri(row.r2rml.exported_term)}<div>${termPill(row.r2rml)}</div></td>
+      <td>${csi}<div>${termPill(row.csi)}</div></td></tr>`;
+  }
+
+  function termsSection(data) {
+    const parity = data.term_parity;
+    if (!parity) return '';
+    const head = '<h4>Ontology terms: selected in the Studio and exported</h4>';
+    if (parity.status === 'unavailable') {
+      return `<section class="exports-class">${head}<div class="exports-note">${esc(reasonText(parity.reason))}</div></section>`;
+    }
+    const unverified = parity.status === 'not_comparable'
+      ? `<div class="exports-note" role="note">Not compared: ${esc(sentence(reasonText(parity.reason || 'an export is not verified')))}
+        The Studio terms below are unverified against the exports.</div>` : '';
+    const rows = parity.rows.length
+      ? `<table class="exports-table exports-terms"><thead><tr>
+          <th scope="col">Mapping element</th><th scope="col">Selected in the Studio</th>
+          <th scope="col">Exported in R2RML</th><th scope="col">CSI name and stored field</th>
+        </tr></thead><tbody>${parity.rows.map(termRow).join('')}</tbody></table>`
+      : '<div class="exports-note">The saved mapping has no tables or relationships.</div>';
+    return `<section class="exports-class" aria-label="Ontology term comparison">${head}${unverified}
+      <div class="exports-note">R2RML writes <code>${esc(parity.concept_base || 'its concept base')}</code> plus the
+        mapping's names, not the terms selected in the Studio. CSI carries names, not IRIs, so it is shown and never compared.</div>
+      ${rows}</section>`;
+  }
+
   function mappingTab(data) {
     const notes = data.r2rml.structure?.notes || [];
     const problems = ['csi', 'r2rml'].flatMap(kind => data[kind].reasons.map(
@@ -180,7 +243,7 @@
       ? `<section class="exports-class"><h4>What R2RML leaves out</h4>${notes.map(
         n => `<div class="exports-note"><code>${esc(n)}</code></div>`).join('')}</section>`
       : '';
-    return `${problems.join('')}${body}${noted}`;
+    return `${problems.join('')}${termsSection(data)}${body}${noted}`;
   }
 
   function rawTab(data, kind) {

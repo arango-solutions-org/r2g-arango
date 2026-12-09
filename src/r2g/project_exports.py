@@ -19,15 +19,15 @@ from pydantic import ValidationError
 
 from r2g import __version__, control_plane
 from r2g.catalog import Catalog, CatalogManager, Project, validate_project_name
-from r2g.config import ConfigManager
-from r2g.csi import validate_csi
+from r2g.config import AmbiguousEdgeEndError, ConfigManager, edge_end_mapping
+from r2g.csi import is_entity_collection, validate_csi
 from r2g.curated_labels import load_curated_labels
 from r2g.expressions import extract_bind_references
 from r2g.governed import _write_atomically
 from r2g.log import get_logger
 from r2g.r2rml import R2RMLError, summarize_r2rml
 from r2g.security import ENC_PREFIX, SECRET_ENV, SECRET_FILENAME
-from r2g.types import FieldExpression, MappingConfig, Schema
+from r2g.types import CollectionMapping, EdgeDefinition, FieldExpression, MappingConfig, Schema
 
 #: export kind -> (its file, its receipt), fixed names in the project's directory.
 ARTIFACTS = {
@@ -240,6 +240,7 @@ def read_project_exports(catalog: CatalogManager, project: Project) -> dict[str,
                           for f in ("mapping_sha256", "schema_sha256"))
         same_labels = (csi["receipt"]["options"].get("curated_labels_sha256")
                        == r2rml["receipt"]["options"].get("curated_labels_sha256"))
+    comparison = _compare(csi, r2rml, same_inputs, same_labels)
     return {
         "project": project.name,
         "state": _overall_state(csi["status"], r2rml["status"], same_inputs, same_labels),
@@ -248,7 +249,8 @@ def read_project_exports(catalog: CatalogManager, project: Project) -> dict[str,
         "current": current,
         "csi": csi,
         "r2rml": r2rml,
-        "comparison": _compare(csi, r2rml, same_inputs, same_labels),
+        "comparison": comparison,
+        "term_parity": _term_parity(catalog, project, csi, r2rml, comparison),
     }
 
 
@@ -456,6 +458,163 @@ def _compare(csi: dict[str, Any], r2rml: dict[str, Any], same_inputs: bool | Non
                     "r2rml_only": sorted(r2rml_classes.keys() - csi_classes.keys())},
         "properties": properties,
     }
+
+
+def _term_parity(catalog: CatalogManager, project: Project, csi: dict[str, Any],
+                 r2rml: dict[str, Any], comparison: dict[str, Any]) -> dict[str, Any]:
+    """The ontology terms saved in the Studio beside what each export carries (#54 G1).
+
+    Rows are paired by physical identity only: a collection by its source table (R2RML
+    logical table) and target collection (CSI entity), a column by its name (R2RML
+    ``rr:column``) and stored field (CSI property field), a relationship by its join
+    columns (R2RML join conditions) and edge collection (CSI relationship). A pairing that
+    finds no candidate, or more than one, is reported, never guessed. Only R2RML carries
+    IRIs; a CSI name is shown beside the Studio IRI and never compared with it. Exports
+    :func:`_compare` cannot compare, or that are not current, are not compared here either:
+    their Studio terms are listed, unverified, with the same reason."""
+    out: dict[str, Any] = {"status": "unavailable", "reason": None, "concept_base": None,
+                           "rows": []}
+    path = Path(project.mapping_config_path)
+    if not path.is_absolute():
+        return {**out, "reason": "mapping_unreadable"}
+    try:
+        config, mapping_sha256 = _read_mapping(path)
+    except ProjectExportError:
+        logger.warning("export_terms_mapping_unreadable", project=project.name)
+        return {**out, "reason": "mapping_unreadable"}
+    reason = comparison["reason"] if comparison["status"] != "comparable" else next(
+        (r for entry in (csi, r2rml) for r in entry["reasons"]), None)
+    schema = None
+    if reason is None:
+        if mapping_sha256 != r2rml["receipt"]["mapping_sha256"]:
+            reason = "mapping_changed"  # saved after the receipts were checked
+        else:
+            snapshot = catalog.get_latest_snapshot(project.source_name)
+            schema = snapshot.schema_data if snapshot else None
+            if schema is None or _schema_sha256(schema) != r2rml["receipt"]["schema_sha256"]:
+                reason = "schema_changed"
+    if reason is not None or schema is None:
+        unverified = {"status": "not_comparable", "reason": None}
+        return {**out, "status": "not_comparable", "reason": reason, "rows": [
+            {**row, "r2rml": {**unverified, "exported_term": None, "table": None},
+             "csi": {**unverified, "name": None, "field": None}}
+            for row, _ in _studio_rows(config)]}
+    return {**out, "status": "comparable",
+            "concept_base": r2rml["receipt"]["options"].get("concept_base"),
+            "rows": _paired_rows(config, schema, csi["structure"], r2rml["structure"])}
+
+
+def _studio_rows(config: MappingConfig) -> list[tuple[dict[str, Any], Any]]:
+    """Each row the saved mapping implies, with the mapping it came from: an entity
+    collection, each column it selected a term for, and each relationship."""
+    rows: list[tuple[dict[str, Any], Any]] = []
+    for cm in config.collections.values():
+        if not is_entity_collection(cm):
+            continue
+        base = {"collection": cm.target_collection, "source_table": cm.source_table,
+                "column": None, "edge_collection": None}
+        rows.append(({**base, "kind": "class", "studio_term": cm.term}, cm))
+        rows.extend(({**base, "kind": "property", "column": column, "studio_term": term}, cm)
+                    for column, term in sorted(cm.field_terms.items()))
+    rows.extend(({"kind": "relationship", "collection": None, "source_table": edge.from_collection,
+                  "column": None, "edge_collection": edge.edge_collection,
+                  "studio_term": edge.term}, edge) for edge in config.edges)
+    return rows
+
+
+def _one(found: list[Any]) -> tuple[Any, str | None]:
+    """The single candidate, else why there is none to use."""
+    if len(found) == 1:
+        return found[0], None
+    return None, "unpaired" if not found else "ambiguous_alignment"
+
+
+def _paired_rows(config: MappingConfig, schema: Schema, csi: dict[str, Any],
+                 r2rml: dict[str, Any]) -> list[dict[str, Any]]:
+    def r2rml_table(cm: CollectionMapping) -> tuple[Any, str | None]:
+        # The logical table is written schema-qualified (r2rml.mapping_to_r2rml).
+        table = schema.tables.get(cm.source_table)
+        name = table.qualified_name() if table else cm.source_table
+        return _one([t for t in r2rml["tables"] if t["table"] == name])
+
+    rows: list[tuple[dict[str, Any], Any]] = []
+    for row, owner in _studio_rows(config):
+        if row["kind"] == "property":
+            continue
+        rows.append((row, owner))
+        # A class is followed by its columns: those the Studio selected a term for and those
+        # the export writes, so an exported column without a term still gets a row.
+        if row["kind"] == "class":
+            table, _ = r2rml_table(owner)
+            exported = {c["column"] for c in table["columns"]} if table else set()
+            rows.extend(({**row, "kind": "property", "column": column,
+                          "studio_term": owner.field_terms.get(column)}, owner)
+                        for column in sorted(exported | set(owner.field_terms)))
+    out = []
+    for row, owner in rows:
+        if row["kind"] == "relationship":
+            exported, r2rml_reason, table_name, name, field, csi_reason = _relationship_sides(
+                config, owner, r2rml_table, csi)
+        else:
+            exported, r2rml_reason, table_name, name, field, csi_reason = _collection_sides(
+                row, owner, r2rml_table, csi)
+        studio = row["studio_term"]
+        if studio is None:
+            r2rml_status = csi_status = "missing_studio_term"
+        else:
+            r2rml_status = ("not_comparable" if r2rml_reason == "ambiguous_alignment"
+                            else "missing_export_term" if exported is None
+                            else "match" if studio == exported else "mismatch")
+            csi_status = "not_comparable_for_csi" if csi_reason is None else "not_comparable"
+        out.append({**row,
+                    "r2rml": {"status": r2rml_status, "reason": r2rml_reason,
+                              "exported_term": exported, "table": table_name},
+                    "csi": {"status": csi_status, "reason": csi_reason, "name": name,
+                            "field": field}})
+    return out
+
+
+def _collection_sides(row: dict[str, Any], cm: CollectionMapping, r2rml_table: Any,
+                      csi: dict[str, Any]) -> tuple[Any, ...]:
+    """(exported IRI, its reason, R2RML table, CSI name, CSI field, CSI reason) for a class
+    or property row."""
+    table, r2rml_reason = r2rml_table(cm)
+    entity, csi_reason = _one([e for e in csi["entities"] if e["collection"] == cm.target_collection])
+    if row["kind"] == "class":
+        return (table["class"] if table else None, r2rml_reason, table and table["table"],
+                entity and entity["name"], None, csi_reason)
+    exported = None
+    if table is not None:
+        column, r2rml_reason = _one([c for c in table["columns"] if c["column"] == row["column"]])
+        exported = column["predicate"] if column else None
+    stored = cm.field_mappings.get(row["column"], row["column"])
+    name = None
+    if entity is not None:
+        prop, csi_reason = _one([p for p in entity["properties"] if p["field"] == stored])
+        name = prop["name"] if prop else None
+    return exported, r2rml_reason, table and table["table"], name, stored, csi_reason
+
+
+def _relationship_sides(config: MappingConfig, edge: EdgeDefinition, r2rml_table: Any,
+                        csi: dict[str, Any]) -> tuple[Any, ...]:
+    """(exported predicate, its reason, R2RML table, CSI type, edge collection, CSI reason)."""
+    found, csi_reason = _one([r for r in csi["relationships"]
+                              if r["edge_collection"] == edge.edge_collection])
+    name = found["type"] if found else None
+    try:
+        ends = [edge_end_mapping(config, edge, end) for end in ("from", "to")]
+    except AmbiguousEdgeEndError:
+        return None, "ambiguous_alignment", None, name, edge.edge_collection, csi_reason
+    if ends[0] is None or ends[1] is None:
+        return None, "unpaired", None, name, edge.edge_collection, csi_reason
+    (source, source_reason), (target, target_reason) = r2rml_table(ends[0]), r2rml_table(ends[1])
+    if source is None or target is None:
+        return None, source_reason or target_reason, None, name, edge.edge_collection, csi_reason
+    on = [{"child": c, "parent": p} for c, p in zip(edge.from_fields, edge.to_fields)]
+    join, reason = _one([j for j in source["joins"]
+                         if j["parent"] == target["subject"] and j["conditions"] == on])
+    return (join["predicate"] if join else None, reason, source["table"], name,
+            edge.edge_collection, csi_reason)
 
 
 def _max_export_bytes() -> int:
