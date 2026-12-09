@@ -365,6 +365,7 @@ class SnowflakeStreamListener:
             handler.writer.db, collections_by_object,
             mapping_sha256=r2rml.sha256 if r2rml is not None else None,
             hashed=self.hashed, written_by=WRITTEN_BY, log_prefix=LOG_PREFIX,
+            grant_on_resync=frozenset(),  # Snowflake capture only keeps the hash (#144)
         )
 
         self.targets: list[StreamTarget] = []

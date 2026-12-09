@@ -776,6 +776,21 @@ class TestMappingProvenance:
         assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
         assert lst.recorder.not_granted == {"Account", "Case", "caseOf"}
 
+    def test_a_resync_does_not_grant_a_hash_either(self, schema, mapping, writer, tmp_path):
+        # Unlike Delta Lake capture (r2g-arango#193): Snowflake capture only keeps.
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = self._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB(self._stamps())
+        lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref)
+        lst.poll_once()
+        resynced = {t.stream_name: StreamWatermark(datetime(2026, 11, 14, 13, tzinfo=timezone.utc),
+                                                   "stream", resynced=True)
+                    for t in lst.targets}
+        lst.recorder.record(lst.targets, resynced)
+        assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
+        assert lst.recorder.granted == frozenset()
+
     def test_another_hash_is_removed_before_any_stream_is_read(
         self, schema, mapping, writer, tmp_path,
     ):

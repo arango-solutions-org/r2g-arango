@@ -833,7 +833,8 @@ no mapped property is replaced by a computed value or converted by `type_overrid
 is built from the primary key, and each foreign-key edge matches one reference in the file with
 exactly its join columns. If they disagree, the run stops and names each difference.
 
-**Change capture keeps the fingerprint; it never grants it.** Before the first stream is read, a
+**Change capture keeps the fingerprint; Snowflake capture never grants it.** (Delta Lake capture
+grants it to a collection a resync replaces whole; see Delta Lake CDC below.) Before the first stream is read, a
 collection keeps `mapping_sha256` only if the file covers every write into it **and** its
 `_cdf_ingest` record already carries that same fingerprint, which `r2g stream --r2rml` writes after
 a bulk load it checked. Each cycle then writes the fingerprint on those collections' records. Every
@@ -926,8 +927,18 @@ with "CDC cycle incomplete", after applying the others. `--temporal` and `last_w
 refused.
 
 `--r2rml` checks the run against the file and keeps a fingerprint a checked load left, as for
-Snowflake. Change capture never grants one, and no load reads a Delta table yet, so a Delta copy
-keeps a fingerprint only where a checked load of the same mapping from another source left it.
+Snowflake. No r2g load reads a Delta table, so Delta capture also **grants** the fingerprint, which
+Snowflake capture never does. A checked bulk load replaces each collection whole
+(`--drop-collections`); a resync of the only table writing a collection does the same, since it
+rewrites every current row through the checked mapping and deletes every other document there. So
+a collection gets the fingerprint when the one table writing it is resynced from a snapshot, as
+each table is on its first sync. A collection another table also writes, and the shared `nodes`
+and `edges` of the LPG layout, never get it from change capture: a resync cannot remove what
+another writer left there. Start a Delta copy with `--r2rml` from its first run. A copy first
+synced without it gets the fingerprint only when a table is resynced again: when its history is
+lost, it is recreated, its cursor is ahead of it, or its state document is removed from
+`_r2g_cdc_streams`. A record another writer later replaces without the fingerprint is not given it
+back until the table writing it is resynced again.
 
 ### Kafka CDC
 
