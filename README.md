@@ -1,8 +1,8 @@
 # r2g — Relational-to-Graph for ArangoDB
 
 
-[![CI](https://github.com/ArthurKeen/r2g-arango/actions/workflows/ci.yml/badge.svg)](https://github.com/ArthurKeen/r2g-arango/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/arango-solutions-org/r2g-arango/actions/workflows/ci.yml/badge.svg)](https://github.com/arango-solutions-org/r2g-arango/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/arango-solutions-org/r2g-arango/blob/main/LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 
 > **Purpose.** This repository is a working reference application for
@@ -19,7 +19,7 @@
 > query engine reaches your data where it lives — across PostgreSQL, ClickHouse,
 > and ArangoDB, joined on declared cross-source keys — with no data movement.
 
-![R2G Mapping Studio showing relational source fields mapped to a target graph model](docs/assets/r2g-mapping-studio.png)
+![R2G Mapping Studio showing relational source fields mapped to a target graph model](https://raw.githubusercontent.com/arango-solutions-org/r2g-arango/main/docs/assets/r2g-mapping-studio.jpg)
 
 *The Mapping Studio: source tables on the left, the target graph model on the right, and a line for each mapping between them.*
 
@@ -45,7 +45,7 @@ data where it lives — see [Federation](#federation-query-your-data-where-it-li
 > Dockerized integration); its operational envelope is still single-node with
 > no scale/HA guarantees — tracked in [Known limitations](#known-limitations).
 
-See [`docs/PRD.md`](docs/PRD.md) for the full product requirements document
+See [`docs/PRD.md`](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) for the full product requirements document
 and roadmap.
 
 ## Concepts
@@ -307,7 +307,7 @@ pip   install 'r2g-arango[all]'                     # kitchen sink
 ### Contributors — editable install
 
 ```bash
-git clone https://github.com/ArthurKeen/r2g-arango
+git clone https://github.com/arango-solutions-org/r2g-arango
 cd r2g-arango
 pip install -e ".[all,test,dev]"   # all extras + pytest + ruff
 ruff check src/ tests/
@@ -400,7 +400,7 @@ bundled live demo and role/setup instructions are in
 `examples/snowflake_customer_360/README.md`.
 
 For a governed handoff built from a curated OWL/Turtle physical mapping, follow
-the [curated ontology approval-bundle workflow](docs/CURATED-ONTOLOGY-BUNDLES.md).
+the [curated ontology approval-bundle workflow](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/CURATED-ONTOLOGY-BUNDLES.md).
 It pins one source snapshot and registered ArangoDB target, reconciles the
 ontology before project creation. The secret-free package for IT to inspect
 and approve before extraction or import is designed there but not built yet
@@ -713,7 +713,7 @@ Run `r2g --version` to print the installed version, and `r2g --install-completio
 
 ## Mapping configuration
 
-The YAML mapping config controls how PostgreSQL tables map to ArangoDB collections. See [`examples/sample_mapping.yaml`](examples/sample_mapping.yaml) for a commented example.
+The YAML mapping config controls how PostgreSQL tables map to ArangoDB collections. See [`examples/sample_mapping.yaml`](https://github.com/arango-solutions-org/r2g-arango/blob/main/examples/sample_mapping.yaml) for a commented example.
 
 Key sections:
 
@@ -971,7 +971,7 @@ Use `--offset-reset earliest` or `latest` to control where a new consumer group 
 r2g is a reference application (see the Status note near the top): well-tested, but not held to a production operational bar. The following constraints apply:
 
 - **Supported sources: PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, ClickHouse, and CSV directories** (Kafka is supported for streaming sync via `kafka-start` and introspection in the catalog). Schema introspection, FK inference (with value-overlap sampling on PostgreSQL, MySQL, SQL Server, and CSV), dump export (`r2g source dump`), and streaming into ArangoDB (`r2g stream --source …`) work across these backends through a common `SourceConnector` / `SourceSession` abstraction. MySQL is gated on the optional `r2g-arango[mysql]` extra (pure-Python `pymysql`, also covers MariaDB); SQL Server on `r2g-arango[sqlserver]` (pure-Python `pymssql`); Snowflake on `r2g-arango[snowflake]`; ClickHouse on `r2g-arango[clickhouse]` (pure-Python `clickhouse-connect`). PostgreSQL, MySQL, and SQL Server are verified end-to-end against live servers in the integration suite; Snowflake password/key-pair snapshot, reviewed-key overlay, mapping, dump, and streaming paths are field-validated against the live Customer 360 demo. No SQLite or Oracle support yet.
-- **External data catalog discovery (Phase 8a):** connect to an [OpenMetadata](https://open-metadata.org) catalog (`r2g-arango[openmetadata]`) to browse its database/schema/Kafka assets and import a selection as an r2g source — see `r2g catalog`. Distinct from r2g's internal catalog; read-only; credentials stay with the user (the catalog supplies host/db, not secrets). AWS Glue and Atlan are planned next (see [docs/PRD.md](docs/PRD.md) Phase 8).
+- **External data catalog discovery (Phase 8a):** connect to an [OpenMetadata](https://open-metadata.org) catalog (`r2g-arango[openmetadata]`) to browse its database/schema/Kafka assets and import a selection as an r2g source — see `r2g catalog`. Distinct from r2g's internal catalog; read-only; credentials stay with the user (the catalog supplies host/db, not secrets). AWS Glue and Atlan are planned next (see [docs/PRD.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) Phase 8).
 - **Ontology derivation (Phase 10):** an *optional* way to **propose** a richer target graph from the introspected schema — the engine proposes, the deterministic pipeline disposes. Two engines: an **LLM engine** (`r2g-arango[llm]`; OpenAI, Anthropic/Claude, or any OpenAI-compatible/local endpoint like Ollama, vLLM, LM Studio), and a **deterministic engine** (`r2g-arango[ontology]`) that runs the shared [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer) — the introspection core originally extracted from r2g — to derive a conceptual model (semantic collection names, join-table detection, foreign-key relationships, confidence/provenance) **offline, from structure alone** (no rows, no network); add `--refine` to LLM-improve it. The LLM path is metadata-only (no row data; Phase-9 Restricted/PII columns redacted to name-only and never sampled), prompt-injection-hardened; opt-in `--sample`/`--ground` add non-sensitive example values and Phase-11 denormalization findings. Both engines' proposals are validated/repaired against the real schema so a proposal can never load a hallucinated table or column, flowing through the **same** `validate_config` → mapper-review → loader path as Auto-Map (still the default); nothing is applied without explicit confirmation. Use it from the CLI (`r2g ontology suggest --engine {llm,rsa}`) or the **Mapping Studio**: a "Suggest model (AI)" action (Actions menu / canvas right-click / `m`) opens a floating review panel — pick the engine, accept or reject each suggestion per item, then apply the selection as an editable draft to review and Save.
 - **Data validation is opt-in** -- orphaned foreign key references (FK values pointing to non-existent PKs) will produce edges to vertices that don't exist in ArangoDB. Use `validate-data` before import to catch these, but it is not enforced automatically.
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
@@ -1001,7 +1001,7 @@ pytest tests/ -v
 
 ## Roadmap
 
-Phases 1 through 4 are implemented. See [`docs/PRD.md`](docs/PRD.md) for the full phased roadmap:
+Phases 1 through 4 are implemented. See [`docs/PRD.md`](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) for the full phased roadmap:
 
 - **Phase 1** -- Table dump file processing (MVP): schema ingestion, JSONL transforms, CSV-direct import, visualizer -- **complete**
 - **Phase 2** -- Direct PostgreSQL streaming (server-side cursors, HTTP API bulk import, REPEATABLE READ snapshots) -- **complete**
@@ -1016,23 +1016,23 @@ Phases 1 through 4 are implemented. See [`docs/PRD.md`](docs/PRD.md) for the ful
 ## Contributing
 
 Contributions are welcome. Before opening a pull request please read
-[CONTRIBUTING.md](CONTRIBUTING.md) and the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+[CONTRIBUTING.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/CONTRIBUTING.md) and the
+[Code of Conduct](https://github.com/arango-solutions-org/r2g-arango/blob/main/CODE_OF_CONDUCT.md).
 
 Bug reports and feature requests go to the
-[issue tracker](https://github.com/ArthurKeen/r2g-arango/issues). Use the
+[issue tracker](https://github.com/arango-solutions-org/r2g-arango/issues). Use the
 provided templates so reports include the context needed to reproduce.
 
 ## Security
 
 Please do **not** report security vulnerabilities through public issues.
-See [SECURITY.md](SECURITY.md) for the responsible disclosure process.
+See [SECURITY.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/SECURITY.md) for the responsible disclosure process.
 
 ### Hardening the Studio UI and MCP server
 
 The Studio UI and MCP servers are built for frictionless local use: bound to
 loopback they need no token. When exposing either on a shared host, set these
-environment variables (see [.env.example](.env.example)):
+environment variables (see [.env.example](https://github.com/arango-solutions-org/r2g-arango/blob/main/.env.example)):
 
 | Variable | Effect |
 |---|---|
@@ -1048,9 +1048,9 @@ token; only the network-exposed SSE transport is gated.
 
 ## License
 
-`r2g` is licensed under the [Apache License, Version 2.0](LICENSE).
-Third-party dependency notices are in [NOTICE](NOTICE).
+`r2g` is licensed under the [Apache License, Version 2.0](https://github.com/arango-solutions-org/r2g-arango/blob/main/LICENSE).
+Third-party dependency notices are in [NOTICE](https://github.com/arango-solutions-org/r2g-arango/blob/main/NOTICE).
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes.
+See [CHANGELOG.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/CHANGELOG.md) for release notes.

@@ -56,6 +56,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a primary key is resyncable, since its documents are keyed by those fields. Delta Lake
   capture passes it; Snowflake capture does not, and refuses such a table as before.
 
+### Fixed
+
+- **The README's Mapping Studio screenshot loads on PyPI (#195).** `README.md` is the package
+  description; its image used a path inside the repo, which PyPI leaves as written, so the project
+  page showed no picture. The image now uses an absolute `raw.githubusercontent.com` address on
+  `main`, the file is named `.jpg` to match its JPEG bytes, and the README's in-repo file links and
+  the package's Homepage/Repository/Issues/Changelog/Documentation URLs name
+  `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
+  image or in-repo file link in `README.md`.
+
+
 ## [0.19.2] — 2026-12-07
 
 ### Fixed

@@ -1210,3 +1210,88 @@ def test_an_entry_for_a_document_that_is_gone_is_reported(
     baseline.write_text(json.dumps({"docs/moved.md": {DRAWN: 1}}), encoding="utf-8")
     with pytest.raises(AssertionError, match=r'"docs/moved\.md": "drawn" says 1.*remove it'):
         test_the_baseline_records_only_what_is_still_there()
+
+# -- README as the PyPI package description ----------------------------------------
+#
+# ``readme = "README.md"`` in ``pyproject.toml``: PyPI shows this file on the project
+# page. A relative image or in-repo file link works on GitHub and leads nowhere there.
+
+
+_REPO_FILE_LINK = re.compile(
+    r'(?<!!)\[[^\]]+\]\((?P<target>[^)\s]+)(?:\s+"[^"]*")?\)'
+)
+_PACKAGE_OWNER = "arango-solutions-org/r2g-arango"
+_RAW_IMAGE_PREFIX = f"https://raw.githubusercontent.com/{_PACKAGE_OWNER}/main/"
+_BLOB_LINK_PREFIX = f"https://github.com/{_PACKAGE_OWNER}/blob/main/"
+
+
+def _readme_markdown_targets(kind: str) -> list[tuple[int, str]]:
+    """``(line, target)`` for images (``kind="image"``) or links (``kind="link"``)."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    out: list[tuple[int, str]] = []
+    for i, line in enumerate(text.splitlines(), start=1):
+        # Skip fenced examples: a relative path shown as code is not a live link.
+        if line.lstrip().startswith("```"):
+            continue
+        if kind == "image":
+            for match in IMAGE.finditer(line):
+                out.append((i, match.group("target")))
+            for match in HTML_IMAGE.finditer(line):
+                out.append((i, match.group("target")))
+        else:
+            for match in _REPO_FILE_LINK.finditer(line):
+                out.append((i, match.group("target")))
+    return out
+
+
+def _is_fetched(target: str) -> bool:
+    return bool(REMOTE.match(target))
+
+
+def test_readme_images_are_absolute_for_pypi() -> None:
+    """A relative image in README.md is invisible on the PyPI project page (#195)."""
+    relative = [
+        (line, target)
+        for line, target in _readme_markdown_targets("image")
+        if not _is_fetched(target)
+    ]
+    assert relative == [], (
+        "README.md is the package description: give each image an absolute URL "
+        f"(for a file in this repo, {_RAW_IMAGE_PREFIX}<path>). Relative: "
+        + ", ".join(f"line {n}: {t}" for n, t in relative)
+    )
+
+
+def test_readme_repo_file_links_are_absolute_for_pypi() -> None:
+    """A relative link to a repo file in README.md goes nowhere on PyPI (#195)."""
+    relative = [
+        (line, target)
+        for line, target in _readme_markdown_targets("link")
+        if not _is_fetched(target) and not target.startswith("#") and not target.lower().startswith("mailto:")
+    ]
+    assert relative == [], (
+        "README.md is the package description: link repo files with "
+        f"{_BLOB_LINK_PREFIX}<path>. Relative: "
+        + ", ".join(f"line {n}: {t}" for n, t in relative)
+    )
+
+
+def test_readme_mapping_studio_image_matches_its_bytes() -> None:
+    """The Mapping Studio screenshot is JPEG data; its name must say so (#195)."""
+    images = [t for _, t in _readme_markdown_targets("image") if "r2g-mapping-studio" in t]
+    assert len(images) == 1, images
+    target = images[0]
+    assert target.startswith(_RAW_IMAGE_PREFIX), target
+    rel = target[len(_RAW_IMAGE_PREFIX) :]
+    path = ROOT / rel
+    assert path.is_file(), f"README image URL path missing in the repo: {rel}"
+    assert path.suffix.lower() == ".jpg", f"expected .jpg, got {path.suffix}"
+    assert path.read_bytes()[:3] == b"\xff\xd8\xff", f"{rel} is not JPEG data"
+
+
+def test_package_urls_name_the_org_repo() -> None:
+    """PyPI Homepage/Issues must not send readers to the ArthurKeen mirror (#195)."""
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'Homepage = "https://github.com/{_PACKAGE_OWNER}"' in text
+    assert f'Issues = "https://github.com/{_PACKAGE_OWNER}/issues"' in text
+    assert "ArthurKeen/r2g-arango" not in text

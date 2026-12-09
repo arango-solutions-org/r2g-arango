@@ -167,11 +167,11 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ArthurKeen/r2g-arango"
-Repository = "https://github.com/ArthurKeen/r2g-arango"
-Issues = "https://github.com/ArthurKeen/r2g-arango/issues"
-Changelog = "https://github.com/ArthurKeen/r2g-arango/blob/main/CHANGELOG.md"
-Documentation = "https://github.com/ArthurKeen/r2g-arango/tree/main/docs"
+Homepage = "https://github.com/arango-solutions-org/r2g-arango"
+Repository = "https://github.com/arango-solutions-org/r2g-arango"
+Issues = "https://github.com/arango-solutions-org/r2g-arango/issues"
+Changelog = "https://github.com/arango-solutions-org/r2g-arango/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/arango-solutions-org/r2g-arango/tree/main/docs"
 
 [project.scripts]
 r2g = "r2g.main:app"
