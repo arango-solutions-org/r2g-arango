@@ -39,9 +39,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every write, overwrite, property change and VACUUM keeps and only a drop-and-create changes.
 - **Studio-to-export ontology term comparison in Mapping Studio (#54, PRD P14.20).** The exported
   mapping viewer now displays the ontology terms selected in the saved MappingConfig alongside the
-  actual exported R2RML IRIs, identifies matches and mismatches, and reports missing or
-  non-comparable values. CSI conceptual names are displayed as structural information rather than
-  treated as ontology IRIs. Stale or unverified exports are not presented as confirmed comparisons.
+  actual exported R2RML IRIs, identifies matches and differences, and reports missing or
+  non-comparable values. Terms saved on a table mapped as an edge collection are listed too, marked
+  as carried by no export element (`exported_as_relationship`). CSI conceptual names are displayed
+  as structural information rather than treated as ontology IRIs. R2RML is compared whenever its
+  own export is current and verified, even with no CSI export; a missing, stale or differently
+  labelled CSI export only hides the CSI names. Stale or unverified exports are not presented as
+  confirmed comparisons. `term_parity.reason` and `term_parity.csi_names.reason` are always
+  machine-readable codes (`export_missing`, `export_unverified`, `mapping_changed`,
+  `schema_changed`, `mapping_unreadable`, `different_curated_labels`), worded by the viewer.
 
 ### Changed
 
@@ -69,6 +75,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`why_not_resyncable` takes the mapping's selected identity (#145).** With `key_fields`, a table
   without a primary key is resyncable, since its documents are keyed by those fields. Delta Lake
   capture passes it; Snowflake capture does not, and refuses such a table as before.
+
+### Fixed
+
+- **The README's Mapping Studio screenshot loads on PyPI (#195).** `README.md` is the package
+  description; its image used a path inside the repo, which PyPI leaves as written, so the project
+  page showed no picture. The image now uses an absolute `raw.githubusercontent.com` address on
+  `main`, the file is named `.jpg` to match its JPEG bytes, and the README's in-repo file links and
+  the package's Homepage/Repository/Issues/Changelog/Documentation URLs name
+  `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
+  image or in-repo file link in `README.md`.
+
 
 ## [0.19.2] — 2026-12-07
 
@@ -2007,31 +2024,31 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.2...HEAD
-[0.19.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...v0.19.2
-[0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
-[0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
-[0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
-[0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
-[0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
-[0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
-[0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
-[0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
-[0.12.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...v0.12.0
-[0.11.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.0...v0.11.1
-[0.11.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.10.0...v0.11.0
-[0.10.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.9.0...v0.10.0
-[0.9.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.2...v0.9.0
-[0.8.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.1...v0.8.2
-[0.8.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.0...v0.8.1
-[0.8.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.6.1...v0.7.0
-[0.6.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.6.0...v0.6.1
-[0.6.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.3...v0.5.0
-[0.4.3]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.2...v0.4.3
-[0.4.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.1...v0.4.2
-[0.4.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ArthurKeen/r2g-arango/releases/tag/v0.2.0
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.1...v0.19.2
+[0.19.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.11.1...v0.12.0
+[0.11.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.3...v0.5.0
+[0.4.3]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/arango-solutions-org/r2g-arango/releases/tag/v0.2.0

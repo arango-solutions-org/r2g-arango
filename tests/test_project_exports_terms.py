@@ -1,9 +1,11 @@
-"""#54 G1: the ontology terms saved in the Studio beside what the exports carry.
+"""#54 term comparison: the ontology terms saved in the Studio beside what the exports carry.
 
 The Studio saves a term per table, column and relationship (P14.8). R2RML carries IRIs, so
 its rows are compared; CSI carries names only, so its rows show the Studio IRI beside the
 CSI name and are never compared. Rows are paired by physical identity, never by name, and
-nothing is compared for exports the existing receipt checks do not vouch for.
+nothing is compared for an R2RML export the existing receipt checks do not vouch for. The
+R2RML side is compared on its own receipt; a missing or stale CSI export only hides the CSI
+names. Every ``reason`` is a code, and the viewer words it.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from fastapi.testclient import TestClient
 from r2g import project_exports
 from r2g.catalog import CatalogManager
 from r2g.config import ConfigManager
+from r2g.types import Column, Table
 
 # The catalog and Studio fixtures #54's own tests use, so both read the same project.
 shop, api = exports.shop, exports.api
@@ -116,6 +119,68 @@ class TestRelationships:
         _export_with(shop, edges=_edge(term=f"{BASE}placed"))
         assert _row(_parity(api), "relationship")["r2rml"]["status"] == "match"
 
+    def test_two_relationships_between_the_same_tables_each_pair_with_their_own_join(
+            self, shop, api):
+        schema = exports._shop_schema()
+        schema.tables["orders"].columns.append(Column(name="seller_id", data_type="integer"))
+        shop.create_snapshot("src", schema)
+        _export_with(shop, edges=[
+            *_edge(term=PLACED),
+            *_edge(edge_collection="sold", from_field="seller_id", term=f"{BASE}sold")])
+        rows = {r["edge_collection"]: r for r in _parity(api)["rows"]
+                if r["kind"] == "relationship"}
+        assert set(rows) == {"placed", "sold"}
+        assert (rows["placed"]["studio_term"], rows["placed"]["r2rml"]) == (PLACED, {
+            "status": "mismatch", "reason": None, "exported_term": f"{BASE}placed",
+            "table": "orders"})
+        assert (rows["sold"]["studio_term"], rows["sold"]["r2rml"]) == (f"{BASE}sold", {
+            "status": "match", "reason": None, "exported_term": f"{BASE}sold",
+            "table": "orders"})
+
+
+class TestEdgeCollections:
+    """A table mapped as an edge collection is exported as a relationship, not a class; its
+    saved terms still get rows, marked as carried by no export element."""
+
+    LIKES, LIKER = "https://ex.org/likes", "https://ex.org/liker"
+
+    def _export_likes(self, catalog: CatalogManager) -> None:
+        schema = exports._shop_schema()
+        schema.tables["likes"] = Table(name="likes", primary_key=["user_id", "order_id"], columns=[
+            Column(name=c, data_type="integer") for c in ("user_id", "order_id")])
+        catalog.create_snapshot("src", schema)
+        _export_with(catalog, collections={
+            **_collections(),
+            "likes": {"source_table": "likes", "target_collection": "likes",
+                      "collection_type": "edge", "term": self.LIKES,
+                      "field_terms": {"user_id": self.LIKER}}})
+
+    def test_both_saved_iris_get_rows_that_no_export_carries(self, shop, api):
+        self._export_likes(shop)
+        parity = _parity(api)
+        assert parity["status"] == "comparable"
+        terms = {r["studio_term"]: r for r in parity["rows"] if r["studio_term"]}
+        assert {self.LIKES, self.LIKER} <= set(terms)
+        table, column = terms[self.LIKES], terms[self.LIKER]
+        assert (table["kind"], table["collection"], table["column"]) == (
+            "edge_collection", "likes", None)
+        assert (column["kind"], column["collection"], column["column"]) == (
+            "edge_column", "likes", "user_id")
+        for row in (table, column):
+            assert row["r2rml"] == {"status": "missing_export_term",
+                                    "reason": "exported_as_relationship",
+                                    "exported_term": None, "table": None}
+            assert row["csi"]["status"] == "not_comparable_for_csi"
+            assert row["csi"]["name"] is None
+        assert not [r for r in parity["rows"] if r["kind"] == "class" and r["collection"] == "likes"]
+
+    def test_unverified_exports_still_list_the_edge_terms(self, shop, api):
+        self._export_likes(shop)
+        (exports._files(shop) / project_exports.ARTIFACTS["r2rml"][1]).unlink()
+        parity = _parity(api)
+        assert parity["status"] == "not_comparable"
+        assert {self.LIKES, self.LIKER} <= {r["studio_term"] for r in parity["rows"]}
+
 
 class TestCSIIsShownNotCompared:
     def test_a_csi_name_sits_beside_the_studio_iri_and_is_never_an_iri(self, shop, api):
@@ -178,20 +243,12 @@ class TestOnlyVerifiedExportsAreCompared:
         assert parity["reason"] == "mapping_changed"
         assert _row(parity, "class", "users")["studio_term"] == PERSON
 
-    def test_exports_from_different_inputs_are_not_compared(self, shop, api):
-        assert exports._project("csi").exit_code == 0
-        _save(shop, collections=_collections(users={"term": PERSON}))
-        assert exports._project("r2rml").exit_code == 0
-        parity = _parity(api)
-        self._all_unverified(parity)
-        assert parity["reason"] == "the exports came from different inputs"
-
-    def test_an_export_without_its_receipt_is_not_compared(self, shop, api):
+    def test_an_r2rml_export_without_its_receipt_is_not_compared(self, shop, api):
         _export_with(shop, collections=_collections(users={"term": PERSON}))
         (exports._files(shop) / project_exports.ARTIFACTS["r2rml"][1]).unlink()
         parity = _parity(api)
         self._all_unverified(parity)
-        assert parity["reason"] == "an export is not verified"
+        assert parity["reason"] == "export_unverified"
 
     def test_a_schema_captured_after_the_export_is_not_compared(self, shop, api):
         _export_with(shop, collections=_collections(users={"term": PERSON}))
@@ -234,13 +291,70 @@ class TestOnlyVerifiedExportsAreCompared:
         exports._export_both()
         exports._mapping_path(shop).write_text("collections: [", encoding="utf-8")
         assert _parity(api) == {"status": "unavailable", "reason": "mapping_unreadable",
-                                "concept_base": None, "rows": []}
+                                "concept_base": None,
+                                "csi_names": {"status": "not_shown", "reason": None}, "rows": []}
 
     def test_no_exports_still_lists_the_studio_terms(self, shop, api):
         _save(shop, collections=_collections(users={"term": PERSON}))
         parity = _parity(api)
         self._all_unverified(parity)
+        assert parity["reason"] == "export_missing"
         assert _row(parity, "class", "users")["studio_term"] == PERSON
+
+    def test_a_missing_r2rml_export_is_named_even_when_csi_is_current(self, shop, api):
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project("csi").exit_code == 0
+        parity = _parity(api)
+        self._all_unverified(parity)
+        assert parity["reason"] == "export_missing"
+
+
+class TestR2RMLIsComparedWithoutCSI:
+    """R2RML is compared on its own receipt; CSI only decides whether its names are shown."""
+
+    def _csi_hidden(self, parity: dict[str, Any], reason: str, exported: str = "User") -> None:
+        assert parity["status"] == "comparable" and parity["reason"] is None
+        assert parity["csi_names"] == {"status": "not_shown", "reason": reason}
+        users = _row(parity, "class", "users")
+        assert users["r2rml"] == {"status": "mismatch", "reason": None,
+                                  "exported_term": f"{BASE}{exported}", "table": "users"}
+        assert users["csi"] == {"status": "not_comparable", "reason": None,
+                                "name": None, "field": None}
+        assert _row(parity, "class", "orders")["csi"]["status"] == "missing_studio_term"
+
+    def test_a_missing_csi_export_still_compares_r2rml(self, shop, api):
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project("r2rml").exit_code == 0
+        self._csi_hidden(_parity(api), "export_missing")
+
+    def test_an_unverified_csi_export_still_compares_r2rml(self, shop, api):
+        _export_with(shop, collections=_collections(users={"term": PERSON}))
+        (exports._files(shop) / project_exports.ARTIFACTS["csi"][1]).unlink()
+        self._csi_hidden(_parity(api), "export_unverified")
+
+    def test_a_csi_export_from_different_inputs_hides_its_names_with_its_own_cause(
+            self, shop, api):
+        assert exports._project("csi").exit_code == 0
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project("r2rml").exit_code == 0
+        body = exports._read(api)
+        assert body["same_inputs"] is False
+        self._csi_hidden(body["term_parity"], "mapping_changed")
+
+    def test_different_curated_labels_hide_the_csi_names(self, shop, api, tmp_path):
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project(
+            "csi", "--curated-labels", exports._labels_file(tmp_path, "a", "Customer")).exit_code == 0
+        assert exports._project(
+            "r2rml", "--curated-labels", exports._labels_file(tmp_path, "b", "Client")).exit_code == 0
+        # R2RML writes the curated label it was given, and is compared as written.
+        self._csi_hidden(_parity(api), "different_curated_labels", exported="Client")
+
+    def test_both_current_shows_the_csi_names(self, shop, api):
+        _export_with(shop, collections=_collections(users={"term": PERSON}))
+        parity = _parity(api)
+        assert parity["csi_names"] == {"status": "shown", "reason": None}
+        assert _row(parity, "class", "users")["csi"]["name"] == "User"
 
 
 class TestTheReadStaysAsItWas:
@@ -284,18 +398,60 @@ class TestTheViewer:
         html = exports._rendered(exports._read(api))
         assert "Selected in the Studio" in html and "Exported in R2RML" in html
         assert f'<code title="{ORDER}">{ORDER}</code>' in html   # the full IRI, also as a tooltip
-        assert "✓</span> Match" in html and "✗</span> Mismatch" in html
+        assert "✓</span> Match" in html and "≠</span> Differs" in html
+        assert "Mismatch" not in html and 'malformed"><span aria-hidden="true">≠' not in html
         assert "No term selected" in html and "CSI has no IRI" in html
-        assert "<code>Order</code> <span class=\"exports-note\">field</span>" in html
-        assert "not the terms selected in the Studio" in html
+        assert "<code>Order</code><div>" in html   # a class shows its name, no stored field
+        assert "field</span> <code>none</code>" not in html
+        assert "<code>userId</code> <span class=\"exports-note\">field</span> <code>user_id</code>" in html
+        assert "not the terms selected in the Studio" in html and "differs by design" in html
+        assert "G1" not in html
 
     def test_unverified_exports_say_so_and_still_list_the_terms(self, shop, api):
         exports._export_both()
         _save(shop, collections=_collections(users={"term": PERSON}))
         html = exports._rendered(exports._read(api))
-        assert "Not compared: The mapping changed after this export." in html
+        assert "R2RML not compared." in html
+        assert html.count("The mapping changed after this export.") == 1   # each cause once
+        assert "CSI and R2RML: The mapping changed after this export." in html
         assert "unverified against the exports" in html and PERSON in html
-        assert "Mismatch" not in html and "✓</span> Match" not in html
+        assert "Differs" not in html and "✓</span> Match" not in html
+
+    def test_a_missing_r2rml_export_is_named_not_called_unverified(self, shop, api):
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project("csi").exit_code == 0
+        html = exports._rendered(exports._read(api))
+        assert "R2RML not compared. That export has not been made yet." in html
+        assert "did not pass its checks" not in html
+
+    def test_an_unverified_r2rml_export_says_so(self, shop, api):
+        _export_with(shop, collections=_collections(users={"term": PERSON}))
+        (exports._files(shop) / project_exports.ARTIFACTS["r2rml"][1]).unlink()
+        html = exports._rendered(exports._read(api))
+        assert "R2RML not compared. That export did not pass its checks, so it is not trusted." in html
+
+    def test_a_missing_csi_export_hides_only_the_csi_names(self, shop, api):
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project("r2rml").exit_code == 0
+        html = exports._rendered(exports._read(api))
+        assert "CSI names not shown. That export has not been made yet." in html
+        assert "R2RML not compared" not in html and "≠</span> Differs" in html
+
+    def test_different_curated_labels_are_named(self, shop, api, tmp_path):
+        _save(shop, collections=_collections(users={"term": PERSON}))
+        assert exports._project(
+            "csi", "--curated-labels", exports._labels_file(tmp_path, "a", "Customer")).exit_code == 0
+        assert exports._project(
+            "r2rml", "--curated-labels", exports._labels_file(tmp_path, "b", "Client")).exit_code == 0
+        html = exports._rendered(exports._read(api))
+        assert "CSI names not shown. The CSI and R2RML exports used different curated labels." in html
+
+    def test_an_edge_table_term_explains_why_no_export_carries_it(self, shop, api):
+        TestEdgeCollections()._export_likes(shop)
+        html = exports._rendered(exports._read(api))
+        assert "Edge table <code>likes</code>" in html
+        assert "Edge table column <code>likes.user_id</code>" in html
+        assert "exported as a relationship, not a class" in html
 
     def test_an_ambiguous_pairing_explains_itself(self, shop, api):
         collections = {**_collections(users={"term": PERSON}),

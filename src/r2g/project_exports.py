@@ -250,7 +250,7 @@ def read_project_exports(catalog: CatalogManager, project: Project) -> dict[str,
         "csi": csi,
         "r2rml": r2rml,
         "comparison": comparison,
-        "term_parity": _term_parity(catalog, project, csi, r2rml, comparison),
+        "term_parity": _term_parity(catalog, project, csi, r2rml, same_labels),
     }
 
 
@@ -429,7 +429,8 @@ def _compare(csi: dict[str, Any], r2rml: dict[str, Any], same_inputs: bool | Non
              same_labels: bool | None) -> dict[str, Any]:
     """Which classes and property names only one export has. Without one mapping, schema and
     set of curated labels behind both, a difference would say nothing, so none is claimed.
-    Properties are listed, never paired: the two exports share no identity for a column."""
+    Properties are listed, never paired: the two exports alone share no identity for a
+    column. :func:`_term_parity` lines columns up through the saved mapping instead."""
     reason = ("an export is not verified" if same_inputs is None
               else "the exports came from different inputs" if not same_inputs
               else "the exports used different curated labels" if not same_labels else None)
@@ -461,19 +462,23 @@ def _compare(csi: dict[str, Any], r2rml: dict[str, Any], same_inputs: bool | Non
 
 
 def _term_parity(catalog: CatalogManager, project: Project, csi: dict[str, Any],
-                 r2rml: dict[str, Any], comparison: dict[str, Any]) -> dict[str, Any]:
-    """The ontology terms saved in the Studio beside what each export carries (#54 G1).
+                 r2rml: dict[str, Any], same_labels: bool | None) -> dict[str, Any]:
+    """The ontology terms saved in the Studio beside what each export carries (#54, term
+    comparison).
 
     Rows are paired by physical identity only: a collection by its source table (R2RML
     logical table) and target collection (CSI entity), a column by its name (R2RML
     ``rr:column``) and stored field (CSI property field), a relationship by its join
     columns (R2RML join conditions) and edge collection (CSI relationship). A pairing that
-    finds no candidate, or more than one, is reported, never guessed. Only R2RML carries
-    IRIs; a CSI name is shown beside the Studio IRI and never compared with it. Exports
-    :func:`_compare` cannot compare, or that are not current, are not compared here either:
-    their Studio terms are listed, unverified, with the same reason."""
+    finds no candidate, or more than one, is reported, never guessed. A table mapped as an
+    edge collection is exported as a relationship, not a class, so its terms get rows that
+    no export element pairs with. Only R2RML carries IRIs, so only R2RML is compared, and
+    only when its own export is current and its mapping and schema are those saved now; a
+    CSI export, missing or not, never decides that. CSI names are shown beside the Studio
+    IRI, never compared with it, and only when the CSI export is current and was made from
+    the same inputs and curated labels. Every ``reason`` is a code; the viewer words it."""
     out: dict[str, Any] = {"status": "unavailable", "reason": None, "concept_base": None,
-                           "rows": []}
+                           "csi_names": {"status": "not_shown", "reason": None}, "rows": []}
     path = Path(project.mapping_config_path)
     if not path.is_absolute():
         return {**out, "reason": "mapping_unreadable"}
@@ -482,8 +487,7 @@ def _term_parity(catalog: CatalogManager, project: Project, csi: dict[str, Any],
     except ProjectExportError:
         logger.warning("export_terms_mapping_unreadable", project=project.name)
         return {**out, "reason": "mapping_unreadable"}
-    reason = comparison["reason"] if comparison["status"] != "comparable" else next(
-        (r for entry in (csi, r2rml) for r in entry["reasons"]), None)
+    reason = _export_problem(r2rml)
     schema = None
     if reason is None:
         if mapping_sha256 != r2rml["receipt"]["mapping_sha256"]:
@@ -499,22 +503,41 @@ def _term_parity(catalog: CatalogManager, project: Project, csi: dict[str, Any],
             {**row, "r2rml": {**unverified, "exported_term": None, "table": None},
              "csi": {**unverified, "name": None, "field": None}}
             for row, _ in _studio_rows(config)]}
+    # Both current means both match the inputs saved now, so a CSI export from other inputs
+    # is stale and says so itself; only the curated labels can still differ.
+    csi_reason = _export_problem(csi) or (None if same_labels else "different_curated_labels")
     return {**out, "status": "comparable",
             "concept_base": r2rml["receipt"]["options"].get("concept_base"),
-            "rows": _paired_rows(config, schema, csi["structure"], r2rml["structure"])}
+            "csi_names": {"status": "shown" if csi_reason is None else "not_shown",
+                          "reason": csi_reason},
+            "rows": _paired_rows(config, schema, csi["structure"] if csi_reason is None else None,
+                                 r2rml["structure"])}
+
+
+def _export_problem(entry: dict[str, Any]) -> str | None:
+    """Why an export cannot be compared, as a code, or ``None`` when it is current."""
+    if entry["status"] == "current":
+        return None
+    if entry["status"] == "missing":
+        return "export_missing"
+    if entry["status"] == "stale":
+        return str(entry["reasons"][0])  # mapping_changed or schema_changed
+    return "export_unverified"
 
 
 def _studio_rows(config: MappingConfig) -> list[tuple[dict[str, Any], Any]]:
-    """Each row the saved mapping implies, with the mapping it came from: an entity
-    collection, each column it selected a term for, and each relationship."""
+    """Each row the saved mapping implies, with the mapping it came from: a collection,
+    each column it selected a term for, and each relationship. A collection mapped as an
+    edge collection keeps its own kinds, so it is never read as a class."""
     rows: list[tuple[dict[str, Any], Any]] = []
     for cm in config.collections.values():
-        if not is_entity_collection(cm):
-            continue
+        entity = is_entity_collection(cm)
         base = {"collection": cm.target_collection, "source_table": cm.source_table,
-                "column": None, "edge_collection": None}
-        rows.append(({**base, "kind": "class", "studio_term": cm.term}, cm))
-        rows.extend(({**base, "kind": "property", "column": column, "studio_term": term}, cm)
+                "column": None, "edge_collection": None if entity else cm.target_collection}
+        rows.append(({**base, "kind": "class" if entity else "edge_collection",
+                      "studio_term": cm.term}, cm))
+        rows.extend(({**base, "kind": "property" if entity else "edge_column", "column": column,
+                      "studio_term": term}, cm)
                     for column, term in sorted(cm.field_terms.items()))
     rows.extend(({"kind": "relationship", "collection": None, "source_table": edge.from_collection,
                   "column": None, "edge_collection": edge.edge_collection,
@@ -529,8 +552,10 @@ def _one(found: list[Any]) -> tuple[Any, str | None]:
     return None, "unpaired" if not found else "ambiguous_alignment"
 
 
-def _paired_rows(config: MappingConfig, schema: Schema, csi: dict[str, Any],
+def _paired_rows(config: MappingConfig, schema: Schema, csi: dict[str, Any] | None,
                  r2rml: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each Studio row beside its R2RML element, and beside its CSI element when ``csi``
+    is given; without it, the CSI side of every row is ``not_comparable``."""
     def r2rml_table(cm: CollectionMapping) -> tuple[Any, str | None]:
         # The logical table is written schema-qualified (r2rml.mapping_to_r2rml).
         table = schema.tables.get(cm.source_table)
@@ -546,18 +571,24 @@ def _paired_rows(config: MappingConfig, schema: Schema, csi: dict[str, Any],
         # the export writes, so an exported column without a term still gets a row.
         if row["kind"] == "class":
             table, _ = r2rml_table(owner)
-            exported = {c["column"] for c in table["columns"]} if table else set()
+            columns = {c["column"] for c in table["columns"]} if table else set()
             rows.extend(({**row, "kind": "property", "column": column,
                           "studio_term": owner.field_terms.get(column)}, owner)
-                        for column in sorted(exported | set(owner.field_terms)))
+                        for column in sorted(columns | set(owner.field_terms)))
     out = []
+    shown = csi or {"entities": [], "relationships": []}
     for row, owner in rows:
         if row["kind"] == "relationship":
             exported, r2rml_reason, table_name, name, field, csi_reason = _relationship_sides(
-                config, owner, r2rml_table, csi)
+                config, owner, r2rml_table, shown)
+        elif row["kind"] in ("edge_collection", "edge_column"):
+            # Neither exporter writes a class or column for an edge collection
+            # (is_entity_collection), so nothing can carry these terms.
+            exported, r2rml_reason, table_name, name, field, csi_reason = (
+                None, "exported_as_relationship", None, None, None, None)
         else:
             exported, r2rml_reason, table_name, name, field, csi_reason = _collection_sides(
-                row, owner, r2rml_table, csi)
+                row, owner, r2rml_table, shown)
         studio = row["studio_term"]
         if studio is None:
             r2rml_status = csi_status = "missing_studio_term"
@@ -566,6 +597,9 @@ def _paired_rows(config: MappingConfig, schema: Schema, csi: dict[str, Any],
                             else "missing_export_term" if exported is None
                             else "match" if studio == exported else "mismatch")
             csi_status = "not_comparable_for_csi" if csi_reason is None else "not_comparable"
+        if csi is None:
+            name, field, csi_reason = None, None, None
+            csi_status = "missing_studio_term" if studio is None else "not_comparable"
         out.append({**row,
                     "r2rml": {"status": r2rml_status, "reason": r2rml_reason,
                               "exported_term": exported, "table": table_name},
