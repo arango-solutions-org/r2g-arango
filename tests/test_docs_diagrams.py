@@ -1229,9 +1229,13 @@ def _readme_markdown_targets(kind: str) -> list[tuple[int, str]]:
     """``(line, target)`` for images (``kind="image"``) or links (``kind="link"``)."""
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     out: list[tuple[int, str]] = []
+    in_fence = False
     for i, line in enumerate(text.splitlines(), start=1):
         # Skip fenced examples: a relative path shown as code is not a live link.
         if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
             continue
         if kind == "image":
             for match in IMAGE.finditer(line):
@@ -1267,7 +1271,11 @@ def test_readme_repo_file_links_are_absolute_for_pypi() -> None:
     relative = [
         (line, target)
         for line, target in _readme_markdown_targets("link")
-        if not _is_fetched(target) and not target.startswith("#") and not target.lower().startswith("mailto:")
+        if (
+            not _is_fetched(target)
+            and not target.startswith("#")
+            and not target.lower().startswith("mailto:")
+        )
     ]
     assert relative == [], (
         "README.md is the package description: link repo files with "
