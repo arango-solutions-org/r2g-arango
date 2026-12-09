@@ -10,7 +10,7 @@ from pathlib import Path
 
 from r2g.input.dump_reader import DumpReader
 from r2g.log import get_logger
-from r2g.types import MappingConfig, Schema
+from r2g.types import MappingConfig, Schema, Table
 
 logger = get_logger(__name__)
 
@@ -66,11 +66,12 @@ class ValidationReport:
 
 def _build_pk_set(
     dump_path: Path,
-    pk_columns: list[str],
+    table: Table,
     key_separator: str,
 ) -> set[str]:
     """Read a dump file and build a set of composite PK values."""
-    reader = DumpReader(str(dump_path))
+    pk_columns = table.primary_key
+    reader = DumpReader(str(dump_path), table=table)
     pk_set: set[str] = set()
     for row in reader.read_rows():
         parts = [str(row.get(col, "")) for col in pk_columns]
@@ -108,9 +109,7 @@ def validate_data(
         if not table.primary_key:
             continue
         if table_name not in pk_cache:
-            pk_cache[table_name] = _build_pk_set(
-                dump_by_table[table_name], table.primary_key, key_sep
-            )
+            pk_cache[table_name] = _build_pk_set(dump_by_table[table_name], table, key_sep)
             report.pk_sets_built += 1
 
     for table_name, table in schema.tables.items():
@@ -120,7 +119,7 @@ def validate_data(
             continue
 
         report.tables_checked += 1
-        reader = DumpReader(str(dump_by_table[table_name]))
+        reader = DumpReader(str(dump_by_table[table_name]), table=table)
 
         issue_counts: dict[str, int] = {}
 
@@ -133,7 +132,7 @@ def validate_data(
                         target_table = schema.tables[target]
                         if target_table.primary_key:
                             pk_cache[target] = _build_pk_set(
-                                dump_by_table[target], target_table.primary_key, key_sep
+                                dump_by_table[target], target_table, key_sep
                             )
                             report.pk_sets_built += 1
                     else:

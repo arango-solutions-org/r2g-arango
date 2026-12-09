@@ -22,6 +22,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from r2g.catalog import CatalogManager, OntologyArtifact, OntologyBundle
+from r2g.keys import approved_keys, row_key_columns
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 MAX_ONTOLOGY_FILE_BYTES = 50 * 1024 * 1024
@@ -341,7 +342,9 @@ def compile_ontology_mapping(
     physical = bundle.get("physicalMapping") or {}
     physical_entities = physical.get("entities") or {}
     physical_relationships = physical.get("relationships") or {}
-    collections: dict[str, CollectionMapping] = {}
+    # One collection per mapped entity: two entities on one table are two collections
+    # (P1.11, r2g-arango#187), not one keyed by the table that the last entity overwrote.
+    built: list[tuple[str, str, CollectionMapping]] = []
     keys_by_table: dict[str, list[str]] = {}
 
     for entity_name, mapping in physical_entities.items():
@@ -452,7 +455,38 @@ def compile_ontology_mapping(
                     source_object=table_name,
                 )
             )
-        keys_by_table[table_name] = key_fields
+        elif key_fields not in approved_keys(table):
+            # Rows sharing a value of anything but an approved key would collapse into
+            # one document (P6.13).
+            report.issues.append(
+                ReconciliationIssue(
+                    severity="error",
+                    code="identity-not-approved",
+                    message=(
+                        f"Identity ({', '.join(key_fields)}) for '{table_name}' is not its "
+                        "primary key or one of its UNIQUE keys"
+                    ),
+                    ontology_term=term,
+                    source_object=table_name,
+                )
+            )
+        if table_name in keys_by_table and keys_by_table[table_name] != key_fields:
+            # Every collection of one table keys a row the same way, or one row would be
+            # two documents with different _keys (P6.13); validate_config refuses it too.
+            report.issues.append(
+                ReconciliationIssue(
+                    severity="error",
+                    code="identity-conflict",
+                    message=(
+                        f"Entities on '{table_name}' select different identities "
+                        f"(({', '.join(keys_by_table[table_name])}) and "
+                        f"({', '.join(key_fields)}))"
+                    ),
+                    ontology_term=term,
+                    source_object=table_name,
+                )
+            )
+        keys_by_table.setdefault(table_name, key_fields)
         collection_data: dict[str, Any] = {
             "source_table": table_name,
             "target_collection": str(entity_name),
@@ -460,10 +494,52 @@ def compile_ontology_mapping(
             "field_mappings": field_mappings,
             "field_terms": field_terms,
             "term": term,
-            "key_fields": key_fields,
+            # Carried to every key builder (#157). Left out when it is the primary key,
+            # which the loader uses anyway, so those mappings keep their bytes.
+            "key_fields": key_fields if key_fields != list(table.primary_key) else [],
         }
-        collections[table_name] = CollectionMapping.model_validate(collection_data)
+        built.append((table_name, str(entity_name), CollectionMapping.model_validate(collection_data)))
         report.matched_entities += 1
+
+    # A table one entity maps keeps the table's name as its key, as before. A table several
+    # entities map gets one collection each, keyed by entity, so neither order nor the last
+    # entity decides which one survives.
+    entities_by_table: dict[str, list[str]] = {}
+    for table_name, entity_name, _ in built:
+        entities_by_table.setdefault(table_name, []).append(entity_name)
+    keyed = [
+        (table_name if len(entities_by_table[table_name]) == 1 else entity_name, table_name, cm)
+        for table_name, entity_name, cm in built
+    ]
+    key_count: dict[str, int] = {}
+    for key, _, _ in keyed:
+        key_count[key] = key_count.get(key, 0) + 1
+    collections: dict[str, CollectionMapping] = {}
+    for key, table_name, cm in keyed:
+        if key_count[key] > 1:
+            report.issues.append(
+                ReconciliationIssue(
+                    severity="error",
+                    code="collection-key-collision",
+                    message=(
+                        f"Collection key '{key}' is both a table and an entity name; "
+                        "rename the entity"
+                    ),
+                    ontology_term=cm.term,
+                    source_object=table_name,
+                )
+            )
+            continue
+        collections[key] = cm
+
+    def end_collection(table: str, entity: Any) -> tuple[str | None, bool]:
+        """The collection a relationship end names (P1.10), and whether it resolves:
+        nothing to name where the table has one entity; the end's entity where it has
+        several and the entity is one of them."""
+        names = entities_by_table.get(table, [])
+        if len(names) <= 1:
+            return None, True
+        return (str(entity), True) if str(entity) in names else (None, False)
 
     edges: list[EdgeDefinition] = []
     for relationship_name, mapping in physical_relationships.items():
@@ -487,7 +563,7 @@ def compile_ontology_mapping(
         to_columns = [str(value) for value in mapping.get("toColumns") or []]
         relationship = relationships.get(str(relationship_name), {})
         term = relationship.get("term")
-        if source_table not in collections or target_table not in collections:
+        if source_table not in entities_by_table or target_table not in entities_by_table:
             report.issues.append(
                 ReconciliationIssue(
                     severity="error",
@@ -549,12 +625,12 @@ def compile_ontology_mapping(
                 )
                 continue
         # An edge's _to is built from to_columns' values, and the target's documents are
-        # keyed by row_key: the table's primary key, or every column without one. Any
-        # other key (an alternate UNIQUE key, or a view's selected identity) would give
-        # edges that point at no document, and no edge projection exists yet, so the
-        # mapping fails closed (P6.13).
+        # keyed by row_key: the identity selected for it above (#157), else its primary
+        # key, else every column. Any other key (an alternate UNIQUE key that is not the
+        # target's identity) would give edges that point at no document, and no edge
+        # projection exists yet, so the mapping fails closed (P6.13).
         target = schema.tables[target_table]
-        loader_key = list(target.primary_key) or [column.name for column in target.columns]
+        loader_key = keys_by_table.get(target_table) or row_key_columns(target, key_fields=None)
         if to_columns != loader_key:
             report.projected_edges_required += 1
             report.issues.append(
@@ -571,6 +647,21 @@ def compile_ontology_mapping(
                 )
             )
             continue
+        from_named, from_ok = end_collection(source_table, relationship.get("fromEntity"))
+        to_named, to_ok = end_collection(target_table, relationship.get("toEntity"))
+        if not (from_ok and to_ok):
+            report.issues.append(
+                ReconciliationIssue(
+                    severity="error",
+                    code="relationship-end-ambiguous",
+                    message=(
+                        f"Relationship '{relationship_name}' starts or ends at a table "
+                        "several entities map, and its fromEntity/toEntity is not one of them"
+                    ),
+                    ontology_term=term,
+                )
+            )
+            continue
         edges.append(
             EdgeDefinition(
                 edge_collection=str(relationship_name),
@@ -578,6 +669,8 @@ def compile_ontology_mapping(
                 to_collection=target_table,
                 from_fields=from_columns,
                 to_fields=to_columns,
+                from_target_collection=from_named,
+                to_target_collection=to_named,
                 term=term,
             )
         )

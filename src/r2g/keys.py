@@ -19,7 +19,7 @@ PK / FK values through this function.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 #: Source types ``r2g source suggest-keys`` can profile, with the schema used when
@@ -63,25 +63,57 @@ _NULL_COMPONENT = "%null"
 _MAX_ROW_KEY = 200
 
 
-def row_key_columns(table: Any) -> list[str]:
-    """The columns :func:`row_key` keys ``table``'s documents by, in order: its primary key,
-    or every column of a table without one. An edge reaches a document only through these."""
+class UnkeyableRowError(ValueError):
+    """A row cannot be keyed by its table's selected identity (``key_fields``, #157): an
+    identity column is missing from the row or holds a NULL, which a UNIQUE key allows.
+    Its document cannot be built or addressed, so each loader reports the row as failed
+    and goes on, rather than stopping the load or dropping it unseen."""
+
+
+def approved_keys(table: Any) -> list[list[str]]:
+    """The keys ``table``'s documents may be keyed by, in column order: its primary key,
+    its UNIQUE constraints, and each column declared unique on its own. Nothing else is
+    known to identify one row, so keying by it would collapse rows (P6.13)."""
+    keys: list[list[str]] = [list(table.primary_key)] if table.primary_key else []
+    for key in [list(u) for u in table.unique_constraints] + [
+            [c.name] for c in table.columns if c.is_unique]:
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def row_key_columns(table: Any, *, key_fields: Sequence[str] | None) -> list[str]:
+    """The columns :func:`row_key` keys ``table``'s documents by, in order: the identity its
+    mapping selected (``CollectionMapping.key_fields``, r2g-arango#157), else its primary key,
+    else every column of a table without one. An edge reaches a document only through these.
+
+    ``key_fields`` is required, though it may be ``None``: every caller has to say which
+    identity it builds, so a key builder that forgets the mapping's cannot pass the type
+    checker, and two builders cannot disagree on one document's key.
+    """
+    if key_fields:
+        return list(key_fields)
     return list(table.primary_key) or [c.name for c in table.columns]
 
 
-def row_key(table: Any, row: Mapping[str, Any], separator: str) -> str:
+def row_key(
+    table: Any, row: Mapping[str, Any], separator: str, *, key_fields: Sequence[str] | None
+) -> str:
     """The document ``_key`` for *row*, shared by vertices and the edges that point at them.
 
-    A table with a primary key is keyed by it, as before. A table without one is keyed
-    by every column in schema order, so its rows get a deterministic key that its
-    edges can reference (an auto-generated key gave those edges nothing to point at).
+    A row is keyed by its mapping's selected identity (``key_fields``) when there is one,
+    else by the table's primary key. A table with neither is keyed by every column in
+    schema order, so its rows get a deterministic key that its edges can reference (an
+    auto-generated key gave those edges nothing to point at).
     """
-    if table.primary_key:
+    identity = list(key_fields or ()) or list(table.primary_key)
+    if identity:
         parts = []
-        for col in table.primary_key:
+        for col in identity:
             val = row.get(col)
             if val is None:
-                raise ValueError(f"Row missing PK value for column '{col}': {row}")
+                error = UnkeyableRowError if key_fields else ValueError
+                raise error(f"Row missing key value for column '{col}': {row}")
             parts.append(sanitize_key_component(val))
         return separator.join(parts)
     # shortcut: identical rows of a key-less table share one key and collapse to one

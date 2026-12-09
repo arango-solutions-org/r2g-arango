@@ -331,6 +331,11 @@ class TestBuildGraphCreationArangosh:
         joined = "\n".join(lines)
         assert "graph._drop(" in joined
 
+    def test_rerun_graph_step_keeps_loaded_collections(self, generator):
+        js_code = shlex.split(generator._build_graph_creation_arangosh("g")[1])[-1]
+        assert 'graph._drop("g");' in js_code
+        assert 'graph._drop("g", true)' not in js_code
+
     def test_graph_name_is_quoted_for_shell_and_javascript(self, generator):
         graph_name = 'demo"); throw new Error("injected'
 

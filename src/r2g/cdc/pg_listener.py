@@ -35,6 +35,29 @@ logger = get_logger(__name__)
 SUPPORTED_PLUGINS = ("test_decoding", "wal2json")
 
 
+def tables_without_full_replica_identity(conn_string: str, tables: list[Any]) -> list[str]:
+    """Of ``tables`` (:class:`r2g.types.Table`), those whose DELETE does not carry the
+    whole old row: anything but ``REPLICA IDENTITY FULL``. Under the default identity the
+    old row holds only the primary key, so a document keyed by another identity (a mapping's
+    ``key_fields``, r2g-arango#157) cannot be found to delete."""
+    out: list[str] = []
+    try:
+        conn = psycopg.connect(conn_string, autocommit=True, row_factory=tuple_row)
+    except Exception as err:
+        raise connection_error(
+            "Failed to connect to PostgreSQL", err, secrets_in(conn_string)) from None
+    with conn:
+        for table in tables:
+            name = ".".join('"' + part.replace('"', '""') + '"'
+                            for part in (table.schema_name or "public", table.name))
+            row = conn.execute(
+                "SELECT c.relreplident FROM pg_class c WHERE c.oid = to_regclass(%s)", (name,)
+            ).fetchone()
+            if row is None or row[0] != "f":
+                out.append(table.name)
+    return out
+
+
 class PGReplicationListener:
     """Polls a PostgreSQL logical replication slot for change events.
 

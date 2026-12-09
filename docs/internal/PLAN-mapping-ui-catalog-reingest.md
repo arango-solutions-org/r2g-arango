@@ -284,26 +284,22 @@ r2g ui --project ecommerce_graph            # open directly to a project
 
 ## Execution Order and Dependencies
 
-```
-Workstream A (Catalog)          Workstream B (Re-ingestion)      Workstream C (UI)
-    |                                |                               |
-    |  catalog.py                    |                               |
-    |  CLI commands                  |                               |
-    |  tests                         |                               |
-    v                                |                               |
-    DONE -----> depends on A ------> |                               |
-                                     |  mapping_diff.py              |
-                                     |  selective_reload.py          |
-                                     |  CLI commands                 |
-                                     |  tests                        |
-                                     v                               |
-                                     DONE --> depends on A+B ------> |
-                                                                     |  ui/server.py
-                                                                     |  ui/static/
-                                                                     |  CLI command
-                                                                     |  tests
-                                                                     v
-                                                                     DONE
+```mermaid
+flowchart LR
+    subgraph A["Workstream A (Catalog)"]
+        direction TB
+        A1["catalog.py<br/>CLI commands<br/>tests"] --> ADONE([DONE])
+    end
+    subgraph B["Workstream B (Re-ingestion)"]
+        direction TB
+        B1["mapping_diff.py<br/>selective_reload.py<br/>CLI commands<br/>tests"] --> BDONE([DONE])
+    end
+    subgraph C["Workstream C (UI)"]
+        direction TB
+        C1["ui/server.py<br/>ui/static/<br/>CLI command<br/>tests"] --> CDONE([DONE])
+    end
+    A -->|depends on A| B
+    B -->|depends on A+B| C
 ```
 
 Workstreams A and B can be partially parallelized: the mapping_diff engine (workstream B) doesn't strictly require the catalog -- it operates on two MappingConfig objects + a Schema. The catalog integration (recording load history, project state) can be wired in after both A and B are done.
@@ -578,26 +574,28 @@ The following components from Workstreams A–C already exist and form the found
 
 ### Execution Order
 
-```
 Phase 5b implementation order:
 
-  D1 (multi-source) ──┐
-  D2 (target graph) ──┼── can run in parallel
-  D3 (cascading del) ─┘
-           │
-           v
-  E1 (auto-map button) ──── quick win, do early
-  E2 (parallel config) ──── quick win, do early
-           │
-           v
-  F1 (Load endpoint) ─────── CRITICAL PATH
-  F2 (SSE monitoring) ─────── depends on F1
-  F3 (DLQ) ────────────────── depends on F1
-           │
-           v
-  E3 (drag-and-drop) ─────── polish, can defer
-  D4 (encryption) ─────────── polish, can defer
-  E4 (map metadata) ────────── polish, can defer
+```mermaid
+flowchart TB
+    subgraph FIRST["can run in parallel"]
+        direction LR
+        D1["D1 (multi-source)"] ~~~ D2["D2 (target graph)"] ~~~ D3["D3 (cascading del)"]
+    end
+    subgraph EARLY["quick win, do early"]
+        direction LR
+        E1["E1 (auto-map button)"] ~~~ E2["E2 (parallel config)"]
+    end
+    subgraph LOAD[" "]
+        F1["F1 (Load endpoint)<br/>CRITICAL PATH"]
+        F1 -->|depends on F1| F2["F2 (SSE monitoring)"]
+        F1 -->|depends on F1| F3["F3 (DLQ)"]
+    end
+    subgraph POLISH["polish, can defer"]
+        direction LR
+        E3["E3 (drag-and-drop)"] ~~~ D4["D4 (encryption)"] ~~~ E4["E4 (map metadata)"]
+    end
+    FIRST --> EARLY --> LOAD --> POLISH
 ```
 
 ### Estimated Effort
@@ -718,18 +716,22 @@ Phase 5c is additive on top of Phase 5b. The split-screen mapper built in Workst
 
 ### Execution order for Phase 5c
 
-```
-G1 (FieldExpression types) ─┐
-G2 (server graph-data)     ─┼── backend first (cheap)
-                            │
-G5 (source ER edges) ───────┼── UI additions, parallelizable
-G6 (target graph edges) ────┤
-                            │
-G3 (function circles) ─────┬┘
-G4 (fan-in drop)     ──────┘
-                            │
-                            v
-G7 (evaluator, deferred)
+```mermaid
+flowchart TB
+    subgraph BACKEND["backend first (cheap)"]
+        direction LR
+        G1["G1 (FieldExpression types)"] ~~~ G2["G2 (server graph-data)"]
+    end
+    subgraph PANES["UI additions, parallelizable"]
+        direction LR
+        G5["G5 (source ER edges)"] ~~~ G6["G6 (target graph edges)"]
+    end
+    subgraph CANVAS[" "]
+        direction LR
+        G3["G3 (function circles)"] ~~~ G4["G4 (fan-in drop)"]
+    end
+    BACKEND --> PANES --> G7["G7 (evaluator, deferred)"]
+    BACKEND --> CANVAS --> G7
 ```
 
 ### Estimated effort (Phase 5c)

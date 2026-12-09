@@ -312,6 +312,8 @@ def apply_naming_convention(
     - **Edges**: ``edge_collection`` is re-cased. ``from_collection`` /
       ``to_collection`` are left as source-table keys (the transformer resolves
       edge endpoints from the re-cased ``target_collection``).
+      ``from_target_collection`` / ``to_target_collection`` name a collection,
+      so they are re-cased as ``target_collection`` is (r2g-arango#176).
     """
     new = config.model_copy(deep=True)
 
@@ -341,6 +343,15 @@ def apply_naming_convention(
             for fx in cm.field_expressions:
                 if fx.target not in RESERVED_ATTRIBUTES:
                     fx.target = convert_identifier(fx.target, convention.properties)
+
+    if convention.collections != "preserve":
+        for edge in new.edges:
+            if edge.from_target_collection:
+                edge.from_target_collection = convert_identifier(
+                    edge.from_target_collection, convention.collections)
+            if edge.to_target_collection:
+                edge.to_target_collection = convert_identifier(
+                    edge.to_target_collection, convention.collections)
 
     if convention.edges != "preserve":
         for edge in new.edges:

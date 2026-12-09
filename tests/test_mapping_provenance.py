@@ -337,7 +337,7 @@ ex:X rr:logicalTable [ rr:tableName "x" ] ; rr:subjectMap [ rr:template "http://
 def test_a_subject_iri_not_built_from_the_primary_key_is_refused(tmp_path):
     text = mapping_to_r2rml(_users_config(), _schema()).replace("/{id}", "/{full_name}")
     ref = read_r2rml(_write(tmp_path, text))
-    expected = r"subject IRI from \(full_name\), but the load keys documents by the primary key \(id\)"
+    expected = r"subject IRI from \(full_name\), but the load keys documents by \(id\)"
     with pytest.raises(MappingProvenanceError, match=expected):
         check_coverage(ref, _users_config(), _schema())
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from arango.exceptions import DocumentInsertError
@@ -14,25 +14,27 @@ from r2g.cdc.conflict import ConflictPolicy
 from r2g.cdc.delta_transformer import OwnedScope
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeEvent, ChangeOperation
+from r2g.cdc.polled_capture import (
+    STREAM_STATE_COLLECTION,
+    FreshnessRecorder,
+    StreamWatermark,
+    state_key,
+)
 from r2g.cdc.snowflake_streams import (
     BASIS_DT_DATA_TIMESTAMP,
     BASIS_SERVER_TIME,
-    FRESHNESS_COLLECTION,
     KIND_DYNAMIC_TABLE,
     KIND_TABLE,
     KIND_VIEW,
-    STREAM_STATE_COLLECTION,
     BatchNotAppliedError,
-    FreshnessRecorder,
     SnowflakeStreamError,
     SnowflakeStreamListener,
     StreamStaleError,
     StreamTarget,
-    StreamWatermark,
-    _state_key,
     rows_to_events,
 )
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.freshness import FRESHNESS_COLLECTION
 from r2g.types import (
     CollectionMapping,
     Column,
@@ -676,6 +678,13 @@ class TestConsume:
 
 
 class TestFreshness:
+    def test_stamps_name_the_snowflake_listener(self, schema, mapping, writer):
+        state = FakeDB()
+        _listener(schema, mapping, writer, _tables_conn(), db=state).poll_once()
+        assert {d["written_by"] for d in state.docs[FRESHNESS_COLLECTION].values()} == {
+            "r2g cdc-start (Snowflake streams)",
+        }
+
     def test_each_collection_gets_the_oldest_watermark_of_its_streams(self):
         db = FakeDB()
         rec = FreshnessRecorder(db, {"ACCOUNT": {"nodes"}, "CASES": {"nodes", "edges"}})
@@ -834,7 +843,7 @@ class TestMappingProvenance:
     def test_clear_mapping_fingerprints_removes_every_hash_the_mapping_could_write(
         self, schema, mapping,
     ):
-        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import clear_mapping_fingerprints
 
         db = FakeDB(self._stamps("ab" * 32, names=("Account", "Case", "caseOf", "Other")))
         assert clear_mapping_fingerprints(db, schema, mapping) == {"Account", "Case", "caseOf"}
@@ -935,7 +944,7 @@ class TestStreamStateKey:
         "R2G_" + "顧" * 200,
     ])
     def test_key_is_legal_in_arangodb(self, stream):
-        assert _LEGAL_ARANGO_KEY.fullmatch(_state_key(stream))
+        assert _LEGAL_ARANGO_KEY.fullmatch(state_key(stream))
 
     @pytest.mark.parametrize("stream", ["R2G_Order Items", "R2G_A%20B", "R2G_顧客", "R2G_50%"])
     def test_key_holds_no_percent_sign(self, stream):
@@ -943,10 +952,10 @@ class TestStreamStateKey:
         # in the request path as it is and the server reads "%20" there as a
         # space: get("a%20b") finds nothing, replace says not found, and
         # delete removes nothing. A state document must be reachable by key.
-        assert "%" not in _state_key(stream)
+        assert "%" not in state_key(stream)
 
     def test_a_plain_name_is_its_own_key(self):
-        assert _state_key("R2G_ACCOUNT") == "R2G_ACCOUNT"
+        assert state_key("R2G_ACCOUNT") == "R2G_ACCOUNT"
 
     @pytest.mark.parametrize(("one", "other"), [
         ("R2G_A$B", "R2G_A_B"),
@@ -957,7 +966,7 @@ class TestStreamStateKey:
         ("R2G_" + "顧" * 200, "R2G_" + "顧" * 199 + "客"),
     ])
     def test_two_streams_never_share_a_key(self, one, other):
-        assert _state_key(one) != _state_key(other)
+        assert state_key(one) != state_key(other)
 
     def test_object_whose_name_needs_quoting_is_recorded_and_stamped(self, writer):
         # The state write comes after Snowflake has committed, so a key
@@ -969,7 +978,7 @@ class TestStreamStateKey:
         assert result.collections_stamped == {"OrderItem": "2026-11-14T12:00:00+00:00"}
         (doc,) = db.docs[STREAM_STATE_COLLECTION].values()
         assert doc["stream"] == "R2G_Order Items"
-        assert doc["_key"] == _state_key("R2G_Order Items")
+        assert doc["_key"] == state_key("R2G_Order Items")
         assert doc["_key"].startswith("R2G_Order_Items.")
 
 
@@ -1070,6 +1079,26 @@ class TestRecovery:
         writer.db = _arango_with_a_deleted_case()
         result = _listener(schema, mapping, writer, conn).poll_once()
         assert result.watermarks["R2G_CASES"].resynced
+
+    def test_a_failed_sweep_delete_is_a_snowflake_batch_error_and_stays_pending(
+        self, schema, mapping, writer,
+    ):
+        from r2g.cdc import polled_capture
+
+        conn = _broken_cases_conn()
+        writer.db = _arango_with_a_deleted_case()
+        state = FakeDB()
+        lst = _listener(schema, mapping, writer, conn, db=state)
+        writer.delete_document.side_effect = RuntimeError("arango down")
+
+        with pytest.raises(BatchNotAppliedError, match="failed sweeping CASES") as caught:
+            lst.poll_once()
+
+        # This module's contract is unchanged: a SnowflakeStreamError, and also the
+        # shared class the Delta Lake listener raises.
+        assert isinstance(caught.value, SnowflakeStreamError)
+        assert isinstance(caught.value, polled_capture.BatchNotAppliedError)
+        assert state.docs[STREAM_STATE_COLLECTION]["R2G_CASES"]["resync_pending"] is True
 
     def test_failed_resync_stays_pending_and_resumes_next_cycle(self, schema, mapping, writer):
         conn = _broken_cases_conn()
@@ -1280,5 +1309,148 @@ class TestRecovery:
         lst = _listener(schema, mapping, writer, conn, poll_interval=0)
         lst.discover()
         del conn.objects["CASES"]
+        cycles = 0
+        poll_once = lst.poll_once
+
+        def counted():
+            nonlocal cycles
+            cycles += 1
+            if cycles > 3:
+                lst.stop()  # if the run retried this fault, it would not end on its own
+            return poll_once()
+
+        lst.poll_once = counted  # type: ignore[method-assign]
         with pytest.raises(SnowflakeStreamError, match="does not exist"):
             lst.run()
+        assert cycles == 1
+
+
+# ── names operators see ────────────────────────────────────────────────────
+
+
+def _events(log) -> list[str]:
+    return [c.args[0] for m in (log.info, log.warning, log.error) for c in m.call_args_list]
+
+
+class TestLogEventNames:
+    """The event names Snowflake capture logged before the shared module, unchanged."""
+
+    def test_the_r2rml_check_and_the_fingerprint_settling(self, schema, mapping, writer, tmp_path):
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = TestMappingProvenance._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB(TestMappingProvenance._stamps(ref.sha256))
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref)
+            lst.poll_once()
+        assert "snowflake_cdc_mapping_checked" in _events(log)
+        assert "snowflake_cdc_mapping_hashes_settled" in _events(log)
+
+        db.docs[FRESHNESS_COLLECTION]["Account"] = {"_key": "Account", "written_by": "r2g stream"}
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            lst.poll_once()
+        assert "snowflake_cdc_mapping_hash_dropped" in _events(log)
+
+    def test_a_collection_a_resync_cannot_sweep(self, schema, mapping, writer):
+        shared = mapping.model_copy(update={"collections": {
+            **mapping.collections,
+            "ACCOUNT": CollectionMapping(source_table="ACCOUNT", target_collection="Case"),
+        }})
+        writer.db = _arango_with_a_deleted_case()
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            _listener(schema, shared, writer, _broken_cases_conn()).poll_once()
+        assert "snowflake_resync_not_swept" in _events(log)
+
+
+class TestSharedErrorClasses:
+    """Snowflake's errors are the shared ones too, and the shared ones are handled as
+    Snowflake's are, whichever raised them (r2g.cdc.polled_capture)."""
+
+    def test_every_snowflake_error_is_a_change_capture_error(self):
+        from r2g.cdc import polled_capture
+
+        assert issubclass(SnowflakeStreamError, polled_capture.ChangeCaptureError)
+        assert issubclass(StreamStaleError, polled_capture.ChangeCaptureError)
+        assert issubclass(BatchNotAppliedError, polled_capture.BatchNotAppliedError)
+
+    def test_a_shared_batch_failure_is_reported_after_a_fault_no_retry_fixes(
+        self, schema, mapping, writer,
+    ):
+        from r2g.cdc import polled_capture
+
+        lst = _listener(schema, mapping, writer, _tables_conn())
+        lst.discover()
+        raised = iter([
+            polled_capture.BatchNotAppliedError("read again next cycle"),
+            polled_capture.ChangeCaptureError("refused"),
+        ])
+
+        def cycle(target):
+            raise next(raised)
+
+        lst._cycle = cycle  # type: ignore[method-assign]
+        with pytest.raises(polled_capture.ChangeCaptureError, match="refused") as caught:
+            lst.poll_once()
+        assert not isinstance(caught.value, polled_capture.BatchNotAppliedError)
+
+    @pytest.mark.parametrize("error, stops", [
+        ("ChangeCaptureError", True),
+        ("BatchNotAppliedError", False),
+    ])
+    def test_a_shared_error_from_a_cycle_is_handled_like_snowflakes(
+        self, schema, mapping, writer, error, stops,
+    ):
+        from r2g.cdc import polled_capture
+
+        lst = _listener(schema, mapping, writer, _tables_conn(), poll_interval=0.0)
+        lst.discover()
+        cycles = 0
+
+        def cycle(target):
+            nonlocal cycles
+            cycles += 1
+            if cycles > 2:
+                lst.stop()  # a retried error would otherwise loop for ever
+            raise getattr(polled_capture, error)("from a shared helper")
+
+        lst._cycle = cycle  # type: ignore[method-assign]
+        with patch("r2g.cdc.snowflake_streams.logger") as log:
+            if stops:
+                with pytest.raises(polled_capture.ChangeCaptureError):
+                    lst.run()
+            else:
+                lst.run()
+        # Each failure is reported per stream; none is a cycle error that reconnects.
+        assert "snowflake_cdc_cycle_error" not in _events(log)
+        streams = len(lst.targets)
+        if stops:
+            assert cycles == streams  # one poll, then the run stopped
+        else:
+            assert cycles > streams  # the next poll ran: the error was retried
+
+
+class _RunawayLoop(BaseException):
+    """A cycle the loop should never reach; a ``BaseException`` so the loop cannot log
+    it away and go on."""
+
+
+class TestPollInterval:
+    def test_a_poll_interval_set_after_construction_paces_the_loop(self, schema, mapping, writer):
+        lst = _listener(schema, mapping, writer, _tables_conn(), poll_interval=0.0)
+        lst.poll_interval = 2.5
+        slept: list[float] = []
+        cycles = 0
+
+        def poll_once():
+            nonlocal cycles
+            cycles += 1
+            if cycles > 2:
+                raise _RunawayLoop("the loop ran on after stop()")
+            if cycles == 2:
+                lst.stop()  # the sleeps recorded are the first cycle's
+
+        lst.poll_once = poll_once  # type: ignore[method-assign]
+        with patch("r2g.cdc.polled_capture.time.sleep", side_effect=slept.append):
+            lst.run()
+        assert lst.poll_interval == 2.5
+        assert slept[0] == 1.0 and 2.0 < sum(slept) <= 2.5  # none at 0.0

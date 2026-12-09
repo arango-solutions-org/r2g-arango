@@ -21,6 +21,8 @@
 
 ![R2G Mapping Studio showing relational source fields mapped to a target graph model](docs/assets/r2g-mapping-studio.png)
 
+*The Mapping Studio: source tables on the left, the target graph model on the right, and a line for each mapping between them.*
+
 `r2g` turns relational schemas into ArangoDB graph schemas mechanically:
 tables become document collections, foreign keys become edges, join tables
 become edges, and types are coerced from PostgreSQL representations into
@@ -183,7 +185,7 @@ reports that export as malformed instead of merging the tables.
 - **Dry-run mode** -- `stream --dry-run` validates connectivity to both PostgreSQL and ArangoDB, reads and transforms all data, but skips writes and graph creation -- reports row counts and sample documents per collection for pre-flight validation
 - **Progress bars and throughput** -- Rich progress bars during streaming with real-time row counts; elapsed time and rows/second throughput displayed on completion
 - **Retry with backoff** -- transient ArangoDB write failures (connection errors, server overload) are retried with exponential backoff
-- **Collection management** -- `--drop-collections` flag drops and recreates target collections before import for idempotent re-runs
+- **Collection management** -- `--drop-collections` flag drops each target collection once, just before the first table that writes it is imported, for idempotent re-runs; a collection that tables outside the run also write is kept and its rows replaced
 - **Table filtering** -- `--include-tables` and `--exclude-tables` on the `stream` command for selective import of large schemas
 - **Import error reporting** -- document-level errors from ArangoDB bulk imports are captured, logged, and displayed in the summary table instead of silently dropped
 - **Comprehensive type mapping** -- 50+ PostgreSQL types explicitly mapped to JSON types: integer variants, float variants, boolean, JSON/JSONB, UUID, timestamps, intervals, network types, geometric types, and text search types
@@ -194,7 +196,7 @@ reports that export as malformed instead of merging the tables.
 - **Environment variable support** -- connection parameters (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`) can be set via environment variables or a `.env` file; CLI flags override env vars when both are provided
 - **Skip existing** -- `stream --skip-existing` skips collections that already contain data, enabling resumption of partial streaming runs without re-importing completed collections
 - **Incremental streaming** -- `stream --since 2026-04-01T00:00:00` filters rows by a timestamp column (auto-detects `updated_at`/`created_at` or use `--since-column`); combine with `--on-duplicate=replace` for basic incremental updates
-- **PK-less table keys** -- a table without a primary key is warned during validation and streaming, and each row is keyed by every column in schema order (NULL written as `%null`, keys over 200 characters hashed), so its edges load; identical rows collapse to one document, and so do distinct rows whose values join to the same key (`('x_y', 'z')` and `('x', 'y_z')` with the default `_` separator), as composite primary keys already do. The CSV-direct path (`generate-csv-import`) still gives such a table no edges
+- **PK-less table keys** -- a table without a primary key is warned during validation and streaming, and, unless its mapping selects one of its UNIQUE keys as its identity (`key_fields`, set by the ontology import), each row is keyed by every column in schema order (NULL written as `%null`, keys over 200 characters hashed), so its edges load; identical rows collapse to one document, and so do distinct rows whose values join to the same key (`('x_y', 'z')` and `('x', 'y_z')` with the default `_` separator), as composite primary keys already do. The CSV-direct path (`generate-csv-import`) still gives such a table no edges
 - **CDC (Change Data Capture)** -- near real-time PostgreSQL→ArangoDB sync via logical replication. `PGReplicationListener` manages replication slots, polls `pg_logical_slot_get_changes`, parses output via `test_decoding` (built-in) or `wal2json` plugins. `DeltaTransformer` converts row-level changes to graph mutations (document upserts/deletes + edge recalculation). `CDCHandler` orchestrates event processing with transaction grouping and stats tracking. Configurable conflict resolution policies: `source_wins` (default), `last_write_wins`, `log_and_skip`, `fail`. CLI commands: `cdc-setup`, `cdc-teardown`, `cdc-status`, `cdc-start`
 - **Composite foreign key support** -- multi-column foreign keys are correctly introspected from `pg_catalog`, represented in mappings, and transformed into composite `_key` / `_from` / `_to` values using a configurable separator
 - **Multi-schema support** -- `--pg-schema` option on `ingest-schema`, `dump-tables`, and `stream` commands allows introspection and import from any PostgreSQL schema, not just `public`
@@ -217,6 +219,10 @@ src/r2g/
 │   ├── pg_listener.py          # PGReplicationListener: slot mgmt, polling loop
 │   ├── delta_transformer.py    # Convert CDC events → ArangoDB mutations
 │   ├── handler.py              # CDCHandler: orchestrate event processing with stats
+│   ├── snowflake_streams.py    # SnowflakeStreamListener: one standard stream per mapped object
+│   ├── delta_lake.py           # DeltaTableReader contract, DeltaRsReader (delta-rs)
+│   ├── delta_listener.py       # DeltaLakeListener: Delta change data feed, cursor per table
+│   ├── polled_capture.py       # What polled listeners share: freshness stamps, resync, poll loop
 │   ├── kafka_parser.py         # Debezium and flat JSON message parsers
 │   └── kafka_consumer.py        # Kafka consumer with confluent-kafka
 ├── types.py                    # Pydantic models (Schema, Table, MappingConfig, EdgeDefinition, ...)
@@ -561,8 +567,45 @@ Options:
 - `--on-duplicate replace` -- ArangoDB duplicate handling strategy (`replace`, `update`, `ignore`, `error`)
 - `--include-tables users,orders` -- only stream specified tables (and their edges)
 - `--exclude-tables audit_log` -- skip specified tables
-- `--drop-collections` -- drop and recreate target collections before import
+- `--drop-collections` -- drop each target collection once, just before the first table that writes it is imported (a collection that a table outside the run also writes is kept, and its rows replaced)
 - `--skip-existing` -- skip collections that already have data (for resuming partial runs)
+- `--r2rml mapping.r2rml.ttl` -- record which mapping loaded the copy, for a consumer that answers
+  from it (see below)
+
+**Recording which mapping loaded the copy (`--r2rml`).** A consumer such as the contextual data
+fabric answers from this copy only if it was loaded through the R2RML its live queries use. The
+fingerprint vouches for everything in a collection, so `--r2rml` needs a load that replaces each
+collection whole: `--drop-collections` with `--on-duplicate replace` (or `error`), and not
+`--skip-existing`; anything else is refused, since documents this load did not write would survive
+under its fingerprint. Give the file:
+
+```bash
+r2g stream --source crm --config mapping.yaml --r2rml crm.r2rml.ttl --drop-collections
+```
+
+and r2g:
+
+1. checks, before writing anything, that the load and the file agree both ways, and stops naming
+   each difference;
+2. deletes the `_cdf_ingest` record of every collection it is about to load, so a reload in progress,
+   or one that fails, is never read as current;
+3. drops each target collection once, then loads it;
+4. after the load, writes a new record for each collection that loaded without errors:
+   `ingested_at` (when loading began, in UTC; the collection now holds only rows read since) and,
+   where the file covers every write into the collection, `mapping_sha256`, the file's SHA-256.
+
+A collection that had errors gets no record, whether the error is reported under the collection or
+under a label it holds (LPG). With `--include-tables` or `--exclude-tables`, a checked load whose
+drop would empty a collection that tables outside the run also write into (the shared LPG pair,
+which the drop always empties together, or one edge collection two edge definitions share) is
+refused before anything is written, naming the collection and the tables: their content would be
+destroyed and not reloaded. `--dry-run` runs the check without `--drop-collections`. A load
+**without** `--r2rml` writes no records, but it removes `mapping_sha256` from the record of every
+collection it will load before it writes, since nothing checked what it adds; so does every other
+load through the same pipeline (the Studio's load, the MCP server's `start_load`, a selective
+reload). `--r2rml` cannot be combined with `--since`, which does not apply deletes; keep a copy
+current with `r2g cdc-start --r2rml` instead. With `--dry-run` the check runs and nothing is cleared
+or written.
 
 Add `--dry-run` to preview row counts and sample documents without writing to ArangoDB:
 
@@ -597,7 +640,7 @@ r2g stream --dry-run \
 | `cdc-setup` | Create a PostgreSQL logical replication slot for CDC (`--slot`, `--plugin test_decoding\|wal2json`) |
 | `cdc-teardown` | Drop a logical replication slot |
 | `cdc-status` | Show replication slot metadata (active, LSN positions) |
-| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL or Snowflake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
+| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
 | `kafka-start` | Start Kafka CDC consumer: consumes Debezium or flat JSON messages from Kafka topics, transforms via mapping config, applies deltas to ArangoDB (`--brokers`, `--topics`, `--group-id`, `--format`, `--offset-reset`, `--conflict-policy`, `--temporal`, `--govern`) |
 | `stream` | Stream data directly from PostgreSQL to ArangoDB via HTTP API (no intermediate files); supports `--dry-run`, `--pg-schema`, `--drop-collections`, `--workers`, `--include-tables`, `--exclude-tables`, `--skip-existing`, `--on-duplicate`, `--since`, and `--since-column` |
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
@@ -799,15 +842,17 @@ other record of a collection the run writes has the fingerprint removed first, w
 fails part-way, a resync left pending), and an old fingerprint must not vouch for that content. A
 long-running listener also re-reads each record it keeps before rewriting it, and stops keeping the
 fingerprint on one another writer replaced without it. Writers that are never checked against an
-R2RML (`cdc-start` from PostgreSQL, `kafka-start`, and a selective reload, from the CLI or the
-Studio's migrate) remove the fingerprint from every collection they can write before they write. So load the copy with
+R2RML (`cdc-start` from PostgreSQL, `kafka-start`, a selective reload from the CLI or the Studio's
+migrate, and any bulk load without `--r2rml`, including the Studio's and MCP's) remove the
+fingerprint from every collection they can write before they write. So load the copy with
 `r2g stream --r2rml`, then keep it current with `r2g cdc-start --r2rml`.
 
 An edge to or from a collection that is not an entity is not in the R2RML (`export-r2rml` leaves it
 out too), so its collection gets no fingerprint. Under the LPG layout, where tables share one node
 and one edge collection, a shared collection keeps it only when every table writing to it is
-covered. `--r2rml` needs a Snowflake source, since PostgreSQL change capture writes no record, and it
-cannot be combined with `--temporal`, whose versioned documents are not the rows the file describes.
+covered. `--r2rml` needs a Snowflake or Delta Lake source, since PostgreSQL change capture writes no
+record, and it cannot be combined with `--temporal`, whose versioned documents are not the rows the
+file describes.
 
 **A stream that can no longer be read** (stale, or its source dropped or recreated) has lost the
 changes since its last cycle. r2g then recreates the stream and resyncs the object: it reads every
@@ -833,6 +878,56 @@ One case a resync does not correct. The stream is recreated and the object is re
 row that changes between the two and changes back before the next cycle, or is inserted and then
 deleted, shows no net change in the stream, so the copy keeps what the read saw until that row
 changes again.
+
+### Delta Lake CDC (change data feed)
+
+`cdc-start --source <name>` with a `delta` catalog source keeps the copy current from Delta Lake
+tables through their change data feed. The source's connection string is a root (a directory,
+`file://…`, `s3://…` or `abfss://…`; `$VAR` is read from the environment), and mapped table `T` is
+read from `<root>/T`. Install the `delta` extra (`pip install 'r2g-arango[delta]'`). Object-store
+credentials come from the environment variables delta-rs reads (`AWS_*` for S3, `AZURE_STORAGE_*`
+for Azure), never from the catalog.
+
+Each table's state is named by its location under the root, so the root is resolved first: a local
+directory, however it is written (relative, `~`, `file://`, `//` or `.` in it, or through a symbolic
+link), becomes its one real path. An object-store URL is kept as written, less a trailing `/`. Changing the root, or how a URL
+is written, starts a fresh first sync.
+
+```bash
+r2g source add --name lake --type delta --conn s3://bucket/lake
+
+# Continuous: one cycle per minute by default, Ctrl+C to stop
+r2g cdc-start --source lake schema.json mapping.yaml --database lake
+
+# Scheduled batches: one cycle, then exit
+r2g cdc-start --source lake schema.json mapping.yaml --database lake --once
+```
+
+Each table needs `delta.enableChangeDataFeed = true`, and a primary key in the schema or `key_fields`
+in the mapping; otherwise the run stops naming it. r2g cannot read a Delta table's schema or load
+one yet, so the schema file is written by hand (`source snapshot --from-file` records it), and
+`stream`, `source dump` and `source snapshot` without `--from-file` refuse a `delta` source by name.
+The options for Snowflake streams and PostgreSQL slots (`--namespace`, `--stream-schema`,
+`--stream-prefix`, `--create-streams`, `--slot`, `--plugin`, `--create-slot`) are refused too.
+
+The first cycle takes a snapshot of each table at its latest version, applies it, and removes what
+the copy holds that the snapshot does not, so no separate load is needed. Later cycles apply each
+new version in commit order. The feed does not say which old row an updated row replaced, so every
+update removes the document and writes it again, and a reader can briefly miss it. The version each
+table is applied through is kept in `_r2g_cdc_streams` with the table's Delta id, and each cycle
+stamps `_cdf_ingest` as Snowflake capture does, with r2g's clock read before the table is listed, so
+a table nobody writes to stays fresh.
+
+When the feed can no longer serve the versions since the last cycle (history vacuumed) or the table
+was recreated, r2g resyncs the table from a snapshot, as it does for a stale Snowflake stream;
+`--no-recover-streams` stops the run naming the table instead. A table that cannot be read is read
+again next cycle, and does not hold back the other tables; with `--once` the command then exits 1
+with "CDC cycle incomplete", after applying the others. `--temporal` and `last_write_wins` are
+refused.
+
+`--r2rml` checks the run against the file and keeps a fingerprint a checked load left, as for
+Snowflake. Change capture never grants one, and no load reads a Delta table yet, so a Delta copy
+keeps a fingerprint only where a checked load of the same mapping from another source left it.
 
 ### Kafka CDC
 

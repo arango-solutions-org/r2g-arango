@@ -34,17 +34,17 @@ from urllib.parse import quote
 import pytest
 
 from r2g.cdc.handler import CDCHandler
+from r2g.cdc.polled_capture import STREAM_STATE_COLLECTION
 from r2g.cdc.snowflake_streams import (
     BASIS_DT_DATA_TIMESTAMP,
-    FRESHNESS_COLLECTION,
     KIND_DYNAMIC_TABLE,
     KIND_VIEW,
-    STREAM_STATE_COLLECTION,
     SnowflakeStreamListener,
     StreamStaleError,
 )
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.connectors.snowflake import SnowflakeConnector
+from r2g.freshness import FRESHNESS_COLLECTION
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig
 
 from .conftest import (

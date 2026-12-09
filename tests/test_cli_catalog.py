@@ -145,6 +145,21 @@ class TestCatalogBrowse:
         assert r.exit_code == 1
         assert "not found" in plain_output(r)
 
+    @pytest.mark.parametrize("stored, env, sent", [
+        ("$R2G_CATALOG_TOKEN", "tok-from-env", "tok-from-env"),  # a reference is read
+        ("", "tok-from-env", None),                              # no token: none sent
+    ])
+    def test_browse_resolves_an_env_reference_token(self, mgr, monkeypatch, stored, env, sent):
+        if env is None:
+            monkeypatch.delenv("R2G_CATALOG_TOKEN", raising=False)
+        else:
+            monkeypatch.setenv("R2G_CATALOG_TOKEN", env)
+        mgr.add_catalog("corp", "openmetadata", "http://localhost:8585", token=stored)
+        with _patch_provider() as create:
+            r = runner.invoke(app, ["catalog", "browse", "corp"])
+        assert r.exit_code == 0, plain_output(r)
+        assert create.call_args.kwargs["token"] == sent
+
 
 class TestCatalogImportSource:
     def test_import_creates_source(self, mgr):
@@ -162,3 +177,30 @@ class TestCatalogImportSource:
         assert src is not None
         assert src.source_type == "postgresql"
         assert "$R2G_DB_USER" in src.connection_string
+
+    def test_unreadable_classifications_store_nothing_and_exit_1(self, mgr):
+        """An unreadable capture stored an empty map and exited 0, so every column read as
+        public until a resync (review of #158, minor 8)."""
+
+        class _Unreadable(_FakeProvider):
+            def resolve_source(self, asset):
+                return ResolvedSource(
+                    source_type="postgresql", connection_string="postgresql://h/shop",
+                    classifications_complete=False, classifications_error="403 Forbidden",
+                )
+
+        mgr.add_catalog("corp", "openmetadata", "http://localhost:8585")
+        with patch("r2g.catalogs.base.create_catalog_provider", return_value=_Unreadable()):
+            r = runner.invoke(app, [
+                "catalog", "import-source", "corp", "pg.shop", "--as", "shop_src",
+            ])
+        out = plain_output(r)
+        assert r.exit_code == 1, out
+        assert "403 Forbidden" in out and "no source was stored" in out
+        # The exit was caught again by the generic handler, which printed a second, empty
+        # "Import failed:" and logged a stack trace (audit of #158).
+        assert out.count("Import failed:") == 1
+        import r2g.main
+
+        r2g.main.log.exception.assert_not_called()
+        assert mgr.get_source("shop_src") is None

@@ -8,11 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from r2g.config import _base_pg_type_name, pg_type_to_json_type
+from r2g.config import _base_pg_type_name, edge_end_collection, pg_type_to_json_type
 from r2g.connectors.base import table_output_file
 from r2g.log import get_logger
 from r2g.security import one_line, scrub_dsn_credentials
-from r2g.types import CollectionMapping, MappingConfig, Schema
+from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 logger = get_logger(__name__)
 
@@ -157,6 +157,18 @@ def _target_collection_for_ref(config: MappingConfig, name: str) -> str:
     return mapping.target_collection if mapping is not None else name
 
 
+def _edge_end_collections(config: MappingConfig, edge: EdgeDefinition) -> tuple[str, str]:
+    """The collections ``edge`` starts and ends at, by the rule the loader uses
+    (r2g-arango#176): the collection it names where its table is mapped more than once.
+    An end naming no mapped table may still name a collection by key or name."""
+    return (
+        edge_end_collection(config, edge, "from")
+        or _target_collection_for_ref(config, edge.from_collection),
+        edge_end_collection(config, edge, "to")
+        or _target_collection_for_ref(config, edge.to_collection),
+    )
+
+
 def _script_environment(
     *,
     endpoint: str,
@@ -245,28 +257,34 @@ def _build_jsonl_import_command(
     return " ".join(parts)
 
 
+def _graph_relations(config: MappingConfig) -> list[str]:
+    """One ``graph._relation`` per edge collection, as ``ConfigManager.graph_edge_definitions``
+    builds them: relationships sharing a collection get the union of their endpoints, since
+    ArangoDB refuses two definitions of one collection (ERR 1920)."""
+    ends: dict[str, tuple[list[str], list[str]]] = {}
+    for edge in config.edges:
+        froms, tos = ends.setdefault(edge.edge_collection, ([], []))
+        for names, name in zip((froms, tos), _edge_end_collections(config, edge)):
+            if name not in names:
+                names.append(name)
+    return [
+        f"  graph._relation({json.dumps(ec)}, "
+        f"[{', '.join(map(json.dumps, froms))}], [{', '.join(map(json.dumps, tos))}])"
+        for ec, (froms, tos) in ends.items()
+    ]
+
+
 def _build_graph_creation_arangosh(
     config: MappingConfig,
     graph_name: str,
 ) -> list[str]:
     """Build an idempotent, shell-safe named-graph creation command."""
-    rel_parts: list[str] = []
-    for edge in config.edges:
-        edge_collection = json.dumps(edge.edge_collection)
-        from_collection = json.dumps(
-            _target_collection_for_ref(config, edge.from_collection)
-        )
-        to_collection = json.dumps(
-            _target_collection_for_ref(config, edge.to_collection)
-        )
-        rel_parts.append(
-            "  graph._relation("
-            f"{edge_collection}, [{from_collection}], [{to_collection}])"
-        )
+    rel_parts = _graph_relations(config)
 
     js_lines = [
         'var graph = require("@arangodb/general-graph");',
-        f"try {{ graph._drop({json.dumps(graph_name)}, true); }} catch(e) {{}}",
+        # Drop only the graph definition: dropCollections=true would empty what was just loaded.
+        f"try {{ graph._drop({json.dumps(graph_name)}); }} catch(e) {{}}",
         "var edgeDefs = [",
         ",\n".join(rel_parts),
         "];",
@@ -428,14 +446,8 @@ class ArangoImportGenerator:
                     ),
                     target_collection=edge.edge_collection,
                     edge_collection=edge.edge_collection,
-                    from_collection=_target_collection_for_ref(
-                        self.config,
-                        edge.from_collection
-                    ),
-                    to_collection=_target_collection_for_ref(
-                        self.config,
-                        edge.to_collection
-                    ),
+                    from_collection=_edge_end_collections(self.config, edge)[0],
+                    to_collection=_edge_end_collections(self.config, edge)[1],
                     from_fields=tuple(edge.from_fields),
                     to_fields=tuple(edge.to_fields),
                     command=self._build_import_command_for_script(
@@ -687,17 +699,7 @@ class ArangoImportGenerator:
             'var graph = require("@arangodb/general-graph");',
             "var edgeDefinitions = [",
         ]
-        rel_parts: list[str] = []
-        for edge in self.config.edges:
-            ec = json.dumps(edge.edge_collection)
-            fc = json.dumps(
-                _target_collection_for_ref(self.config, edge.from_collection)
-            )
-            tc = json.dumps(
-                _target_collection_for_ref(self.config, edge.to_collection)
-            )
-            rel_parts.append(f"  graph._relation({ec}, [{fc}], [{tc}])")
-        lines.append(",\n".join(rel_parts))
+        lines.append(",\n".join(_graph_relations(self.config)))
         lines.append("];")
         lines.append(f"graph._create({json.dumps(graph_name)}, edgeDefinitions);")
         return "\n".join(lines) + "\n"
@@ -1082,14 +1084,7 @@ class CsvImportGenerator:
                 self.config,
                 edge.from_collection
             )
-            from_collection = _target_collection_for_ref(
-                self.config,
-                edge.from_collection
-            )
-            to_collection = _target_collection_for_ref(
-                self.config,
-                edge.to_collection
-            )
+            from_collection, to_collection = _edge_end_collections(self.config, edge)
             specs.append(
                 ImportCommandSpec(
                     mapping_id=edge.edge_collection,
@@ -1120,7 +1115,8 @@ class CsvImportGenerator:
         field expression (a mask included), an include or exclude filter, or a
         mapping-level type override would be silently ignored: a masked or
         excluded column would load in clear, and a computed field would be
-        missing. Renames via ``field_mappings`` are reproduced with
+        missing. A selected identity (``key_fields``) would be keyed by the primary
+        key instead. Renames via ``field_mappings`` are reproduced with
         ``--translate``, and an identity expression that leaves a column as it
         is changes nothing, so neither is refused.
         """
@@ -1139,6 +1135,12 @@ class CsvImportGenerator:
             if mapping.exclude_fields:
                 features.append(
                     f"excluded fields ({', '.join(sorted(mapping.exclude_fields))})"
+                )
+            if mapping.key_fields:
+                # The script keys documents, and the edges into them, by the primary key
+                # inside arangoimport, which turns a NULL into "" (#157).
+                features.append(
+                    f"a selected identity ({', '.join(mapping.key_fields)}), not the primary key"
                 )
             if features:
                 problems.append(f"{key}: {'; '.join(features)}")

@@ -152,6 +152,48 @@ class TestSourceDump:
         assert captured, "factory must have been invoked"
         assert captured[0].sessions[0].closed is True
 
+    def test_a_failed_table_exits_1_and_is_not_counted(self, catalog_with_source, tmp_path):
+        """Every table could fail and the command still said all were written, exit 0."""
+
+        class _Failing(_FakeSession):
+            def dump_table_to_csv(self, table, out_path, *, header=True):
+                if table == "orders":
+                    raise RuntimeError("relation does not exist")
+                return super().dump_table_to_csv(table, out_path, header=header)
+
+        class _Conn(_FakeConnector):
+            def open_session(self):
+                return _Failing()
+
+        # The failure is logged; a logger cached by an earlier module can hold a closed stream.
+        with patch("r2g.connectors.base.create_source_connector", lambda *a, **kw: _Conn()), \
+                patch("r2g.main.log"):
+            result = runner.invoke(
+                app, ["source", "dump", "pg_src", "--output-dir", str(tmp_path / "out")]
+            )
+        assert result.exit_code == 1, result.output
+        assert "Done." not in result.output
+        assert "1 CSV files written" in result.output
+        assert "1 of 2 tables failed" in result.output
+
+    def test_dumps_from_the_snapshots_schema(self, catalog_with_source, tmp_path):
+        """The snapshot's tables were read from ``public`` whatever schema they came from."""
+        mgr = CatalogManager(str(catalog_with_source))
+        snap = mgr.get_latest_snapshot("pg_src")
+        mgr.create_snapshot("pg_src", snap.schema_data, pg_schema="sales")
+        seen = {}
+
+        def _factory(source_type, connection_string, schema_name="public", **kwargs):
+            seen["schema"] = schema_name
+            return _FakeConnector()
+
+        with patch("r2g.connectors.base.create_source_connector", _factory):
+            result = runner.invoke(
+                app, ["source", "dump", "pg_src", "--output-dir", str(tmp_path / "out")]
+            )
+        assert result.exit_code == 0, result.output
+        assert seen["schema"] == "sales"
+
     def test_dumps_filtered_by_tables_flag(self, catalog_with_source, tmp_path):
         def _factory(*a, **kw):
             return _FakeConnector()
@@ -293,6 +335,34 @@ class TestStreamSchemaFromSnapshot:
             result = runner.invoke(app, ["stream", *args, "--config", str(config_path),
                                          "--dry-run"])
         return result, seen
+
+    def test_row_errors_exit_1_not_stream_complete(self, catalog_with_source, tmp_path):
+        """Failed batches were counted as imported: "Stream complete", exit 0."""
+        from r2g.config import ConfigManager
+
+        schema = Schema(tables={"users": Table(
+            name="users", columns=[Column(name="id", data_type="integer", is_primary_key=True)],
+            primary_key=["id"])})
+        config_path = tmp_path / "mapping.yaml"
+        ConfigManager.save_config(ConfigManager.generate_default_config(schema), str(config_path))
+
+        class _Pipeline:
+            def __init__(self, **kw):
+                self.previews = {}
+
+            def run(self, **kw):
+                return {"documents": [("users", 2)], "edges": [], "elapsed_seconds": 1.0,
+                        "errors": {"users": ["HTTP 409"]}}
+
+        with patch("r2g.connectors.base.create_source_connector",
+                   lambda *a, **kw: _FakeConnector()), \
+                patch("r2g.connectors.arango_writer.ArangoWriter"), \
+                patch("r2g.streaming.pipeline.StreamingPipeline", _Pipeline):
+            result = runner.invoke(app, ["stream", "--source", "pg_src",
+                                         "--config", str(config_path)])
+        assert result.exit_code == 1, result.output
+        assert "Stream complete" not in result.output
+        assert "row errors in 1 collection(s)" in result.output
 
     def test_the_latest_snapshot_is_the_schema(self, catalog_with_source, tmp_path):
         result, seen = self._run(["--source", "pg_src"], tmp_path)

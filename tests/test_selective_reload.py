@@ -168,6 +168,20 @@ class TestSelectiveReloader:
         assert defs[0]["to_vertex_collections"] == ["Orders"]
         assert len(report.actions_executed) == 1
 
+    def test_rebuild_graph_gives_a_shared_edge_collection_one_definition(
+        self, shared_edge_collection
+    ):
+        """r2g-arango#160: a reload that succeeded then failed to rebuild the graph,
+        because a collection two relationships share got two definitions (ERR 1920)."""
+        _, config, expected = shared_edge_collection
+        writer = _mock_writer()
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="rebuild_graph", collection="", reason="after reload"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, config=config, graph_name="g").execute()
+        writer.create_named_graph.assert_called_once_with("g", expected)
+        assert report.errors == []
+
     def test_rebuild_graph_without_name_skips(self):
         writer = _mock_writer()
         plan = ReloadPlan(actions=[
@@ -180,7 +194,7 @@ class TestSelectiveReloader:
 
     def test_rename_collection_skips_when_target_exists(self):
         writer = _mock_writer()
-        writer.db.has_collection.return_value = True  # new already exists
+        writer.db.has_collection.side_effect = lambda name: name == "new"  # already renamed
         plan = ReloadPlan(actions=[
             ReloadAction(
                 action_type="rename_collection", collection="old", reason="renamed to 'new'",
@@ -233,35 +247,233 @@ class TestSelectiveReloader:
         assert report.errors[0]["error"] == "boom"
         assert report.errors[0]["collection"] == "fail_coll"
 
-    def test_reload_collection_without_pg_conn_skips(self):
+    @pytest.mark.parametrize("reload_type", ["reload_collection", "reload_edge"])
+    def test_plan_that_reloads_without_a_source_changes_nothing(self, reload_type):
+        """A drop followed by a reload that cannot run lost the data and reported no error:
+        the reload was skipped, the drop was not, and the next diff was empty."""
         writer = _mock_writer()
         plan = ReloadPlan(actions=[
-            ReloadAction(
-                action_type="reload_collection",
-                collection="coll1",
-                reason="new collection",
-            ),
+            ReloadAction(action_type="drop_edge", collection="X", reason="changed"),
+            ReloadAction(action_type=reload_type, collection="X", reason="changed"),
         ])
-        reloader = SelectiveReloader(writer=writer, plan=plan, pg_conn_string=None)
-        report = reloader.execute()
+        report = SelectiveReloader(writer=writer, plan=plan, pg_conn_string=None).execute()
 
-        assert len(report.actions_skipped) == 1
-        assert report.actions_skipped[0]["reason"] == "no PostgreSQL connection configured"
+        writer.drop_collection.assert_not_called()
+        assert report.actions_executed == []
+        assert len(report.errors) == 1
+        assert "nothing was changed" in report.errors[0]["error"]
 
-    def test_reload_edge_without_pg_conn_skips(self):
+    def test_the_refusal_names_only_what_is_missing(self):
+        """The CLI always passes a schema and a config, so its refusal is about the source."""
+        from r2g.selective_reload import REFUSED
+        from r2g.types import MappingConfig, Schema
+
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="reload_collection", collection="X", reason="changed"),
+        ])
+        report = SelectiveReloader(writer=_mock_writer(), plan=plan, schema=Schema(),
+                                   config=MappingConfig()).execute()
+        assert report.errors == [{
+            "action": REFUSED, "collection": "",
+            "error": "the plan reloads data but no source connection was given; nothing was changed",
+        }]
+
+    def test_plan_stops_at_the_first_failed_action(self):
         writer = _mock_writer()
+        writer.drop_collection.side_effect = [RuntimeError("boom"), True]
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="a", reason="removed"),
+            ReloadAction(action_type="drop_collection", collection="b", reason="removed"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan).execute()
+
+        assert writer.drop_collection.call_count == 1
+        assert [e["collection"] for e in report.errors] == ["a"]
+
+    def test_rename_when_both_names_hold_documents_is_an_error(self):
+        """After a failed rename the new name could be created empty; the retry skipped
+        the rename as already done and reported success with the data under the old name."""
+        writer = _mock_writer()
+        writer.db.has_collection.return_value = True
+        writer.db.collection.return_value.count.return_value = 3
         plan = ReloadPlan(actions=[
             ReloadAction(
-                action_type="reload_edge",
-                collection="edge1",
-                reason="new edge",
+                action_type="rename_collection", collection="old", reason="renamed",
+                params={"old_name": "old", "new_name": "new"},
             ),
         ])
-        reloader = SelectiveReloader(writer=writer, plan=plan, pg_conn_string=None)
+        report = SelectiveReloader(writer=writer, plan=plan).execute()
+
+        writer.db.collection.return_value.rename.assert_not_called()
+        assert "'new' already holds documents" in report.errors[0]["error"]
+
+    def test_rename_replaces_an_empty_collection_left_under_the_new_name(self):
+        writer = _mock_writer()
+        exists = {"old", "new"}
+        writer.db.has_collection.side_effect = lambda name: name in exists
+        writer.db.delete_collection.side_effect = exists.discard
+        writer.db.collection.return_value.count.return_value = 0
+        plan = ReloadPlan(actions=[
+            ReloadAction(
+                action_type="rename_collection", collection="old", reason="renamed",
+                params={"old_name": "old", "new_name": "new"},
+            ),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan).execute()
+
+        writer.db.delete_collection.assert_called_once_with("new")
+        writer.db.collection("old").rename.assert_called_once_with("new")
+        assert report.errors == []
+
+    @staticmethod
+    def _graph_writer(calls: list[str]) -> MagicMock:
+        writer = _mock_writer()
+        saved = [{"edge_collection": "e", "from_vertex_collections": ["a"],
+                  "to_vertex_collections": ["gone"]},
+                 {"edge_collection": "e2", "from_vertex_collections": ["a"],
+                  "to_vertex_collections": ["a"]}]
+        writer.named_graph_edge_definitions.return_value = saved
+        writer.drop_named_graph.side_effect = lambda g: calls.append("drop_graph") or True
+        writer.drop_collection.side_effect = lambda c: calls.append("drop " + c) or True
+        writer.db.has_collection.side_effect = lambda c: c != "gone"
+        return writer
+
+    def test_named_graph_is_dropped_before_collections_and_restored(self):
+        """ArangoDB refuses to drop a collection that belongs to a named graph (ERR 1942),
+        so every drop in a reload failed once a graph existed."""
+        from r2g.types import CollectionMapping, MappingConfig
+
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        config = MappingConfig(
+            collections={"a": CollectionMapping(source_table="a", target_collection="a")}
+        )
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+        ])
+        report = SelectiveReloader(
+            writer=writer, plan=plan, config=config, graph_name="g"
+        ).execute()
+
+        assert calls == ["drop_graph", "drop x"]
+        writer.create_named_graph.assert_called_once_with("g", [])  # the new mapping's
+        assert report.errors == []
+
+    def test_a_failed_plan_restores_the_graph_it_dropped(self):
+        """The graph was dropped before the plan and rebuilt only on success, so a failed
+        plan left the database with no graph."""
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.db.aql.execute.side_effect = RuntimeError("bad query")
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+            ReloadAction(action_type="aql_update", collection="a", reason="r", aql_query="Q"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, graph_name="g").execute()
+
+        assert [e["action"] for e in report.errors] == ["aql_update"]
+        # Only the definitions whose collections still exist: a graph creates missing ones.
+        writer.create_named_graph.assert_called_once_with("g", [
+            {"edge_collection": "e2", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+        ])
+        assert report.actions_executed[-1]["action"] == "restore_graph"
+        # It said "restored" while leaving a definition out (review of #158, minor 7).
+        assert "restored 1 of 2 edge definitions" in report.actions_executed[-1]["reason"]
+        assert "(a collection is gone; left out: e)" in report.actions_executed[-1]["reason"]
+
+    def test_a_restored_definition_with_fewer_endpoints_is_trimmed_not_left_out(self):
+        """A definition restored without its missing endpoint was also listed as left out:
+        "restored 2 of 2 ... left out: e" (audit of #158)."""
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.named_graph_edge_definitions.return_value = [
+            {"edge_collection": "e", "from_vertex_collections": ["a", "gone"],
+             "to_vertex_collections": ["a"]},
+            {"edge_collection": "e2", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+        ]
+        writer.db.aql.execute.side_effect = RuntimeError("bad query")
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+            ReloadAction(action_type="aql_update", collection="a", reason="r", aql_query="Q"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan, graph_name="g").execute()
+
+        writer.create_named_graph.assert_called_once_with("g", [
+            {"edge_collection": "e", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+            {"edge_collection": "e2", "from_vertex_collections": ["a"],
+             "to_vertex_collections": ["a"]},
+        ])
+        reason = report.actions_executed[-1]["reason"]
+        assert "restored 2 of 2 edge definitions" in reason
+        assert reason.endswith("(a collection is gone; trimmed: e)")
+
+    def test_a_failed_rebuild_lands_in_the_report(self):
+        """The rebuild ran outside the error handling, so its exception escaped execute()."""
+        from r2g.types import CollectionMapping, MappingConfig
+
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.create_named_graph.side_effect = [RuntimeError("ERR 1921"), None]
+        config = MappingConfig(
+            collections={"a": CollectionMapping(source_table="a", target_collection="a")}
+        )
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="drop_collection", collection="x", reason="removed"),
+        ])
+        report = SelectiveReloader(
+            writer=writer, plan=plan, config=config, graph_name="g"
+        ).execute()
+
+        assert [e["action"] for e in report.errors] == ["rebuild_graph"]
+        assert report.actions_executed[-1]["action"] == "restore_graph"
+
+    def test_a_failed_standalone_rebuild_restores_the_graph(self):
+        """A plan with only a rebuild saved nothing, and the rebuild drops the graph before
+        creating it, so a failed rebuild left the graph deleted."""
+        from r2g.types import CollectionMapping, MappingConfig
+
+        calls: list[str] = []
+        writer = self._graph_writer(calls)
+        writer.create_named_graph.side_effect = [RuntimeError("ERR 1921"), None]
+        config = MappingConfig(
+            collections={"a": CollectionMapping(source_table="a", target_collection="a")}
+        )
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="rebuild_graph", collection="", reason="r"),
+        ])
+        report = SelectiveReloader(
+            writer=writer, plan=plan, config=config, graph_name="g"
+        ).execute()
+
+        assert [e["action"] for e in report.errors] == ["rebuild_graph"]
+        assert report.actions_executed[-1]["action"] == "restore_graph"
+
+    def test_reload_with_failed_rows_is_an_error(self, monkeypatch):
+        """Row errors were ignored: 9 of 10 failing rows reported 10 rows reloaded."""
+        from r2g.types import CollectionMapping, MappingConfig
+
+        config = MappingConfig(
+            collections={"t": CollectionMapping(source_table="t", target_collection="t")}
+        )
+        pipeline = MagicMock()
+        pipeline.run.return_value = {"documents": [("t", 10)], "errors": {"t": ["e"] * 9}}
+        reloader = SelectiveReloader(
+            writer=_mock_writer(),
+            plan=ReloadPlan(actions=[
+                ReloadAction(action_type="reload_collection", collection="t", reason="r"),
+            ]),
+            pg_conn_string="postgresql://x",
+            schema=MagicMock(),
+            config=config,
+        )
+        monkeypatch.setattr(reloader, "_make_pipeline", lambda **kw: pipeline)
         report = reloader.execute()
 
-        assert len(report.actions_skipped) == 1
-        assert report.actions_skipped[0]["reason"] == "no PostgreSQL connection configured"
+        assert report.actions_executed == []
+        assert "9 row error(s)" in report.errors[0]["error"]
 
     def test_reload_edge_writes_back_every_relationship_in_the_collection(self, monkeypatch):
         """The edge collection is dropped whole, so every relationship stored in it is
@@ -369,6 +581,20 @@ class TestReloadClearsFingerprints:
         assert report.fingerprints_cleared == []
         assert db.docs["_cdf_ingest"]["old_coll"]["mapping_sha256"] == "ab" * 32
 
+    def test_a_refused_plan_clears_nothing(self):
+        """A plan refused for want of a source says nothing was changed, so no fingerprint
+        may go first."""
+        db = self._db()
+        writer = _mock_writer()
+        writer.db = db
+        plan = ReloadPlan(actions=[
+            ReloadAction(action_type="reload_collection", collection="old_coll", reason="r"),
+        ])
+        report = SelectiveReloader(writer=writer, plan=plan).execute()
+        assert "nothing was changed" in report.errors[0]["error"]
+        assert report.fingerprints_cleared == []
+        assert db.docs["_cdf_ingest"]["old_coll"]["mapping_sha256"] == "ab" * 32
+
     def test_the_new_mappings_collections_are_cleared(self):
         from r2g.types import CollectionMapping, Column, MappingConfig, Schema, Table
 
@@ -396,6 +622,38 @@ class TestMappingDiffCLI:
         assert "--json" in output
         assert "old_config" in output.lower()
         assert "new_config" in output.lower()
+
+    def test_selective_reload_exits_1_on_an_error_and_passes_the_graph(self, tmp_path,
+                                                                        monkeypatch):
+        """An error row was printed and the command exited 0; with no graph name every
+        drop of a graph's collection failed and every graph rebuild was skipped."""
+        from r2g.config import ConfigManager
+        from r2g.types import Column, Schema, Table
+
+        schema = Schema(tables={"users": Table(
+            name="users", columns=[Column(name="id", data_type="integer",
+                                          is_primary_key=True)], primary_key=["id"])})
+        schema.save_to_file(str(tmp_path / "s.json"))
+        cfg = ConfigManager.generate_default_config(schema)
+        for n in ("o", "n"):
+            ConfigManager.save_config(cfg, str(tmp_path / f"{n}.yaml"))
+        plan = ReloadPlan(
+            changes=[{"change_type": "collection_removed", "collection": "users"}],
+            actions=[ReloadAction(action_type="drop_collection", collection="users",
+                                  reason="removed")],
+        )
+        writer = _mock_writer()
+        writer.drop_collection.side_effect = RuntimeError("boom")
+        writer.drop_named_graph.return_value = True
+        monkeypatch.setattr("r2g.mapping_diff.diff_mappings", lambda o, n, s: plan)
+        monkeypatch.setattr("r2g.connectors.arango_writer.ArangoWriter", lambda **kw: writer)
+
+        result = runner.invoke(app, [
+            "selective-reload", str(tmp_path / "o.yaml"), str(tmp_path / "n.yaml"),
+            "-s", str(tmp_path / "s.json"), "--graph-name", "g",
+        ])
+        assert result.exit_code == 1, result.output
+        writer.drop_named_graph.assert_called_once_with("g")
 
     def test_selective_reload_help(self):
         result = runner.invoke(app, ["selective-reload", "--help"])

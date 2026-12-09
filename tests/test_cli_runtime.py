@@ -6,12 +6,14 @@ These complement tests/test_cli.py, which covers the file-based commands.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import click
 import pytest
 from typer.testing import CliRunner
 
+from r2g.config import ConfigManager
 from r2g.main import app
 from r2g.types import Column, ForeignKey, Schema, Table
 
@@ -182,10 +184,12 @@ class TestStream:
                 app, STREAM_ARGS + ["--schema", schema_file, "--config", config_file]
             )
         out = plain_output(result)
-        assert result.exit_code == 0, out
+        # Row errors are a failed load: exit 1, and never "Stream complete".
+        assert result.exit_code == 1, out
         assert "Skipped 1 existing collection(s)" in out
         assert "Import Errors" in out
         assert "unique constraint violated" in out
+        assert "Stream complete" not in out
 
     def test_stream_pipeline_failure_exits_1(self, schema_file, config_file):
         pipeline = MagicMock()
@@ -269,8 +273,186 @@ class TestCdcStart:
         assert "CDC start failed" in plain_output(result)
 
 
+class _StampDB:
+    """The python-arango calls r2g.freshness makes, with their real signatures."""
+
+    def __init__(self, stamps: dict | None = None):
+        self.collections: dict[str, dict] = {"_cdf_ingest": dict(stamps or {})}
+
+    def has_collection(self, name):
+        return name in self.collections
+
+    def create_collection(self, name, system=False):
+        self.collections[name] = {}
+
+    def collection(self, name):
+        docs = self.collections[name]
+
+        class _C:
+            def insert_many(self, documents, overwrite=False, raise_on_document_error=False):
+                for d in documents:
+                    docs[d["_key"]] = dict(d)
+
+            def delete(self, document, ignore_missing=False):
+                return docs.pop(document, None) is not None
+
+        return _C()
+
+
+class TestStreamR2rml:
+    """``stream --r2rml``: check before loading, clear, load, then record (#144)."""
+
+    @staticmethod
+    def _r2rml(tmp_path, schema_file, config_file, drop_table=None) -> str:
+        from r2g.r2rml import mapping_to_r2rml
+
+        schema = Schema.load_from_file(schema_file)
+        config = ConfigManager.load_config(config_file)
+        text = mapping_to_r2rml(config, schema)
+        if drop_table is not None:
+            # Keep only the TriplesMaps that do not read drop_table.
+            blocks = text.split("\n\n")
+            text = "\n\n".join(b for b in blocks if f'rr:tableName "{drop_table}"' not in b)
+        path = tmp_path / "mapping.r2rml.ttl"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def _run(self, args, db, results=None, run_check=None):
+        from r2g.streaming.pipeline import StreamingPipeline
+
+        results = results or {"documents": [], "edges": [], "elapsed_seconds": 0.1}
+
+        def fake_run(self_pipeline, graph_name=None, on_progress=None):
+            if run_check is not None:
+                run_check()
+            return results
+
+        # r2g.freshness.logger: the structlog proxy may hold a stream captured (and
+        # closed) by an earlier CliRunner invocation, as test_stream_pipeline_failure_exits_1 notes.
+        with patch("r2g.freshness.logger"), \
+             patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.connectors.base.create_source_connector"), \
+             patch.object(StreamingPipeline, "run", fake_run):
+            writer_cls.return_value.connect.return_value = db
+            result = runner.invoke(app, STREAM_ARGS + args)
+        return result, writer_cls
+
+    def test_since_is_refused(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        result = runner.invoke(app, STREAM_ARGS + [
+            "--schema", schema_file, "--config", config_file,
+            "--r2rml", r2rml, "--since", "2026-01-01",
+        ])
+        assert result.exit_code == 2
+        assert "--r2rml cannot be used with --since" in plain_output(result)
+
+    def test_unreadable_r2rml_is_refused_before_connecting(self, schema_file, config_file, tmp_path):
+        result, writer_cls = self._run(
+            ["--schema", schema_file, "--config", config_file,
+             "--r2rml", str(tmp_path / "absent.ttl"), "--drop-collections"],
+            _StampDB(),
+        )
+        assert result.exit_code == 1
+        assert "cannot read" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    def test_a_coverage_gap_is_refused_before_anything_is_written(
+        self, schema_file, config_file, tmp_path,
+    ):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file, drop_table="orders")
+        db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})
+        ran = []
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"],
+            db, run_check=lambda: ran.append(True),
+        )
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "Stream refused" in out and "table orders is not in the R2RML" in out
+        assert "Streaming pipeline failed" not in out
+        assert ran == []
+        assert db.collections["_cdf_ingest"]["orders"]["ingested_at"] == "old"
+
+    def test_records_are_cleared_before_loading_and_written_after(
+        self, schema_file, config_file, tmp_path,
+    ):
+        import hashlib
+
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old", "mapping_sha256": "x"}})
+        seen_during_load = []
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"],
+            db, run_check=lambda: seen_during_load.append(dict(db.collections["_cdf_ingest"])),
+        )
+        out = plain_output(result)
+        assert result.exit_code == 0, out
+        assert seen_during_load == [{}]  # nothing trusted while the reload runs
+        stamps = db.collections["_cdf_ingest"]
+        sha = hashlib.sha256(open(r2rml, "rb").read()).hexdigest()
+        config = ConfigManager.load_config(config_file)
+        expected = {cm.target_collection for cm in config.collections.values()} | {
+            e.edge_collection for e in config.edges
+        }
+        assert set(stamps) == expected
+        for name, doc in stamps.items():
+            assert doc["mapping_sha256"] == sha, name
+            assert doc["written_by"] == "r2g stream"
+            assert datetime.fromisoformat(doc["ingested_at"]).tzinfo is not None
+        assert "Recorded freshness" in out
+
+    def test_a_collection_with_errors_gets_no_record(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        config = ConfigManager.load_config(config_file)
+        failed = next(cm.target_collection for cm in config.collections.values())
+        db = _StampDB()
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"], db,
+            results={"documents": [], "edges": [], "elapsed_seconds": 0.1,
+                     "errors": {failed: ["boom"]}},
+        )
+        # Row errors fail the run (#158), and the failed collection still gets no record (#149).
+        assert result.exit_code == 1, plain_output(result)
+        assert failed not in db.collections["_cdf_ingest"]
+        assert set(db.collections["_cdf_ingest"]) - {failed}, "a clean collection lost its record"
+        assert f"No record for {failed}" in plain_output(result)
+
+    def test_an_unchecked_load_reports_the_fingerprints_it_removed(self, schema_file, config_file):
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file], _StampDB(),
+            results={"documents": [], "edges": [], "elapsed_seconds": 0.1,
+                     "fingerprints_cleared": ["users"]},
+        )
+        out = plain_output(result)
+        assert result.exit_code == 0, out
+        assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in out
+
+    def test_a_skipped_collection_gets_no_record(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        config = ConfigManager.load_config(config_file)
+        skipped = next(cm.target_collection for cm in config.collections.values())
+        db = _StampDB()
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections"], db,
+            results={"documents": [], "edges": [], "elapsed_seconds": 0.1, "skipped": [skipped]},
+        )
+        assert result.exit_code == 0, plain_output(result)
+        assert skipped not in db.collections["_cdf_ingest"]
+
+    def test_dry_run_checks_but_neither_clears_nor_records(self, schema_file, config_file, tmp_path):
+        r2rml = self._r2rml(tmp_path, schema_file, config_file)
+        db = _StampDB({"orders": {"_key": "orders", "ingested_at": "old"}})
+        result, _ = self._run(
+            ["--schema", schema_file, "--config", config_file, "--r2rml", r2rml, "--drop-collections", "--dry-run"], db,
+        )
+        assert result.exit_code == 0, plain_output(result)
+        assert "covers this run" in plain_output(result)
+        assert db.collections["_cdf_ingest"] == {"orders": {"_key": "orders", "ingested_at": "old"}}
+
+
 class TestCdcStartFromCatalogSource:
-    """``cdc-start --source``: PostgreSQL via its slot, Snowflake via streams (P6.16)."""
+    """``cdc-start --source``: PostgreSQL via its slot, Snowflake via streams (P6.16),
+    Delta Lake via each table's change data feed (P6.19)."""
 
     @pytest.fixture
     def catalog(self, tmp_path, monkeypatch):
@@ -278,6 +460,7 @@ class TestCdcStartFromCatalogSource:
 
         mgr = CatalogManager(str(tmp_path / "catalog"))
         mgr.add_source("sf", "snowflake", "snowflake://svc:pw@acct/CRM/CORE?warehouse=WH")
+        mgr.add_source("dl", "delta", "s3://bucket/lake")
         mgr.add_source("pg", "postgresql", "postgresql://u:p@pg/db")
         mgr.add_source("ms", "mssql", "mssql://u:p@ms/db")
         monkeypatch.setattr("r2g.main._get_catalog", lambda: mgr)
@@ -293,7 +476,9 @@ class TestCdcStartFromCatalogSource:
     def test_unsupported_source_type_is_refused(self, schema_file, config_file, catalog):
         result = runner.invoke(app, ["cdc-start", "--source", "ms", schema_file, config_file])
         assert result.exit_code == 1
-        assert "source 'ms' is sqlserver" in plain_output(result)
+        out = plain_output(result)
+        assert "PostgreSQL, Snowflake or Delta Lake" in out
+        assert "source 'ms' is sqlserver" in out
 
     def test_snowflake_refuses_last_write_wins(self, schema_file, config_file, catalog):
         result = runner.invoke(app, [
@@ -342,14 +527,14 @@ class TestCdcStartFromCatalogSource:
         '<#A> rr:logicalTable [ rr:tableName "ACCOUNT" ] ; rr:subjectMap [ rr:template "http://r/{ID}" ] .\n'
     )
 
-    def test_r2rml_needs_a_snowflake_source(self, schema_file, config_file, catalog, tmp_path):
+    def test_r2rml_needs_a_snowflake_or_delta_source(self, schema_file, config_file, catalog, tmp_path):
         path = tmp_path / "m.ttl"
         path.write_text(self._R2RML, encoding="utf-8")
         result = runner.invoke(app, [
             "cdc-start", "--source", "pg", schema_file, config_file, "--r2rml", str(path),
         ])
         assert result.exit_code == 1
-        assert "--r2rml needs a Snowflake --source" in plain_output(result)
+        assert "--r2rml needs a Snowflake or Delta Lake --source" in plain_output(result)
 
     def test_unreadable_r2rml_is_refused_before_connecting(
         self, schema_file, config_file, catalog, tmp_path,
@@ -369,9 +554,9 @@ class TestCdcStartFromCatalogSource:
         import hashlib
 
         path = self._exported(tmp_path, schema_file, config_file)
-        # r2g.cdc.snowflake_streams.logger: plan_r2rml logs, and a structlog proxy
+        # r2g.cdc.polled_capture.logger: plan_r2rml logs, and a structlog proxy
         # first used inside CliRunner keeps its (then closed) stream for later tests.
-        with patch("r2g.cdc.snowflake_streams.logger"), \
+        with patch("r2g.cdc.polled_capture.logger") as log, \
              patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
              patch("r2g.main._run_snowflake_cdc") as run_sf:
@@ -384,6 +569,8 @@ class TestCdcStartFromCatalogSource:
         assert result.exit_code == 0, plain_output(result)
         ref = run_sf.call_args.kwargs["r2rml"]
         assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        # The pre-check before ArangoDB is touched logs under Snowflake's prefix.
+        assert log.info.call_args_list[0].args == ("snowflake_cdc_mapping_checked",)
 
     @staticmethod
     def _exported(tmp_path, schema_file, config_file):
@@ -448,6 +635,247 @@ class TestCdcStartFromCatalogSource:
         assert listener_cls.call_args.kwargs["r2rml"] is ref
         listener.recorder.settle_mapping_hashes.assert_called_once()
 
+    # ── Delta Lake (P6.19) ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _handler(handler_cls):
+        handler_cls.return_value.stats.as_dict.return_value = {}
+        handler_cls.return_value.resolver.log.summary.return_value = {"total_conflicts": 0}
+
+    def test_delta_runs_the_delta_listener_on_the_sources_root(
+        self, schema_file, config_file, catalog,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_delta_cdc") as run_dl, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf, \
+             patch("r2g.cdc.pg_listener.tables_without_full_replica_identity") as replica, \
+             patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, config_file,
+                "--once", "--batch-size", "250",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        pg_cls.assert_not_called()
+        run_sf.assert_not_called()
+        replica.assert_not_called()  # a PostgreSQL-only check
+        assert handler_cls.call_args.kwargs["skip_noop_updates"] is False
+        args, kwargs = run_dl.call_args
+        assert args[0] == "s3://bucket/lake"
+        assert args[1] is handler_cls.return_value
+        assert kwargs == {"poll_interval": 60.0, "batch_size": 250, "once": True,
+                          "recover": True, "r2rml": None}
+        writer_cls.return_value.close.assert_called_once()
+
+    def test_delta_skips_the_postgresql_replica_identity_check(
+        self, tmp_path, schema_file, config_file, catalog,
+    ):
+        # A table keyed by key_fields is what triggers that check; on a delta source it
+        # would query the root as if it were a PostgreSQL connection string.
+        from r2g.config import ConfigManager
+
+        mapping = ConfigManager.load_config(config_file)
+        next(iter(mapping.collections.values())).key_fields = ["id"]
+        keyed = tmp_path / "keyed.yaml"
+        ConfigManager.save_config(mapping, str(keyed))
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.cdc.pg_listener.tables_without_full_replica_identity",
+                   return_value=["users"]) as replica, \
+             patch("r2g.main._run_delta_cdc") as run_dl:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, str(keyed), "--once",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        replica.assert_not_called()
+        run_dl.assert_called_once()
+
+    def test_delta_recovery_can_be_turned_off(self, schema_file, config_file, catalog):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_delta_cdc") as run_dl:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, config_file,
+                "--no-recover-streams", "--poll-interval", "5",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        assert run_dl.call_args.kwargs["recover"] is False
+        assert run_dl.call_args.kwargs["poll_interval"] == 5.0
+        assert run_dl.call_args.kwargs["once"] is False
+
+    def test_delta_refuses_last_write_wins(self, schema_file, config_file, catalog):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, config_file,
+                "--conflict-policy", "last_write_wins",
+            ])
+        assert result.exit_code == 1
+        assert "Delta Lake capture gives none" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    def test_delta_refuses_temporal_before_arangodb_is_touched(
+        self, schema_file, config_file, catalog,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, config_file, "--temporal",
+            ])
+        assert result.exit_code == 1
+        assert "does not write temporal versions yet" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    def test_delta_r2rml_reaches_the_listener_checked_under_its_prefix(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        import hashlib
+
+        path = self._exported(tmp_path, schema_file, config_file)
+        with patch("r2g.cdc.polled_capture.logger") as log, \
+             patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_delta_cdc") as run_dl:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, config_file, "--once",
+                "--r2rml", str(path),
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        ref = run_dl.call_args.kwargs["r2rml"]
+        assert ref.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert log.info.call_args_list[0].args == ("delta_cdc_mapping_checked",)
+
+    def test_a_delta_coverage_gap_is_refused_before_arangodb_is_touched(
+        self, schema_file, config_file, catalog, tmp_path,
+    ):
+        path = tmp_path / "m.ttl"
+        path.write_text(self._R2RML, encoding="utf-8")
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.main._run_delta_cdc") as run_dl:
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "dl", schema_file, config_file, "--r2rml", str(path),
+            ])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "CDC start refused" in out and "table users is not in the R2RML" in out
+        writer_cls.assert_not_called()
+        run_dl.assert_not_called()
+
+    @staticmethod
+    def _delta_listener(listener_cls):
+        listener = listener_cls.return_value
+        listener.recorder.settle_mapping_hashes.return_value = frozenset()
+        listener.recorder.cleared = frozenset()
+        listener.recorder.not_granted = frozenset()
+        listener.recorder.collections_by_object = {}
+        listener.coverage.unchecked = ()
+        listener.hashed = frozenset()
+        listener.discover.return_value = []
+        return listener
+
+    def test_the_delta_listener_receives_the_root_and_the_r2rml(
+        self, tmp_path, schema_file, config_file,
+    ):
+        from r2g.main import _run_delta_cdc
+        from r2g.mapping_provenance import read_r2rml
+
+        ref = read_r2rml(self._exported(tmp_path, schema_file, config_file))
+        handler = MagicMock()
+        with patch("r2g.cdc.delta_listener.DeltaLakeListener") as listener_cls:
+            listener = self._delta_listener(listener_cls)
+            order: list[str] = []
+            listener.recorder.settle_mapping_hashes.side_effect = (
+                lambda: order.append("settle") or frozenset())
+            listener.discover.side_effect = lambda: order.append("discover") or []
+            listener.run.side_effect = lambda once: order.append(f"run once={once}")
+            _run_delta_cdc(
+                "/lake", handler, MagicMock(), MagicMock(),
+                poll_interval=60.0, batch_size=100, once=True, recover=False, r2rml=ref,
+            )
+        args, kwargs = listener_cls.call_args
+        assert args[0] == "/lake" and args[1] is handler
+        assert kwargs == {"poll_interval": 60.0, "batch_size": 100, "recover": False, "r2rml": ref}
+        # Discovery reads no rows, so a run it refuses leaves the fingerprints alone.
+        assert order == ["discover", "settle", "run once=True"]
+
+    @pytest.mark.parametrize(("source_type", "hint", "not_said"), [
+        ("snowflake", "Load them with `r2g stream --r2rml` first.", "No r2g load reads a Delta"),
+        ("delta", "No r2g load reads a Delta table yet", "Load them with"),
+    ])
+    def test_the_advice_for_a_missing_fingerprint_fits_the_source(
+        self, tmp_path, schema_file, config_file, capsys, source_type, hint, not_said,
+    ):
+        from r2g.main import _settle_cdc_fingerprints
+        from r2g.mapping_provenance import read_r2rml
+
+        ref = read_r2rml(self._exported(tmp_path, schema_file, config_file))
+        listener = self._delta_listener(MagicMock())
+        listener.recorder.not_granted = frozenset({"users"})
+        _settle_cdc_fingerprints(listener, ref, source_type=source_type)
+        out = " ".join(capsys.readouterr().out.split())
+        assert "No fingerprint on users:" in out and hint in out and not_said not in out
+
+    @pytest.mark.parametrize("source", ["dl", "sf"])
+    def test_a_variable_in_the_connection_string_is_expanded(
+        self, schema_file, config_file, catalog, monkeypatch, source,
+    ):
+        # As loading reads the same catalog entry (review 1 of #192, item 3).
+        monkeypatch.setenv("LAKE_ROOT", "/data/lake")
+        monkeypatch.setenv("SF_PASSWORD", "pw2")
+        conn = {"dl": "${LAKE_ROOT}/crm", "sf": "snowflake://svc:$SF_PASSWORD@acct/CRM/CORE"}
+        catalog.update_source(source, connection_string=conn[source])
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_delta_cdc") as run_dl, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            self._handler(handler_cls)
+            result = runner.invoke(app, ["cdc-start", "--source", source, schema_file, config_file])
+        assert result.exit_code == 0, plain_output(result)
+        expected = {"dl": "/data/lake/crm", "sf": "snowflake://svc:pw2@acct/CRM/CORE"}[source]
+        assert (run_dl if source == "dl" else run_sf).call_args.args[0] == expected
+
+    @pytest.mark.parametrize("option", [
+        ["--namespace", "sales"], ["--stream-schema", "S"], ["--stream-prefix", "p_"],
+        ["--no-create-streams"], ["--create-streams"], ["--slot", "x"],
+        ["--plugin", "wal2json"], ["--no-create-slot"],
+    ])
+    def test_an_option_for_streams_or_slots_is_refused_with_a_delta_source(
+        self, schema_file, config_file, catalog, option,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["cdc-start", "--source", "dl", schema_file, config_file, *option])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "not apply to a Delta Lake source" in out
+        assert option[0].lstrip("-").removeprefix("no-") in out
+        writer_cls.assert_not_called()
+
+    def test_every_option_for_streams_or_slots_is_named_at_once(self, schema_file, config_file, catalog):
+        result = runner.invoke(app, [
+            "cdc-start", "--source", "dl", schema_file, config_file,
+            "--namespace", "sales", "--slot", "x",
+        ])
+        out = plain_output(result)
+        assert result.exit_code == 1
+        assert "--slot, --namespace do not apply" in out  # in the order the command lists them
+
+    def test_a_delta_refusal_at_discovery_closes_the_reader(self, schema_file):
+        from r2g.cdc.delta_listener import DeltaCaptureError
+        from r2g.main import _run_delta_cdc
+
+        with patch("r2g.cdc.delta_listener.DeltaLakeListener") as listener_cls:
+            listener = self._delta_listener(listener_cls)
+            listener.discover.side_effect = DeltaCaptureError("orders: no change data feed")
+            with pytest.raises(DeltaCaptureError):
+                _run_delta_cdc(
+                    "/lake", MagicMock(), MagicMock(), MagicMock(),
+                    poll_interval=60.0, batch_size=100, once=True,
+                )
+        listener.close.assert_called_once()
+        listener.run.assert_not_called()
+
     def test_source_wins_over_pg_conn_from_the_environment(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls:
@@ -468,6 +896,37 @@ class TestCdcStartFromCatalogSource:
         assert kwargs["poll_interval"] == 1.0
 
 
+class TestDeltaSourceOutsideChangeCapture:
+    """A ``delta`` source is read only by ``cdc-start`` so far (r2g-arango#145)."""
+
+    @pytest.mark.parametrize(("command", "code"), [
+        (["stream", "--source", "lake", "--schema", "{schema}", "--config", "{config}"], 1),
+        (["source", "snapshot", "lake"], 1),
+        (["source", "dump", "lake", "--tables", "orders"], 2),  # dump's code for a failed read
+    ])
+    def test_loading_or_introspecting_it_is_refused_by_name(
+        self, tmp_path, monkeypatch, schema_file, config_file, command, code,
+    ):
+        import structlog
+
+        from r2g.catalog import CatalogManager
+
+        mgr = CatalogManager(str(tmp_path / "catalog"))
+        mgr.add_source("lake", "delta", "s3://bucket/lake")
+        monkeypatch.setattr("r2g.main._get_catalog", lambda: mgr)
+        # Each command logs the refusal with log.exception. The command's own setup
+        # would cache that logger on CliRunner's stream, closed for the next case, and an
+        # earlier test may already have cached it so; the refusal is read from the output.
+        monkeypatch.setattr("r2g.main.setup_logging", lambda **_: None)
+        monkeypatch.setattr("r2g.main.log", MagicMock())
+        structlog.reset_defaults()
+        args = [a.format(schema=schema_file, config=config_file) for a in command]
+        with patch("r2g.connectors.arango_writer.ArangoWriter"):
+            result = runner.invoke(app, args)
+        assert result.exit_code == code
+        assert "A delta source is read only by `r2g cdc-start --source`" in plain_output(result)
+
+
 class TestUncheckedWritersClearFingerprints:
     """Writers not checked against an R2RML remove mapping fingerprints first (#144)."""
 
@@ -483,7 +942,7 @@ class TestUncheckedWritersClearFingerprints:
     def test_postgres_change_capture(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
              patch("r2g.cdc.pg_listener.PGReplicationListener") as pg_cls, \
-             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
+             patch("r2g.cdc.polled_capture.clear_mapping_fingerprints", return_value=frozenset({"users"})) as clear:
             pg_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
             result = runner.invoke(app, ["cdc-start", "--source", "pg", schema_file, config_file])
         assert result.exit_code == 0, plain_output(result)
@@ -494,7 +953,7 @@ class TestUncheckedWritersClearFingerprints:
     def test_kafka(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
              patch("r2g.cdc.kafka_consumer.KafkaConsumer") as consumer_cls, \
-             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints", return_value=frozenset()) as clear:
+             patch("r2g.cdc.polled_capture.clear_mapping_fingerprints", return_value=frozenset()) as clear:
             consumer_cls.return_value.run.side_effect = lambda *a, **k: clear.assert_called_once()
             result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", "cdc.users"])
         assert result.exit_code == 0, plain_output(result)
@@ -516,10 +975,50 @@ class TestUncheckedWritersClearFingerprints:
         assert result.exit_code == 0, plain_output(result)
         assert "Removed the mapping fingerprint from the _cdf_ingest record of users" in plain_output(result)
 
+    def test_selective_reload_refusal_names_the_missing_flag(self, schema_file, config_file, tmp_path,
+                                                             monkeypatch):
+        """A refusal changed nothing, but the footer said the reload stopped at the first
+        error and never said which flag was missing (review of #158, minor 6)."""
+        from r2g.config import ConfigManager
+
+        monkeypatch.delenv("PG_CONN", raising=False)
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file])
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "no source connection was given" in out
+        assert "refused; nothing was changed" in out and "--pg-conn" in out
+        assert "stopped at the first error" not in out
+        writer_cls.return_value.drop_collection.assert_not_called()
+
+    def test_selective_reload_failed_action_says_it_stopped(self, schema_file, config_file, tmp_path):
+        from r2g.config import ConfigManager
+        from r2g.selective_reload import ReloadReport
+
+        new_config = tmp_path / "new.yaml"
+        cfg = ConfigManager.load_config(config_file)
+        next(iter(cfg.collections.values())).exclude_fields = ["name"]
+        ConfigManager.save_config(cfg, new_config)
+        failed = ReloadReport(errors=[{"action": "reload_collection", "collection": "users",
+                                       "error": "boom"}])
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.selective_reload.SelectiveReloader") as reloader_cls:
+            reloader_cls.return_value.execute.return_value = failed
+            result = runner.invoke(app, ["selective-reload", config_file, str(new_config),
+                                         "--schema", schema_file, "--pg-conn", "postgresql://u:p@pg/db"])
+        out = plain_output(result)
+        assert result.exit_code == 1, out
+        assert "stopped at the first error" in out and "refused" not in out
+
     def test_kafka_refusal_clears_nothing(self, schema_file, config_file):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.kafka_consumer.KafkaConsumer"), \
-             patch("r2g.cdc.snowflake_streams.clear_mapping_fingerprints") as clear:
+             patch("r2g.cdc.polled_capture.clear_mapping_fingerprints") as clear:
             result = runner.invoke(app, ["kafka-start", schema_file, config_file, "--topics", " , "])
         assert result.exit_code == 1
         assert "No topics specified" in plain_output(result)

@@ -26,9 +26,13 @@ class EdgeTransformer:
         from_labels: list[str] | None = None,
         to_labels: list[str] | None = None,
         edge_type: str | None = None,
+        source_key_fields: list[str] | None = None,
     ) -> None:
         self.edge_def = edge_def
         self.source_table = source_table
+        #: The identity the source table's documents are keyed by, when its mapping
+        #: selects one (r2g-arango#157): an edge's ``_from`` must name that document.
+        self.source_key_fields = source_key_fields
         self.key_separator = key_separator
         self.join_mode = join_mode
         # Collection names used to build ``_from`` / ``_to`` references. These
@@ -112,7 +116,8 @@ class EdgeTransformer:
         return cls(edge_def, table, key_separator=key_separator, join_mode=True)
 
     def _vertex_key_from_pk(self, row: Dict[str, Any]) -> str:
-        return row_key(self.source_table, row, self.key_separator)
+        return row_key(self.source_table, row, self.key_separator,
+                       key_fields=self.source_key_fields)
 
     def transform_row(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if self.join_mode:
@@ -130,7 +135,7 @@ class EdgeTransformer:
                 return None
             if isinstance(val, str) and val.strip() == "":
                 return None
-            fk_parts.append(sanitize_key_component(str(val).strip()))
+            fk_parts.append(sanitize_key_component(val))
 
         try:
             src_key = self._vertex_key_from_pk(row)
@@ -159,7 +164,7 @@ class EdgeTransformer:
                 return None
             if isinstance(v, str) and v.strip() == "":
                 return None
-            from_parts.append(sanitize_key_component(str(v).strip()))
+            from_parts.append(sanitize_key_component(v))
 
         to_parts: list[str] = []
         for tf in self.edge_def.to_fields:
@@ -171,7 +176,7 @@ class EdgeTransformer:
                 return None
             if isinstance(v, str) and v.strip() == "":
                 return None
-            to_parts.append(sanitize_key_component(str(v).strip()))
+            to_parts.append(sanitize_key_component(v))
 
         from_key = self.key_separator.join(from_parts)
         to_key = self.key_separator.join(to_parts)

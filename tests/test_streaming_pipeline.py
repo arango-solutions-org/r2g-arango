@@ -421,6 +421,17 @@ class TestRunPipeline:
         args = mock_writer.create_named_graph.call_args
         assert args[0][0] == "test_graph"
 
+    def test_a_shared_edge_collection_gets_one_graph_definition(
+        self, mock_writer, shared_edge_collection
+    ):
+        """r2g-arango#160: ``stream --graph-name`` gave ArangoDB one definition per
+        relationship, and it refuses two for one collection (ERR 1920)."""
+        schema, config, expected = shared_edge_collection
+        connector = FakeConnector({"users": [], "products": [], "orders": []})
+        _pipeline(source_connector=connector, arango_writer=mock_writer,
+                  schema=schema, config=config).run(graph_name="g")
+        mock_writer.create_named_graph.assert_called_once_with("g", expected)
+
     def test_pg_session_backed_run_sets_repeatable_read(
         self, simple_schema, simple_config, mock_writer, monkeypatch
     ):
@@ -779,3 +790,299 @@ class TestSinceFiltering:
         )
         results = pipeline.run()
         assert results is not None
+
+
+# ── planned_writes (stream --r2rml, r2g-arango#144) ─────────────────
+
+
+class TestPlannedWrites:
+    def test_lists_each_document_and_edge_job(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=simple_config,
+        )
+        planned = {(p.table, p.collection, p.physical) for p in pipeline.planned_writes()}
+        assert planned == {
+            ("users", "users", "users"),
+            ("orders", "orders", "orders"),
+            ("orders", "orders_to_users", "orders_to_users"),
+        }
+
+    def test_follows_the_table_filter(self, simple_schema, simple_config, mock_writer):
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=simple_config, exclude_tables={"orders"},
+        )
+        assert [p.collection for p in pipeline.planned_writes()] == ["users"]
+
+    def test_lpg_writes_land_in_the_shared_collections(self, simple_schema, simple_config, mock_writer):
+        config = simple_config.model_copy(update={"graph_layout": "lpg"})
+        pipeline = _pipeline(
+            source_connector=MagicMock(), arango_writer=mock_writer,
+            schema=simple_schema, config=config,
+        )
+        physical = {p.collection: p.physical for p in pipeline.planned_writes()}
+        assert physical == {"users": "nodes", "orders": "nodes", "orders_to_users": "edges"}
+
+
+class TestRunRemovesFingerprints:
+    """An unchecked load removes mapping fingerprints before it writes (#144)."""
+
+    @staticmethod
+    def _stamp_db(names):
+        class Coll:
+            def __init__(self, docs):
+                self.docs = docs
+
+            def get(self, document):
+                return self.docs.get(document)
+
+            def insert_many(self, documents, overwrite=False, raise_on_document_error=False):
+                for d in documents:
+                    self.docs[d["_key"]] = dict(d)
+
+        class DB:
+            def __init__(self):
+                self.docs = {n: {"_key": n, "mapping_sha256": "ab" * 32} for n in names}
+
+            def has_collection(self, name):
+                return name == "_cdf_ingest"
+
+            def collection(self, name):
+                return Coll(self.docs)
+
+        return DB()
+
+    def _pipeline(self, simple_schema, simple_config, mock_writer, db, **kw):
+        mock_writer.db = db
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        return _pipeline(source_connector=connector, arango_writer=mock_writer,
+                         schema=simple_schema, config=simple_config, **kw)
+
+    def test_fingerprints_go_before_the_first_write(self, simple_schema, simple_config, mock_writer):
+        db = self._stamp_db(["users", "orders", "orders_to_users", "elsewhere"])
+        seen = []
+        mock_writer.ensure_collection.side_effect = lambda name, **kw: seen.append(
+            "mapping_sha256" in db.docs.get(name, {})
+        )
+        pipeline = self._pipeline(simple_schema, simple_config, mock_writer, db)
+        result = pipeline.run()
+        assert seen and not any(seen)
+        assert result["fingerprints_cleared"] == ["orders", "orders_to_users", "users"]
+        assert db.docs["elsewhere"]["mapping_sha256"] == "ab" * 32
+
+    def test_a_dry_run_removes_nothing(self, simple_schema, simple_config, mock_writer):
+        db = self._stamp_db(["users"])
+        pipeline = self._pipeline(simple_schema, simple_config, mock_writer, db, dry_run=True)
+        result = pipeline.run()
+        assert "fingerprints_cleared" not in result
+        assert db.docs["users"]["mapping_sha256"] == "ab" * 32
+
+
+class TestDropOrder:
+    """Drops happen in the order ArangoDB needs, after fingerprints go (#149)."""
+
+    def test_fingerprints_go_before_the_first_drop(self, simple_schema, simple_config, mock_writer):
+        db = TestRunRemovesFingerprints._stamp_db(["users", "orders", "orders_to_users"])
+        mock_writer.db = db
+        seen = []
+        mock_writer.drop_collection.side_effect = lambda name: seen.append(
+            "mapping_sha256" in db.docs.get(name, {})
+        ) or True
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        _pipeline(source_connector=connector, arango_writer=mock_writer, schema=simple_schema,
+                  config=simple_config, drop_collections=True).run()
+        assert seen and not any(seen)
+
+    def test_the_graph_is_dropped_before_its_collections(self, simple_schema, simple_config, mock_writer):
+        calls = []
+        mock_writer.drop_named_graph.side_effect = lambda name: calls.append(("graph", name)) or True
+        mock_writer.drop_collection.side_effect = lambda name: calls.append(("collection", name)) or True
+        connector = MagicMock()
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        _pipeline(source_connector=connector, arango_writer=mock_writer, schema=simple_schema,
+                  config=simple_config, drop_collections=True).run(graph_name="g")
+        assert calls[0] == ("graph", "g")
+        assert {c for k, c in calls[1:] if k == "collection"} == {"users", "orders", "orders_to_users"}
+
+    def test_skip_existing_drops_nothing(self, simple_schema, simple_config, mock_writer):
+        """A collection that already holds documents is skipped whole, so it keeps them."""
+        pipeline = _pipeline(source_connector=MagicMock(), arango_writer=mock_writer, schema=simple_schema,
+                             config=simple_config, drop_collections=True, skip_existing=True)
+        connector = pipeline.source_connector
+        connector.open_session.return_value.stream_rows.return_value = iter([])
+        connector.open_session.return_value.count_rows.return_value = 0
+        pipeline.run(graph_name="g")
+        mock_writer.drop_collection.assert_not_called()
+        mock_writer.drop_named_graph.assert_not_called()
+
+    @staticmethod
+    def _failing_on(table: str, *, at: str) -> MagicMock:
+        """A source whose session opens, then fails on ``table``'s count or its rows."""
+        def fail_on(name: str, **_: Any) -> Any:
+            if name == table:
+                raise OSError(f"{table} cannot be read")
+            return 0 if at == "count" else iter([])
+
+        connector = MagicMock()
+        session = connector.open_session.return_value
+        session.count_rows.side_effect = fail_on if at == "count" else (lambda name, **_: 0)
+        session.stream_rows.side_effect = fail_on if at == "rows" else (lambda name, **_: iter([]))
+        return connector
+
+    def _dropped_before_failing(self, schema, config, writer, connector, workers=1) -> list[Any]:
+        calls: list[Any] = []
+        writer.drop_named_graph.side_effect = lambda name: calls.append(("graph", name)) or True
+        writer.drop_collection.side_effect = lambda name: calls.append(name) or True
+        with pytest.raises(OSError, match="cannot be read"):
+            _pipeline(source_connector=connector, arango_writer=writer, schema=schema, config=config,
+                      drop_collections=True, workers=workers).run(graph_name="g")
+        return calls
+
+    def test_a_table_that_cannot_be_read_keeps_the_collections_after_it(
+            self, simple_schema, simple_config, mock_writer):
+        """The drops ran before anything was read, so a source that failed on the second
+        table left every collection not yet written dropped (review of #158)."""
+        calls = self._dropped_before_failing(simple_schema, simple_config, mock_writer,
+                                             self._failing_on("orders", at="count"))
+        assert calls == [("graph", "g"), "users"]
+
+    def test_a_read_that_fails_partway_through_a_table_keeps_the_later_collections(
+            self, simple_schema, simple_config, mock_writer):
+        calls = self._dropped_before_failing(simple_schema, simple_config, mock_writer,
+                                             self._failing_on("orders", at="rows"))
+        # orders' count succeeded, so its collection went; the edges it writes next did not.
+        assert calls == [("graph", "g"), "users", "orders"]
+
+    def test_an_edge_table_that_cannot_be_read_keeps_its_edge_collection(
+            self, simple_schema, simple_config, mock_writer):
+        counts: list[str] = []
+
+        def count(name: str, **_: Any) -> int:
+            counts.append(name)
+            if counts.count("orders") == 2:  # the edge job's count, after the document job's
+                raise OSError("orders cannot be read")
+            return 0
+
+        connector = MagicMock()
+        connector.open_session.return_value.count_rows.side_effect = count
+        connector.open_session.return_value.stream_rows.side_effect = lambda name, **_: iter([])
+        calls = self._dropped_before_failing(simple_schema, simple_config, mock_writer, connector)
+        assert calls == [("graph", "g"), "users", "orders"]
+
+    def test_a_failure_after_the_graph_was_dropped_defines_it_again(
+            self, simple_schema, simple_config, mock_writer):
+        self._dropped_before_failing(simple_schema, simple_config, mock_writer,
+                                     self._failing_on("orders", at="count"))
+        mock_writer.create_named_graph.assert_called_once()
+        assert mock_writer.create_named_graph.call_args.args[0] == "g"
+
+    def test_a_failure_before_any_drop_leaves_the_graph_alone(
+            self, simple_schema, simple_config, mock_writer):
+        self._dropped_before_failing(simple_schema, simple_config, mock_writer,
+                                     self._failing_on("users", at="count"))
+        mock_writer.create_named_graph.assert_not_called()
+
+    def test_a_first_table_that_cannot_be_read_drops_nothing_not_even_the_graph(
+            self, simple_schema, simple_config, mock_writer):
+        calls = self._dropped_before_failing(simple_schema, simple_config, mock_writer,
+                                             self._failing_on("users", at="count"))
+        assert calls == []
+
+    def test_parallel_workers_drop_each_collection_once_before_its_first_write(
+            self, simple_schema, simple_config, mock_writer):
+        events: list[Any] = []
+        mock_writer.drop_collection.side_effect = lambda name: events.append(("drop", name)) or True
+        connector = MagicMock()
+        connector.open_session.return_value.count_rows.return_value = 1
+        connector.open_session.return_value.stream_rows.side_effect = (
+            lambda name, **_: iter([{"id": 1, "user_id": 1, "name": "a", "total": 1}]))
+        pipeline = _pipeline(source_connector=connector, arango_writer=mock_writer, schema=simple_schema,
+                             config=simple_config, drop_collections=True, workers=4)
+        pipeline._make_writer = lambda: mock_writer  # type: ignore[method-assign]
+        original_flush = pipeline._flush_batch
+
+        def flush(w, collection, batch):
+            events.append(("write", collection))
+            return original_flush(w, collection, batch)
+
+        pipeline._flush_batch = flush  # type: ignore[method-assign]
+        pipeline.run()
+        drops = [c for k, c in events if k == "drop"]
+        assert sorted(drops) == ["orders", "orders_to_users", "users"]
+        for name in drops:
+            assert events.index(("drop", name)) < events.index(("write", name))
+
+
+class TestDropsAgainstRealSessions:
+    """The review's live cases (#158), on the real CSV and ClickHouse sessions rather than a
+    mock: neither touches its source until a table is read, so only a drop that follows the
+    read keeps the collections of the tables not yet reached."""
+
+    @staticmethod
+    def _schema_and_config() -> tuple[Schema, MappingConfig]:
+        def table(name: str, fk: bool) -> Table:
+            cols = [Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True)]
+            fks = []
+            if fk:
+                cols.append(Column(name="customer_id", data_type="integer", is_nullable=False))
+                fks.append(ForeignKey(column="customer_id", foreign_table="customers",
+                                      foreign_column="id", constraint_name=f"fk_{name}"))
+            return Table(name=name, columns=cols, primary_key=["id"], foreign_keys=fks)
+
+        orders = ("orders_2024", "orders_2025")
+        schema = Schema(tables={"customers": table("customers", False),
+                                **{n: table(n, True) for n in orders}})
+        config = MappingConfig(
+            collections={
+                "customers": CollectionMapping(source_table="customers", target_collection="customers"),
+                **{n: CollectionMapping(source_table=n, target_collection="orders") for n in orders},
+            },
+            edges=[EdgeDefinition(edge_collection="placedBy", from_collection=n, to_collection="customers",
+                                  from_field="customer_id", to_field="id") for n in orders],
+        )
+        return schema, config
+
+    def _dropped(self, connector: Any, writer: MagicMock, match: str) -> list[Any]:
+        schema, config = self._schema_and_config()
+        calls: list[Any] = []
+        writer.drop_named_graph.side_effect = lambda name: calls.append(("graph", name)) or True
+        writer.drop_collection.side_effect = lambda name: calls.append(name) or True
+        with pytest.raises(RuntimeError, match=match):
+            _pipeline(source_connector=connector, arango_writer=writer, schema=schema, config=config,
+                      drop_collections=True).run(graph_name="g")
+        return calls
+
+    def test_csv_missing_second_orders_file_keeps_the_shared_edge_collection(
+            self, tmp_path, mock_writer):
+        from r2g.connectors.csv_source import CsvConnector
+
+        (tmp_path / "customers.csv").write_text("id\n1\n2\n")
+        (tmp_path / "orders_2024.csv").write_text("id,customer_id\n1,1\n2,2\n3,1\n")
+        calls = self._dropped(CsvConnector(str(tmp_path)), mock_writer, "orders_2025")
+        # orders' first writer had read its table; placedBy's writers never ran.
+        assert calls == [("graph", "g"), "customers", "orders"]
+        mock_writer.create_named_graph.assert_called_once()
+
+    def test_csv_missing_source_directory_drops_nothing(self, tmp_path, mock_writer):
+        from r2g.connectors.csv_source import CsvConnector
+
+        calls = self._dropped(CsvConnector(str(tmp_path / "gone")), mock_writer, "customers")
+        assert calls == []
+        mock_writer.create_named_graph.assert_not_called()
+
+    def test_clickhouse_unreachable_drops_nothing(self, mock_writer, monkeypatch):
+        from r2g.connectors import clickhouse
+
+        def refuse(_: str) -> Any:
+            raise RuntimeError("Failed to connect to ClickHouse")
+
+        monkeypatch.setattr(clickhouse, "_get_client", refuse)
+        calls = self._dropped(clickhouse.ClickHouseConnector("clickhouse://h:8123/db"), mock_writer,
+                              "ClickHouse")
+        assert calls == []

@@ -259,6 +259,35 @@ class TestGenerateCreateGraphAql:
         assert "r2g_graph" in aql
 
 
+class TestSharedEdgeCollectionInTheGraphScripts:
+    """Two relationships stored in one edge collection gave two ``graph._relation`` calls for
+    it, and ArangoDB refuses the graph (ERR 1920): the import script's graph step failed."""
+
+    @staticmethod
+    def _config():
+        return MappingConfig(
+            collections={
+                n: CollectionMapping(source_table=n, target_collection=t)
+                for n, t in (("orders_2024", "orders"), ("returns", "returns"),
+                             ("customers", "customers"))
+            },
+            edges=[EdgeDefinition(edge_collection="placedBy", from_collection=n,
+                                  to_collection="customers", from_field="customer_id", to_field="id")
+                   for n in ("orders_2024", "returns")],
+        )
+
+    def test_create_graph_aql_gives_one_definition_per_edge_collection(self):
+        aql = ArangoImportGenerator(self._config()).generate_create_graph_aql("g")
+        assert aql.count("graph._relation(") == 1
+        assert 'graph._relation("placedBy", ["orders", "returns"], ["customers"])' in aql
+
+    def test_import_plan_graph_script_gives_one_definition_per_edge_collection(self):
+        graph = ArangoImportGenerator(self._config()).build_plan(graph_name="g").graph_script
+        js = shlex.split(graph.splitlines()[-1])[-1]
+        assert js.count("graph._relation(") == 1
+        assert 'graph._relation("placedBy", ["orders", "returns"], ["customers"])' in js
+
+
 class TestInvalidOnDuplicate:
     def test_raises_value_error(self, simple_config):
         with pytest.raises(ValueError, match="on_duplicate"):

@@ -9,6 +9,184 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A Delta Lake change-capture listener (#145, PRD P6.19).** `r2g.cdc.delta_listener.DeltaLakeListener`
+  keeps an ArangoDB copy current from Delta tables under one root (mapped table `T` is read from
+  `<root>/T`). Its first cycle takes a snapshot of each table at its latest version and removes
+  what the copy holds that the snapshot does not. Later cycles apply the change data feed from the
+  table's cursor: within a version, deletes and update preimages remove their key before update
+  postimages and inserts are written. The cursor is saved once a version is known to be complete,
+  so a failed write replays only that version, and a failed read also the one before it. History
+  that is gone (vacuumed, log cleaned up, a version written with the feed off) or a recreated table
+  (its Delta table id, kept with the cursor, changed) is resynced from a snapshot, unless recovery is
+  off. A table that cannot be read, or is gone since discovery, is read again next cycle; a table
+  that fails with any error does not hold back the others, which are applied and stamped. Each
+  cycle stamps `_cdf_ingest` like Snowflake capture, with r2g's clock read before the table is
+  listed. A table without the feed, or with neither a primary key nor a selected identity
+  (`key_fields`), and `--temporal`, are refused by name.
+- **`cdc-start --source` reads Delta Lake (#145, PRD P6.19).** A catalog source of the new type
+  `delta` holds a root (a directory, `file://…`, `s3://…`, `abfss://…`) as its connection string,
+  and `r2g cdc-start --source <it>` runs the Delta Lake listener on it, with `--once`,
+  `--poll-interval` (60 s by default), `--batch-size` and `--no-recover-streams`. A local root is
+  resolved to the directory's real path (`r2g.cdc.delta_listener.resolve_root`), since it names each
+  table's state; an object-store URL is kept as written. `--r2rml` checks the run against the R2RML
+  before ArangoDB is touched and keeps a fingerprint a checked load left, as for Snowflake.
+  `--temporal`, `last_write_wins` and the options for Snowflake streams and PostgreSQL slots are
+  refused before ArangoDB is touched. Object-store credentials come from the environment, as
+  delta-rs reads them. `stream`, `source dump` and `source snapshot` without `--from-file` refuse a
+  `delta` source by name (`r2g.connectors.base.SourceNotLoadable`), since r2g cannot read a Delta
+  table's schema or load one yet.
+- **`DeltaTableInfo.table_id` (#145).** `DeltaRsReader.describe` reports the table's Delta id, which
+  every write, overwrite, property change and VACUUM keeps and only a drop-and-create changes.
+
+### Changed
+
+- **`cdc-start` reads `$VAR` in a catalog source's connection string (#192).** PostgreSQL,
+  Snowflake and Delta Lake sources now expand `$VAR` and `${VAR}` from the environment, as loading
+  from the same catalog entry already did; before, the string reached the driver unexpanded.
+- **`cdc-start` says why a run stopped, without a traceback (#192).** A source the listener cannot
+  keep current (a table without the change feed, a stream that cannot be recovered) ends with
+  "CDC stopped" and the reason. A `--once` cycle in which something failed that the next run reads
+  again ends with "CDC cycle incomplete". Both exit 1, as before.
+- **The Snowflake listener's poll loop is shared (#145).** `r2g.cdc.polled_capture.CycleLoop` runs
+  both listeners: a batch that failed is retried, any other change-capture error stops the run, and
+  anything else is logged and reconnected, as Snowflake capture did. The Delta listener also retries
+  a table it could not read. A listener's `poll_interval` still paces the next cycle when it is
+  changed after the listener is built.
+- **`why_not_resyncable` takes the mapping's selected identity (#145).** With `key_fields`, a table
+  without a primary key is resyncable, since its documents are keyed by those fields. Delta Lake
+  capture passes it; Snowflake capture does not, and refuses such a table as before.
+
+### Fixed
+
+- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
+  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
+  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
+  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
+  without a view keeps its bytes and fingerprint. No new snapshot format.
+- **`source suggest-keys` and Snowflake views are now documented and tested (PRD P6.10).** The
+  behavior is unchanged since 0.16.0: with `include_views=true`, which is off by default, a
+  recognized view is reported as not evaluated and gets no proposed key, and a table that refers
+  to it gets no suggested relationship, because the view has no key to point at. A reviewed key
+  overlay declaring the view's key and the reference restores both.
+
+## [0.19.2] — 2026-12-07
+
+### Fixed
+
+- **An ontology that maps two classes to one table imports both (#187, PRD P6.12).** The import
+  built one collection per source table, so when two classes mapped the same table the second
+  replaced the first: the mapping kept one collection, named and classed after whichever class the
+  bundle listed last, and the reconciliation report said nothing. Under a control plane the
+  collection's class decides who may change and load it, so the other class's policy no longer
+  applied. Now each class becomes its own collection. A table that one class maps keeps the
+  table's name as its key, so existing imports are unchanged; a table that several classes map gets
+  one collection per class, keyed by the class, and a relationship on it names its class's
+  collection (P1.10). The reconciliation report refuses three cases instead of guessing: classes on
+  one table that select different identities, a relationship end whose class is not on its table,
+  and a class whose collection key is also another table's.
+
+## [0.19.1] — 2026-12-07
+
+### Changed
+
+- **r2g accepts relational-schema-analyzer 0.18.** The pin widens from `>=0.17.0,<0.18.0` to
+  `>=0.17.0,<0.19.0`, in the core dependencies and the `ontology` extra, so r2g installs beside a
+  consumer that needs 0.18. Nothing r2g produces changes: 0.18.0 adds bulk-read sessions to its
+  DuckDB and Databricks connectors, which r2g does not use, and leaves the analysis output and
+  every schema fingerprint as they were.
+- **A table may be mapped to more than one document collection in the Studio, the MCP server and
+  a migration (PRD P1.11, P14.9, P14.18).** 0.19.0 loads such a mapping into every collection on
+  every path, but `validate_config` still refused it with "a load writes only one of them, so map
+  it once", which no longer held. That refusal came from 0.12.0's sensitive-field gate fix: while a
+  load wrote only one of the collections, the gate could exclude a column from one while the other
+  was written. Each collection is now gated on its own fields, and a security review tried fifteen
+  mappings (a decoy collection first and last, masks, exclusions and expressions on one but not
+  the other, three collections) on the load and migrate routes without getting a sensitive column
+  through, so the refusal is gone. Three things it covered for are fixed with it:
+  - **A change to a collection is checked under every class its table is mapped to.** A second
+    collection added on another class's table under one's own class was approved on that class
+    alone, and the owner's next load wrote the table's rows into it. Under a control plane, adding,
+    changing or removing a collection now also needs the classes of the other collections mapped
+    from the same table.
+  - **The entitlement report's edge levels no longer depend on the order of the collections.** An
+    edge takes the level of the collection its end uses (the highest of the table's collections
+    while the end is unnamed), so the suggested RBAC and the Rego policy grant it at that level.
+    `collection_levels`, keyed by source table, holds the highest of the table's collections.
+  - **A cross-source join-key binding names each collection that stores the key** (P6.7), not the
+    last one mapped from the table, which might exclude the column. A table mapped once binds as
+    before.
+
+## [0.19.0] — 2026-12-07
+
+### Changed
+
+- **A relationship on a table mapped to more than one collection names the collection it uses
+  (#176, PRD P1.10).** A relationship names its ends by source table, so where a mapping maps one
+  table to two collections it did not say which one it meant. The loader (bulk, streaming and
+  CDC), the named graph and the CSI and R2RML exports used the last collection mapped from the
+  table and the arangoimport script the first, so which collection got the edges depended on the
+  order of the mapping, while the permission check on a governed change counted every one. A
+  relationship now names the collection in `from_target_collection` / `to_target_collection` (its
+  `target_collection`), and every reader uses it. **A mapping that leaves it out is refused** on
+  every load path, and `validate_config` reports it, naming the relationship, the table and the
+  collections it could mean: such a mapping loaded until now, into the last collection mapped. To
+  keep the behaviour it had, name that collection; to put the relationship on both, write it twice,
+  once naming each. A mapping that maps each table once needs no change, and its file does not
+  change.
+- **The `ui` extra excludes only opentelemetry-api 1.46.0 (#168).** 0.18.0 capped it below 1.46,
+  because 1.46.0 made `get_logger`'s `version` keyword-only and FastAPI's request telemetry, which
+  passes it positionally, failed every Studio request. opentelemetry-api 1.46.1 restores positional
+  arguments (opentelemetry-python#6018), so the Studio now installs with 1.46.1 and later; only
+  1.46.0 is excluded.
+- **What polled change capture shares has its own module (#145).** The freshness recorder, the
+  per-target state document, the mapping-fingerprint check and the resync helpers move from
+  `r2g.cdc.snowflake_streams` to `r2g.cdc.polled_capture`, so the Delta Lake listener (PRD P6.19)
+  can use the same code. Snowflake change capture behaves as before: the same stamps, state
+  documents, errors and log events. Import `STREAM_STATE_COLLECTION`, `ARANGO_MAX_KEY_LENGTH` and
+  `clear_mapping_fingerprints` from `r2g.cdc.polled_capture`, and `FRESHNESS_COLLECTION` from
+  `r2g.freshness`; `r2g.cdc.snowflake_streams` no longer has them. `FreshnessRecorder`,
+  `StreamWatermark`, `CycleResult` and `plan_r2rml` live in `r2g.cdc.polled_capture` and still import
+  from `r2g.cdc.snowflake_streams`. A `FreshnessRecorder` built without a label now writes
+  `written_by: "r2g change capture"` on its stamps, where it wrote the Snowflake listener's label;
+  the Snowflake listener passes its own. PostgreSQL change capture, `kafka-start` and
+  `selective-reload` now log `cdc_mapping_hashes_settled` where they logged
+  `snowflake_cdc_mapping_hashes_settled`.
+
+### Fixed
+
+- **A table mapped to more than one collection is loaded into each of them by the streaming load
+  and change capture (#179, PRD P1.11).** Both kept one mapping per table, the last one mapped, so
+  `r2g stream` never wrote the table's other collections, and CDC updated only that one, leaving the
+  rest as they were at the last bulk load; a relationship naming one of the others (P1.10) could
+  point at a document that was never written. Each now writes every collection, as `transform-all`
+  and the arangoimport scripts already did: the streaming load runs one job per collection (reading
+  the table once for each), and CDC inserts, updates and deletes reach every collection. A resync
+  writes and sweeps each collection, and refuses to sweep when rows came back but any of them
+  received no document (the check looked only at the first). The R2RML provenance hash is recorded
+  on each collection the R2RML covers. A table mapped to one collection behaves as before.
+- **The Studio's edge editor stores an end by its source table (#176).** It stored the name of the
+  collection picked, which the backend reads as a table, so an edge drawn to a renamed collection
+  failed validation. It stores the table, and the collection too where the table is mapped to more
+  than one. Saving the editor no longer drops the relationship's ontology property.
+- **The visualizer draws a relationship at the collection it uses**, not at its table's name, which
+  added a node of its own for a collection renamed from its table (#176).
+- **The sample mapping's relationship names its target table** (`users`), not its collection
+  (`user_vertices`), which `validate_config` refuses.
+
+## [0.18.0] — 2026-12-04
+
+### Added
+
+- **A Delta Lake reader for change capture (#145, PRD P6.19).** `r2g.cdc.delta_lake.DeltaRsReader`
+  (new `delta` extra: `deltalake`, `pyarrow`) describes a Delta table, reads a snapshot at a
+  version in batches, and reads a version range of its change data feed in commit order, every
+  removal of a commit (`delete`, `update_preimage`) before its writes (an overwrite deletes and
+  re-inserts a key in one commit). Memory follows the batch size, not the size of a commit. It
+  refuses, with `ChangeFeedUnavailable`, a version written while `delta.enableChangeDataFeed` was
+  off (delta-rs would return the whole contents of the files it rewrote, as deletes and inserts),
+  a range past the latest version, and history removed by `VACUUM` or log cleanup; any other read
+  failure is a `DeltaReadError`. `DeltaTableReader` is the contract a Databricks SQL backend will
+  implement. No loader uses it yet.
 - **A read-only view of a project's exported mapping (#54, PRD P14.19).** `r2g export-csi --project
   NAME` and `r2g export-r2rml --project NAME` export a catalog project's mapping against the latest
   snapshot of its source, to the project's directory, each with a receipt of its inputs. They refuse
@@ -35,19 +213,108 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output is separate work.
   The column check covers declared expression sources, pass-through targets and AQL `@column`
   references. KSQL and Python text is opaque, so a column named only there is not checked.
+- **`r2g stream --r2rml FILE` records which mapping loaded the copy, and when (#144, PRD P6.18).**
+  The run is checked against the R2RML before anything is written. The `_cdf_ingest` record of each
+  collection it will load is deleted first, so a reload in progress or a failed one is never read
+  as current. After the load, each collection that loaded without errors gets a new record:
+  `ingested_at` (when loading began) and, where the file covers every write into it,
+  `mapping_sha256`. Collections with errors get none, including errors reported under an LPG
+  label or a name an edge type shares. Under a table filter, a checked load that cannot replace a
+  collection whole, because tables outside the run also write into it, is refused before anything
+  is written.
+  `--dry-run` runs the check without `--drop-collections`.
+  `--r2rml` needs a load that replaces each collection whole (`--drop-collections` with
+  `--on-duplicate replace` or `error`, not `--skip-existing`) and is refused with `--since`, which
+  does not apply deletes. Without `--r2rml`, `stream` writes no records, but
+  `StreamingPipeline.run` now removes `mapping_sha256` from the record of every collection a load
+  will write, before writing, for every caller (the CLI, the Studio's load, MCP's `start_load`, a
+  selective reload): an unchecked load must not keep a checked load's fingerprint.
+- `r2g.freshness` holds what both loaders use to write `_cdf_ingest` (`FRESHNESS_COLLECTION`,
+  `write_load_stamps`, `clear_stamps`); `StreamingPipeline.planned_writes()` lists what a run will
+  write.
+- `r2g selective-reload --graph-name` names the graph that holds the reloaded collections, so it
+  is dropped (collections kept) before the plan and restored after it; `--pg-schema` names the
+  source schema to reload from.
+
+### Changed
+
+- `stream`, `selective-reload` and `source dump` exit 1 after row, action or table failures, where
+  they printed a success line and exited 0; `stream --r2rml` still records each collection that
+  loaded without errors first. `source dump` reads from the latest snapshot's schema unless
+  `--pg-schema` is given.
+- A selective reload refuses, before any change, a plan that reloads data when no source
+  connection, schema and mapping are given; it used to drop, skip the reload and report no error.
+  It stops at the first failed action, treats row errors as a failed reload, and refuses a rename
+  when the new name already holds documents.
+- A selective reload's refusal names what is missing (the CLI: pass `--pg-conn`), and a graph
+  restored after a failed plan reports how many of its saved edge definitions came back.
+- `catalog resync-classifications` exits 1, with the catalog's error, and keeps the stored
+  classifications when the catalog could not be read for them. `catalog import-source` in that case
+  exits 1 and stores no source; it used to store an empty map, which read every column as public.
+- **Partial runs replace shared collections in place.** A run limited to some tables (a table
+  filter or a selective reload) no longer drops a collection that tables outside the run also
+  write. Its rows are replaced in place only with `--on-duplicate replace`, the default; rows
+  deleted at the source stay until a full load; and in a shared edge collection, an edge whose
+  foreign key changed keeps its old edge beside the new one.
+- **A padded `CHAR(n)` foreign key no longer matches an unpadded key.** Edge endpoints are no
+  longer trimmed (see Fixed), so a padded `CHAR(n)` foreign key that references an unpadded
+  `VARCHAR` key, which used to match after trimming, now gives an edge to no document. Pad or trim
+  the two columns alike in the source.
 
 ### Fixed
 
-- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
-  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
-  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
-  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
-  without a view keeps its bytes and fingerprint. No new snapshot format.
-- **`source suggest-keys` and Snowflake views are now documented and tested (PRD P6.10).** The
-  behavior is unchanged since 0.16.0: with `include_views=true`, which is off by default, a
-  recognized view is reported as not evaluated and gets no proposed key, and a table that refers
-  to it gets no suggested relationship, because the view has no key to point at. A reviewed key
-  overlay declaring the view's key and the reference restores both.
+- **The Studio no longer fails every request on a fresh install (#168).** opentelemetry-api
+  1.46.0 changed a function FastAPI 0.165.1 calls on each request, so every request failed with a
+  `TypeError`. The `ui` extra now caps `opentelemetry-api` below 1.46. This works around the
+  upstream break and will be removed once FastAPI fixes it.
+- **Loads no longer lose data while reporting success.**
+  - The generated import script's graph step dropped the graph *with its collections* on every
+    re-run, emptying what it had just loaded. It now drops only the graph definition.
+  - `stream --drop-collections` drops each target collection once, by the first table that writes
+    it, after that table's row count has been read, and only when every table that writes it has
+    a job in the run. A collection shared by two tables, two relationships or every LPG type was
+    emptied by each writer in turn, and a selective reload of one table erased the other tables'
+    rows. A source that fails to read, at the start or partway through, leaves the collections of
+    the tables not yet reached as they were, and a named graph the run dropped is defined again.
+    With `--skip-existing` nothing is dropped.
+  - A selective reload drops the named graph before dropping its collections (ArangoDB refused
+    every such drop) and restores it afterwards, including after a failed plan.
+  - `transform-all` appends when two mappings share a target collection instead of overwriting.
+  - A named graph over an edge collection that several relationships share gets one edge
+    definition with the union of their endpoints, from the streaming load, a selective reload,
+    and the graph step of the generated import scripts (`generate-import`, `generate-csv-import`,
+    the Studio's import preview). Two definitions of one collection made ArangoDB refuse the graph
+    (ERR 1920), so a successful selective reload then failed its rebuild and the script's graph
+    step failed.
+- **Wrong values loaded silently.**
+  - CSV dumps read the table's text columns as text (`00789` stays `00789`, `007` stays `007`).
+  - An edge's endpoint keeps a padded key as the target's `_key` does.
+  - ClickHouse rows keep their values under the right names when a table has a MATERIALIZED or
+    ALIAS column; `LowCardinality(Nullable(…))` columns are nullable.
+- **OpenMetadata classifications.** Every page of a list is read, and two tables of the same name
+  in one database keep both tables' tags and the more restrictive tier.
+- **An ontology mapping's identity keys its documents (#157, PRD P6.13).** The ontology import
+  selects each collection's identity (the declared key, else the primary key, else the single
+  UNIQUE key), but the mapping dropped it, so a view was keyed by all its columns: changing any
+  value gave a new document on reload or CDC, and no edge could point at it. The identity is now
+  `CollectionMapping.key_fields`, written only when it is not the primary key, so other mappings
+  keep their bytes. Document keys, `_from`, CDC deletes, the R2RML subject, the CSI and the
+  sensitive-key check follow it, and edges into a view by its identity load. A load refuses an
+  identity that is not the table's primary key or one of its UNIQUE keys, or two that disagree
+  for one table; the ontology import refuses such a declared key (`identity-not-approved`), and
+  CSV-direct import refuses a mapping that selects one (use JSONL mode). Every document mapping
+  of one table must key it alike, a mapping without `key_fields` included. The Studio keeps it
+  when it saves a mapping, and no longer reports such a view as keyless. A UNIQUE identity may
+  hold a NULL: such a row is reported as not loaded (`stream`, `transform-all` and
+  `transform-nodes` exit 1) and the rest load. Changing `key_fields` reloads the table and the
+  edges into and out of it (`selective-reload`). `cdc-start` refuses a PostgreSQL table keyed by
+  a selected identity unless it has `REPLICA IDENTITY FULL`, since a DELETE otherwise carries
+  only the primary key, and a change whose identity cannot be read counts as failed rather than
+  being dropped. For a sensitive declared primary key, `entitlements report` and a refused load
+  now name the unique keys it could be keyed by instead.
+- `transform-nodes` finds a table's mapping by its source table when the mapping names the
+  collection otherwise, so it applies that mapping's renames as `transform-all` does; it used
+  to write the table's columns unrenamed.
 
 ## [0.17.0] — 2026-12-03
 
@@ -267,6 +534,28 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
+  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
+  run left the first run's extra chunk files beside a manifest that did not list them. A run that
+  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
+  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
+  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
+  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
+  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
+  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
+  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
+  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
+  kept, except one at a path the new run writes, which is overwritten as before, and anything at
+  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
+  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
+  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
+  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
+  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
+  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
+  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
+  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
+  which the next run removes.
+
 - **A failed connection can no longer print a credential (#118).** MySQL, SQL Server and
   PostgreSQL put the driver's error text in their message and chained the driver's exception,
   which any traceback prints raw. Snowflake masked its message, but only the password as given,
@@ -379,27 +668,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load wrote documents and edge endpoints that a later stream or CDC run could not
   find. A separator containing `[` or `]`, which `--merge-attributes` cannot express,
   is now refused with a pointer to JSONL mode.
-- **A Forge bulk run replaces what an earlier run wrote (#94).** `BulkWriter`, `write_bulk`,
-  `generate_bulk` and `forge generate --bulk` wrote into whatever `out_dir` held. A second, smaller
-  run left the first run's extra chunk files beside a manifest that did not list them. A run that
-  failed part-way rewrote chunks under the earlier run's `forge.bulk.json`, whose SHA-256s then no
-  longer matched. A run is now written to `out_dir/.forge-staging/` and moved in once every file is
-  written. A run that fails before that leaves `out_dir` as it was, and a failed first run leaves no
-  `out_dir`. A directory where the run writes a file, a `data` that is not a directory, or an
-  `out_dir` or `data` that is not writable fails the run before anything moves. Moving in removes
-  the chunks the earlier manifest lists, each only if it still holds the SHA-256 recorded there, and
-  every file at one of Forge's fixed names (`forge.sql`, `forge.rows.json`, `forge.load.py`, …),
-  whoever wrote it, including those of another mode or dialect. Every other file in `out_dir` is
-  kept, except one at a path the new run writes, which is overwritten as before, and anything at
-  `out_dir/.forge-staging`, which Forge uses as its staging directory and removes. **What changes
-  for a caller:** Forge files from an earlier run of another mode or dialect are removed. A
-  directory where the run writes a file raises `ForgeError` instead of `IsADirectoryError`.
-  `out_dir` and `data/` must be writable directories; a non-writable one is refused before anything
-  changes. While a run moves in, `out_dir` holds the earlier run and the new one in full, about
-  twice the disk of one run; on `main` a run overwrote the earlier chunks in place. A run that fails
-  or is killed while it moves in leaves `out_dir` with no manifest, and its leftover chunks, and the
-  earlier run's, stay until removed by hand. A run killed earlier leaves `out_dir/.forge-staging/`,
-  which the next run removes.
 
 ### Security
 
@@ -1738,7 +2006,11 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...v0.19.2
+[0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0

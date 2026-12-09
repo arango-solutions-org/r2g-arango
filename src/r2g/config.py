@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Set
+from typing import Any, Dict, Literal, Set
 
 import yaml
 
 from r2g.expressions import ExpressionError, compile_expression
-from r2g.keys import row_key_columns
+from r2g.keys import approved_keys, row_key_columns
 from r2g.naming import unique_edge_collection_name
 from r2g.types import (
     RESERVED_ATTRIBUTES,
@@ -239,21 +239,6 @@ def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
     }
     collection_tables = set()
 
-    # A load writes one document collection per table (the last it finds), so a second
-    # one on the same table is never loaded, and a mapping that has one says something
-    # the load does not do: a migration would govern and gate one collection and write
-    # the other.
-    by_table: dict[str, list[str]] = {}
-    for key, cm in config.collections.items():
-        if cm.collection_type == "document":
-            by_table.setdefault(cm.source_table, []).append(key)
-    for src, keys in by_table.items():
-        if len(keys) > 1:
-            issues.append(
-                f"Table '{src}' is mapped by more than one document collection "
-                f"({', '.join(keys)}); a load writes only one of them, so map it once"
-            )
-
     for key, cm in config.collections.items():
         src = cm.source_table
         if src not in schema.tables:
@@ -315,7 +300,8 @@ def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
 
     for key, cm in config.collections.items():
         src = cm.source_table
-        if src in schema.tables and not schema.tables[src].primary_key:
+        # A selected identity (key_fields, #157) keys the documents instead.
+        if src in schema.tables and not schema.tables[src].primary_key and not cm.key_fields:
             issues.append(
                 f"Collection '{key}': source table '{src}' has no primary key; "
                 f"documents are keyed by all column values; identical rows "
@@ -359,24 +345,176 @@ class UnreachableEdgeError(ValueError):
     """A mapping would load edges that point at no document (r2g-arango#154)."""
 
 
+def selected_keys(config: MappingConfig) -> dict[str, list[str]]:
+    """Each source table's selected identity (``CollectionMapping.key_fields``), for the
+    tables whose document mapping selects one (r2g-arango#157). A table absent here is
+    keyed by its primary key, or by every column without one."""
+    out: dict[str, list[str]] = {}
+    for cm in config.collections.values():
+        if cm.collection_type == "document" and cm.key_fields:
+            out.setdefault(cm.source_table, list(cm.key_fields))
+    return out
+
+
+def loader_key(schema: Schema, config: MappingConfig, table_name: str) -> list[str]:
+    """The columns ``table_name``'s documents are keyed by under ``config``, in order."""
+    return row_key_columns(schema.tables[table_name],
+                           key_fields=selected_keys(config).get(table_name))
+
+
+def key_field_issues(schema: Schema, config: MappingConfig) -> list[str]:
+    """Selected identities a load could not honour (P6.13, r2g-arango#157).
+
+    ``key_fields`` must be an approved key of its table, the primary key or one of its
+    UNIQUE keys, in that key's column order, because two rows sharing a value of anything
+    else would collapse into one document. Every document mapping of one table must agree
+    on it, and an edge collection has no identity of its own to select.
+    """
+    out: list[str] = []
+    chosen: dict[str, tuple[str, list[str]]] = {}
+    for name, cm in config.collections.items():
+        if not cm.key_fields:
+            continue
+        if cm.collection_type != "document":
+            out.append(f"Collection '{name}' selects key_fields, but it is an edge collection; "
+                       "only a document collection has an identity to select")
+            continue
+        table = schema.tables.get(cm.source_table)
+        if table is None:
+            continue
+        key = list(cm.key_fields)
+        approved = approved_keys(table)
+        if key not in approved:
+            choices = "; ".join(f"({', '.join(k)})" for k in approved) or "none"
+            out.append(
+                f"Collection '{name}' keys {cm.source_table} by ({', '.join(key)}), which is "
+                f"not its primary key or one of its UNIQUE keys (approved: {choices}); rows "
+                "sharing a value would collapse into one document")
+    # Every document mapping of one table keys it alike. A mapping without key_fields
+    # keys it by its primary key, or every column, so it disagrees with one that selects
+    # another identity: edges would point at one collection's keys and miss the other's.
+    for name, cm in config.collections.items():
+        if cm.collection_type != "document" or cm.source_table not in schema.tables:
+            continue
+        key = list(cm.key_fields)
+        earlier = chosen.setdefault(cm.source_table, (name, key))
+        if earlier[1] != key:
+            def shown(k: list[str]) -> str:
+                return f"({', '.join(k)})" if k else "its default key (no key_fields)"
+            out.append(
+                f"Collections '{earlier[0]}' and '{name}' key {cm.source_table} by "
+                f"{shown(earlier[1])} and {shown(key)}; one table has one identity")
+    return out
+
+
+class AmbiguousEdgeEndError(UnreachableEdgeError):
+    """A relationship's end names a table the mapping maps to several collections and
+    does not say which one it uses, or names a collection not mapped from it (#176)."""
+
+
+EdgeEnd = Literal["from", "to"]
+
+
+def table_collections(config: MappingConfig, table: str) -> list[CollectionMapping]:
+    """The collections ``table`` is mapped to that a relationship can start or end at:
+    its document collections, or every mapping of it when it has none."""
+    found = [cm for cm in config.collections.values() if cm.source_table == table]
+    return [cm for cm in found if cm.collection_type == "document"] or found
+
+
+def _end_of(edge: EdgeDefinition, end: EdgeEnd) -> tuple[str, str | None, str]:
+    if end == "from":
+        return edge.from_collection, edge.from_target_collection, "from_target_collection"
+    return edge.to_collection, edge.to_target_collection, "to_target_collection"
+
+
+def edge_end_collections(
+    config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd
+) -> list[CollectionMapping]:
+    """The collections ``edge``'s ``end`` uses: the one it names in
+    ``from_target_collection`` / ``to_target_collection``, else every collection its
+    table is mapped to. More than one only for a mapping :func:`edge_end_problems`
+    refuses, which a permission check reads as every one counting (#176)."""
+    table, named, _ = _end_of(edge, end)
+    found = table_collections(config, table)
+    if named:
+        return [cm for cm in found if cm.target_collection == named]
+    return found
+
+
+def _edge_end_problem(config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd) -> str | None:
+    table, named, field = _end_of(edge, end)
+    found = table_collections(config, table)
+    names = [cm.target_collection for cm in found]
+    label = (f"Relationship '{edge.edge_collection}' "
+             f"({edge.from_collection} -> {edge.to_collection})")
+    if named:
+        if named in names:
+            return None
+        mapped = f"it is mapped to {', '.join(names)}" if names else "it is not mapped"
+        return (f"{label} sets {field} to '{named}', which is not a collection mapped "
+                f"from {table}; {mapped}")
+    if len(names) > 1:
+        return (f"{label}: the mapping maps {table} to {len(names)} collections "
+                f"({', '.join(names)}), so the relationship must say which one it uses; "
+                f"set {field} to one of them")
+    return None
+
+
+def edge_end_problems(config: MappingConfig) -> list[str]:
+    """Relationship ends that do not resolve to exactly one collection (r2g-arango#176):
+    the end's table is mapped to more than one collection and the relationship does not
+    name one, or it names a collection not mapped from that table."""
+    out: list[str] = []
+    for edge in config.edges:
+        for end in ("from", "to"):
+            problem = _edge_end_problem(config, edge, end)
+            if problem:
+                out.append(problem)
+    return out
+
+
+def edge_end_mapping(
+    config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd
+) -> CollectionMapping | None:
+    """The collection mapping ``edge``'s ``end`` resolves to, the one rule every reader
+    of the mapping uses (r2g-arango#176). None when the end's table is not mapped, where
+    callers use the name as written, as they always have. Raises
+    :class:`AmbiguousEdgeEndError` for an end :func:`edge_end_problems` reports, rather
+    than picking one."""
+    problem = _edge_end_problem(config, edge, end)
+    if problem:
+        raise AmbiguousEdgeEndError(problem)
+    found = edge_end_collections(config, edge, end)
+    return found[0] if found else None
+
+
+def edge_end_collection(config: MappingConfig, edge: EdgeDefinition, end: EdgeEnd) -> str | None:
+    """The name of the collection :func:`edge_end_mapping` resolves ``end`` to."""
+    cm = edge_end_mapping(config, edge, end)
+    return cm.target_collection if cm is not None else None
+
+
 def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     """Edges a load would write pointing at no document (r2g-arango#154).
 
     An edge's ``_to`` is built from the child row's ``from_fields`` values, joined in
-    order, and its target's documents are keyed by their loader key (the primary key in
-    key order, or every column without one). So an edge reaches its target only when its
+    order, and its target's documents are keyed by their loader key (the identity the
+    mapping selected, else the primary key in key order, else every column). So an edge
+    reaches its target only when its
     ``to_fields`` are exactly that key, in that order: one that targets another UNIQUE
     key, or names a composite key's columns in another order, does not. A join table
     mapped as an edge collection builds ``_from`` and ``_to`` from its two foreign keys
     the same way, so each must reference its parent's loader key. No edge is resolved
     any other way yet, so such a mapping is refused rather than loaded.
     """
-    out: list[str] = []
+    out: list[str] = key_field_issues(schema, config) + edge_end_problems(config)
+    selected = selected_keys(config)
     for edge in config.edges:
         target = schema.tables.get(edge.to_collection)
         if target is None or edge.from_collection not in schema.tables or not edge.to_fields:
             continue
-        key = row_key_columns(target)
+        key = row_key_columns(target, key_fields=selected.get(edge.to_collection))
         if list(edge.to_fields) != key:
             label = edge.edge_collection
             out.append(
@@ -393,7 +531,7 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
             parent = schema.tables.get(fk.foreign_table)
             if parent is None:
                 continue
-            key = row_key_columns(parent)
+            key = row_key_columns(parent, key_fields=selected.get(fk.foreign_table))
             if list(fk.foreign_columns) != key:
                 out.append(
                     f"Join table '{cm.source_table}' (edge collection '{name}') points at "
@@ -406,7 +544,8 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
 
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
-    document. Every load path calls this; ``validate_config`` reports the same."""
+    document, and every selected identity a load could not honour (:func:`key_field_issues`).
+    Every load path calls this; ``validate_config`` reports the same."""
     problems = unreachable_edges(schema, config)
     if problems:
         raise UnreachableEdgeError("; ".join(problems))
@@ -416,18 +555,20 @@ class ConfigManager:
     """Load, save, and synthesize table-to-graph mapping configuration."""
 
     @staticmethod
-    def target_by_source_table(config: MappingConfig) -> dict[str, str]:
-        """Map each collection's ``source_table`` to its ``target_collection``.
+    def edge_ends(config: MappingConfig, edge: EdgeDefinition) -> tuple[str, str]:
+        """The collections ``edge`` starts and ends at.
 
         Edge ``from_collection`` / ``to_collection`` reference *source-table*
-        keys; this lookup resolves them to the collection names that actually
-        hold the data, so renames don't break edge endpoints. Shared by the
-        named-graph builder and every edge-transformer construction site.
+        keys; this resolves them to the collection names that actually hold the
+        data, so renames don't break edge endpoints, through the one rule every
+        reader uses (:func:`edge_end_collection`, r2g-arango#176). An end whose
+        table is not mapped keeps the name as written. Shared by the named-graph
+        builder and every edge-transformer construction site.
         """
-        return {
-            cm.source_table: cm.target_collection
-            for cm in config.collections.values()
-        }
+        return (
+            edge_end_collection(config, edge, "from") or edge.from_collection,
+            edge_end_collection(config, edge, "to") or edge.to_collection,
+        )
 
     @staticmethod
     def graph_edge_definitions(config: MappingConfig) -> list[dict[str, Any]]:
@@ -445,19 +586,20 @@ class ConfigManager:
             from r2g.lpg import graph_edge_definition
 
             return [graph_edge_definition(config.lpg)]
-        target_by_source = ConfigManager.target_by_source_table(config)
-        defs: list[dict[str, Any]] = []
+        # One definition per edge collection: relationships that share one get the union of
+        # their endpoints, as ArangoDB refuses two definitions of a collection (ERR 1920).
+        defs: dict[str, dict[str, Any]] = {}
         for edge in config.edges:
-            defs.append({
+            d = defs.setdefault(edge.edge_collection, {
                 "edge_collection": edge.edge_collection,
-                "from_vertex_collections": [
-                    target_by_source.get(edge.from_collection, edge.from_collection)
-                ],
-                "to_vertex_collections": [
-                    target_by_source.get(edge.to_collection, edge.to_collection)
-                ],
+                "from_vertex_collections": [],
+                "to_vertex_collections": [],
             })
-        return defs
+            for key, name in zip(("from_vertex_collections", "to_vertex_collections"),
+                                 ConfigManager.edge_ends(config, edge)):
+                if name not in d[key]:
+                    d[key].append(name)
+        return list(defs.values())
 
     @staticmethod
     def generate_default_config(

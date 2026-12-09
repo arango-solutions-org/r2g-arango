@@ -68,18 +68,29 @@ def _unique(terms: Iterable[str | None]) -> tuple[str | None, ...]:
 
 
 def edge_where(edge: EdgeDefinition) -> str:
-    """A relationship's full identity: two relationships may share an edge collection."""
-    return (f"edges/{edge.edge_collection}({edge.from_collection}."
-            f"{','.join(edge.from_fields)} -> {edge.to_collection}."
+    """A relationship's full identity: two relationships may share an edge collection,
+    and two may differ only in the collection an end uses (``table[collection]``, only
+    where one is named, so an identity written before r2g-arango#176 is unchanged)."""
+    def end(table: str, named: str | None) -> str:
+        return f"{table}[{named}]" if named else table
+
+    return (f"edges/{edge.edge_collection}("
+            f"{end(edge.from_collection, edge.from_target_collection)}."
+            f"{','.join(edge.from_fields)} -> "
+            f"{end(edge.to_collection, edge.to_target_collection)}."
             f"{','.join(edge.to_fields)})")
 
 
-def start_classes(config: MappingConfig, table: str) -> tuple[str | None, ...]:
-    """The classes of the table a relationship starts from. ``from_collection`` names a
-    source table; a mapping may map it more than once, and then every one counts."""
-    found = [c for c in config.collections.values() if c.source_table == table]
-    if not found and table in config.collections:
-        found = [config.collections[table]]
+def start_classes(config: MappingConfig, edge: EdgeDefinition) -> tuple[str | None, ...]:
+    """The classes a relationship starts from, by the rule every reader of the mapping
+    uses (r2g-arango#176): the collection it names, where its table is mapped more than
+    once. A mapping that leaves that unnamed is refused at load; until then every
+    collection of the table counts, so a change is never checked against too few."""
+    from r2g.config import edge_end_collections
+
+    found = edge_end_collections(config, edge, "from")
+    if not found and edge.from_collection in config.collections:
+        found = [config.collections[edge.from_collection]]
     return _unique(c.term for c in found) if found else (PROJECT_WIDE,)
 
 
@@ -93,6 +104,11 @@ def save_changes(saved: MappingConfig | None, new: MappingConfig) -> list[Item]:
         if old_d.get(key) != new_d.get(key):
             items.append(Item(f"mapping/{key}", (PROJECT_WIDE,), (key,)))
 
+    def siblings(config: MappingConfig, tables: set[str], key: str) -> list[str | None]:
+        """The classes of the other collections mapped from ``tables``."""
+        return [c.term for k, c in config.collections.items()
+                if c.source_table in tables and k != key]
+
     for key in sorted(set(old.collections) | set(new.collections)):
         o: CollectionMapping | None = old.collections.get(key)
         n: CollectionMapping | None = new.collections.get(key)
@@ -100,7 +116,15 @@ def save_changes(saved: MappingConfig | None, new: MappingConfig) -> list[Item]:
         nd = None if n is None else _dump(n)
         if od == nd:
             continue
-        terms = _unique([*([o.term] if o is not None else []), *([n.term] if n is not None else [])])
+        # A collection reads its source table's rows, so a change to one is also
+        # checked under every class the table is mapped to, before and after. Without
+        # that, a second collection added on another class's table under one's own
+        # class would be approved on that class alone, and the owner's next load would
+        # write the table's rows into it (r2g-arango#179 follow-up).
+        tables = {c.source_table for c in (o, n) if c is not None}
+        terms = _unique([*([o.term] if o is not None else []),
+                         *([n.term] if n is not None else []),
+                         *siblings(old, tables, key), *siblings(new, tables, key)])
         items.append(Item(f"collections/{key}", terms, _differing(od, nd)))
 
     def by_identity(config: MappingConfig) -> dict[str, list[EdgeDefinition]]:
@@ -115,8 +139,8 @@ def save_changes(saved: MappingConfig | None, new: MappingConfig) -> list[Item]:
         after = sorted(json.dumps(_dump(e), sort_keys=True) for e in new_e.get(where, []))
         if before == after:
             continue
-        terms = _unique([*(t for e in old_e.get(where, []) for t in start_classes(old, e.from_collection)),
-                         *(t for e in new_e.get(where, []) for t in start_classes(new, e.from_collection))])
+        terms = _unique([*(t for e in old_e.get(where, []) for t in start_classes(old, e)),
+                         *(t for e in new_e.get(where, []) for t in start_classes(new, e))])
         if len(before) == 1 and len(after) == 1:
             what = _differing(json.loads(before[0]), json.loads(after[0]))
         else:
@@ -131,11 +155,13 @@ def load_items(config: MappingConfig, include: Iterable[str] | None = None,
     """What a load writes: each table it loads, and each relationship starting from one,
     filtered as the load filters them (by source table). A load that drops its collections
     first also removes what every other table wrote there, so with ``drop`` each collection
-    it drops is checked on everything that collection holds (in the labelled-property-graph
-    layout, the shared collections: every class)."""
+    it may drop is checked on everything that collection holds (in the labelled-property-graph
+    layout, the shared collections: every class). The pipeline drops only a collection whose
+    every writer is in the load and keeps the rest, so this set is a superset of what it
+    drops: the check errs toward checking more."""
     tables, edges = _loaded(config, include, exclude)
     items = [Item(f"collections/{key}", (c.term,), ("load",)) for key, c in tables]
-    items += [Item(edge_where(e), start_classes(config, e.from_collection), ("load",))
+    items += [Item(edge_where(e), start_classes(config, e), ("load",))
               for e in edges]
     if drop:
         if config.graph_layout == "lpg":  # dropped whatever the load includes
@@ -226,7 +252,7 @@ def written_by(name: str, *configs: MappingConfig) -> tuple[str | None, ...]:
                 terms.append(c.term)
         for e in config.edges:
             if e.edge_collection == name or (lpg and name == config.lpg.edge_collection):
-                terms.extend(start_classes(config, e.from_collection))
+                terms.extend(start_classes(config, e))
     return _unique(terms) if terms else (PROJECT_WIDE,)
 
 

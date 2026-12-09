@@ -211,6 +211,32 @@ def _detect_field_mapping_changes(old: MappingConfig, new: MappingConfig, plan: 
             ))
 
 
+def _detect_key_fields_changed(old: MappingConfig, new: MappingConfig, plan: ReloadPlan) -> None:
+    """A changed identity (``key_fields``, #157) re-keys every document of the table, and
+    every edge into or out of it names those keys: like a ``key_separator`` change, they
+    must all be reloaded, or old documents keep old keys beside edges built on new ones."""
+    for key in old.collections:
+        if key not in new.collections:
+            continue
+        old_coll = old.collections[key]
+        new_coll = new.collections[key]
+        if list(old_coll.key_fields) == list(new_coll.key_fields):
+            continue
+        plan.changes.append(MappingChange(
+            change_type="key_fields_changed",
+            collection=new_coll.target_collection,
+            details={"old": list(old_coll.key_fields), "new": list(new_coll.key_fields)},
+        ))
+        reason = (f"key_fields changed from {list(old_coll.key_fields) or 'the primary key'} "
+                  f"to {list(new_coll.key_fields) or 'the primary key'}")
+        _add_action(plan.actions, ReloadAction(
+            action_type="reload_collection", collection=new_coll.target_collection,
+            reason=reason))
+        for edge in _edges_referencing_source(new_coll.source_table, new.edges):
+            _add_action(plan.actions, ReloadAction(
+                action_type="reload_edge", collection=edge, reason=reason))
+
+
 def _detect_exclude_fields_changed(old: MappingConfig, new: MappingConfig, plan: ReloadPlan) -> None:
     for key in old.collections:
         if key not in new.collections:
@@ -258,6 +284,10 @@ def _edge_identity(edge: Any) -> tuple:
         edge.to_collection,
         tuple(edge.from_fields),
         tuple(edge.to_fields),
+        # The collection each end uses, where its table is mapped more than once
+        # (r2g-arango#176): a different one moves every edge.
+        edge.from_target_collection,
+        edge.to_target_collection,
     )
 
 
@@ -337,6 +367,8 @@ def _detect_edge_changes(old: MappingConfig, new: MappingConfig, plan: ReloadPla
             or oe.to_collection != ne.to_collection
             or oe.from_fields != ne.from_fields
             or oe.to_fields != ne.to_fields
+            or oe.from_target_collection != ne.from_target_collection
+            or oe.to_target_collection != ne.to_target_collection
         ):
             plan.changes.append(MappingChange(
                 change_type="edge_modified",
@@ -403,6 +435,7 @@ def diff_mappings(old: MappingConfig, new: MappingConfig, schema: Schema) -> Rel
     _detect_collection_removed(old, new, plan)
     _detect_collection_renamed(old, new, plan)
     _detect_field_mapping_changes(old, new, plan)
+    _detect_key_fields_changed(old, new, plan)
     _detect_exclude_fields_changed(old, new, plan)
     _detect_include_fields_changed(old, new, plan)
     _detect_edge_changes(old, new, plan)

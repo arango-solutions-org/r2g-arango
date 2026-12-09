@@ -386,20 +386,15 @@ class TestValidateConfig:
         assert "ghosts" in issues[0]
         assert "not found" in issues[0]
 
-    def test_a_table_mapped_by_two_document_collections_is_refused(self, schema):
-        """A load writes one document collection per table, so a second is refused
-        rather than silently not loaded; an edge collection beside one is not."""
+    def test_a_table_mapped_by_two_document_collections_is_accepted(self, schema):
+        """Every load path writes a row into each collection its table is mapped to
+        (P1.11), so a second document collection on a table is valid. It was refused
+        while a load wrote only one of them (0.12.0 to 0.19.0)."""
         config = MappingConfig(collections={
             "users": CollectionMapping(source_table="users", target_collection="users"),
             "people": CollectionMapping(source_table="users", target_collection="people"),
         })
-        issues = validate_config(schema, config)
-        assert any("more than one document collection" in i and "people" in i
-                   for i in issues), issues
-        config.collections.pop("people")
-        config.collections["user_links"] = CollectionMapping(
-            source_table="users", target_collection="user_links", collection_type="edge")
-        assert not any("more than one" in i for i in validate_config(schema, config))
+        assert validate_config(schema, config) == []
 
     def test_bad_exclude_field(self, schema):
         config = MappingConfig(
@@ -553,3 +548,27 @@ class TestValidateConfig:
         assert "keyed by all column values" in issues[0]
         assert "identical rows collapse to one document" in issues[0]
         assert "auto-generated" not in issues[0]
+
+
+class TestGraphEdgeDefinitions:
+    def test_a_shared_edge_collection_gets_one_definition_with_the_union_of_endpoints(self):
+        """One definition per relationship gave ArangoDB two for a shared collection (ERR 1920),
+        so a graph over it could not be created (review of #158)."""
+        config = MappingConfig(
+            collections={
+                n: CollectionMapping(source_table=n, target_collection=t)
+                for n, t in (("orders_2024", "orders"), ("orders_2025", "orders"),
+                             ("returns", "returns"), ("customers", "customers"))
+            },
+            edges=[EdgeDefinition(edge_collection="placedBy", from_collection=n, to_collection="customers",
+                                  from_field="customer_id", to_field="id")
+                   for n in ("orders_2024", "orders_2025", "returns")]
+            + [EdgeDefinition(edge_collection="returnOf", from_collection="returns",
+                              to_collection="orders_2024", from_field="order_id", to_field="id")],
+        )
+        assert ConfigManager.graph_edge_definitions(config) == [
+            {"edge_collection": "placedBy", "from_vertex_collections": ["orders", "returns"],
+             "to_vertex_collections": ["customers"]},
+            {"edge_collection": "returnOf", "from_vertex_collections": ["returns"],
+             "to_vertex_collections": ["orders"]},
+        ]

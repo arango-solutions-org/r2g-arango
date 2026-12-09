@@ -102,6 +102,16 @@ OPENMETADATA_ENDPOINT=http://localhost:8585 OPENMETADATA_TOKEN=<jwt> \
 - **Docs** — user-visible changes update `README.md` and, if scope or
   roadmap shifts, `docs/PRD.md`. Add a `CHANGELOG.md` entry under
   *Unreleased*.
+- **Diagrams** — a diagram in a document is a `mermaid` block or an image
+  file, never a picture drawn with characters in a code block. An image
+  file gets one italic sentence under it, as a paragraph of its own, as
+  its caption. `tests/test_docs_diagrams.py` holds this; the diagrams that
+  predate it are counted in `tests/docs_diagram_baseline.json`. Fix one and
+  lower its count in the same pull request. The file holds counts, so
+  review refuses what the test cannot see: a count raised, an entry added
+  for anything but a document that moved, a new drawing that replaces an
+  old one in the same document, and a block given a label instead of
+  being redrawn.
 
 ## Pull request workflow
 

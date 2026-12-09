@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -13,10 +15,17 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
-from r2g.config import ConfigManager, refuse_unreachable_edges
+from r2g.config import (
+    ConfigManager,
+    edge_end_collection,
+    refuse_unreachable_edges,
+    selected_keys,
+)
+from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
+from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger, setup_logging
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
@@ -259,9 +268,8 @@ def transform_edges(
                 f"No edge definitions with from_collection='{table_name}' in mapping config."
             )
 
-        reader = DumpReader(dump_file)
+        reader = DumpReader(dump_file, table=table_def)
         out_path = Path(output_file)
-        target_by_source = ConfigManager.target_by_source_table(mapping)
         transformers = [
             (
                 e,
@@ -269,8 +277,9 @@ def transform_edges(
                     e,
                     table_def,
                     key_separator=mapping.key_separator,
-                    from_name=target_by_source.get(e.from_collection),
-                    to_name=target_by_source.get(e.to_collection),
+                    source_key_fields=selected_keys(mapping).get(e.from_collection),
+                    from_name=edge_end_collection(mapping, e, "from"),
+                    to_name=edge_end_collection(mapping, e, "to"),
                 ),
             )
             for e in matching
@@ -329,6 +338,8 @@ def transform_all(
 ) -> None:
     """Transform an entire dataset: node JSONL per table, then edge JSONL per edge definition."""
     summary: list[tuple[str, str, int]] = []
+    #: Rows a selected identity (#157) could not key, per collection: reported, not written.
+    unkeyed: dict[str, list[str]] = {}
 
     try:
         schema = Schema.load_from_file(schema_file)
@@ -385,6 +396,15 @@ def transform_all(
             MofNCompleteColumn(),
         )
 
+        # Several mappings can share one target collection; the second must append, not
+        # overwrite the first's file.
+        opened: set[Path] = set()
+
+        def _open_out(path: Path) -> Any:
+            mode = "a" if path in opened else "w"
+            opened.add(path)
+            return path.open(mode, encoding="utf-8")
+
         with Progress(*progress_cols, console=console) as progress:
             task_id = progress.add_task("Transforming dataset", total=total_steps)
 
@@ -397,17 +417,20 @@ def transform_all(
                     key_separator=mapping.key_separator,
                     type_overrides=mapping.type_overrides,
                 )
-                reader = DumpReader(str(dump_path))
+                reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
-                with out_file.open("w", encoding="utf-8") as f_out:
+                with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
-                        doc = transformer.transform_row(row)
+                        try:
+                            doc = transformer.transform_row(row)
+                        except UnkeyableRowError as exc:  # a NULL identity (#157)
+                            unkeyed.setdefault(target_coll, []).append(str(exc))
+                            continue
                         f_out.write(json.dumps(doc) + "\n")
                         n += 1
                 summary.append((target_coll, "document", n))
                 progress.advance(task_id)
 
-            target_by_source = ConfigManager.target_by_source_table(mapping)
             for edge, dump_path, table_def in edge_jobs:
                 progress.update(task_id, description=f"Edges: {edge.edge_collection}")
                 out_file = out_root / f"{edge.edge_collection}.jsonl"
@@ -415,12 +438,13 @@ def transform_all(
                     edge,
                     table_def,
                     key_separator=mapping.key_separator,
-                    from_name=target_by_source.get(edge.from_collection),
-                    to_name=target_by_source.get(edge.to_collection),
+                    source_key_fields=selected_keys(mapping).get(edge.from_collection),
+                    from_name=edge_end_collection(mapping, edge, "from"),
+                    to_name=edge_end_collection(mapping, edge, "to"),
                 )
-                reader = DumpReader(str(dump_path))
+                reader = DumpReader(str(dump_path), table=table_def)
                 n = 0
-                with out_file.open("w", encoding="utf-8") as f_out:
+                with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
                         edge_doc = et.transform_row(row)
                         if edge_doc is not None:
@@ -436,7 +460,15 @@ def transform_all(
         for name, kind, rows in summary:
             table.add_row(name, kind, str(rows))
         console.print(table)
+        if unkeyed:
+            for coll, errors in unkeyed.items():
+                console.print(
+                    f"[red]{coll}: {len(errors)} row(s) not written[/red]: their identity "
+                    f"holds a NULL, so they cannot be keyed. First: {escape(errors[0])}")
+            raise typer.Exit(code=1)
         console.print("[green]Transform complete.[/green]")
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("transform_all_failed")
         console.print(f"[red]Full transform failed:[/red] {e}")
@@ -1003,7 +1035,16 @@ def transform_nodes(
         type_ovr: dict[str, str] = {}
         if config_path:
             mapping = ConfigManager.load_config(config_path)
-            col_mapping = mapping.collections.get(table_name)
+            # By source table when the mapping names the collection otherwise, so the
+            # documents get the mapping's identity (#157) and renames, as in transform-all.
+            from r2g.config import UnreachableEdgeError, key_field_issues
+
+            unapproved = key_field_issues(schema, mapping)
+            if unapproved:  # #157: an identity the table cannot be keyed by
+                raise UnreachableEdgeError("; ".join(unapproved))
+            col_mapping = mapping.collections.get(table_name) or next(
+                (cm for cm in mapping.collections.values()
+                 if cm.source_table == table_name and cm.collection_type == "document"), None)
             key_sep = mapping.key_separator
             type_ovr = mapping.type_overrides
 
@@ -1013,14 +1054,19 @@ def transform_nodes(
             key_separator=key_sep,
             type_overrides=type_ovr,
         )
-        reader = DumpReader(dump_file)
+        reader = DumpReader(dump_file, table=table_def)
 
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
         count = 0
+        skipped: list[str] = []
         with open(output_file, "w", encoding="utf-8") as f_out:
             for row in reader.read_rows():
-                doc = transformer.transform_row(row)
+                try:
+                    doc = transformer.transform_row(row)
+                except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
+                    skipped.append(str(exc))
+                    continue
 
                 f_out.write(json.dumps(doc) + "\n")
 
@@ -1029,6 +1075,13 @@ def transform_nodes(
                     break
 
         console.print(f"Successfully wrote {count} documents to [bold]{output_file}[/bold]")
+        if skipped:
+            console.print(
+                f"[red]{len(skipped)} row(s) not written:[/red] their identity holds a NULL, "
+                f"so they cannot be keyed. First: {escape(skipped[0])}")
+            raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("transform_nodes_failed", table=table_name)
         console.print(f"[red]Transformation failed:[/red] {e}")
@@ -1175,6 +1228,15 @@ def stream(
         None, "--since-column",
         help="Column to use for --since filtering (default: auto-detect updated_at/created_at)"
     ),
+    r2rml_file: Optional[str] = typer.Option(
+        None, "--r2rml",
+        help="The R2RML a consumer federates this copy through. Checked before anything "
+        "is written: every table, column and foreign-key join this run loads must be in "
+        "it, or the run stops naming each one. The run then replaces each loaded "
+        "collection's _cdf_ingest record: the time loading began, and the file's SHA-256 "
+        "as mapping_sha256 where the file covers every write into the collection. Not "
+        "with --since, which does not apply deletes",
+    ),
 ) -> None:
     """Stream data directly from a relational source to ArangoDB (no intermediate files).
 
@@ -1198,6 +1260,35 @@ def stream(
     if not pg_conn and not source_name:
         console.print("[red]Specify either --source <name> or --pg-conn <url>.[/red]")
         raise typer.Exit(code=2)
+    r2rml_ref = None
+    if r2rml_file is not None:
+        if since is not None:
+            console.print(
+                "[red]--r2rml cannot be used with --since:[/red] an incremental load does "
+                "not apply deletes, so the copy would not be current as of this run. Run a "
+                "full load, or keep the copy current with `r2g cdc-start --r2rml`."
+            )
+            raise typer.Exit(code=2)
+        # The fingerprint vouches for everything in a collection, so a checked load
+        # must replace it whole: no document from an earlier load or a since-deleted
+        # row may survive (found in the review of #149).
+        if not dry_run and (
+            not drop_collections or on_duplicate not in ("replace", "error") or skip_existing
+        ):
+            console.print(
+                "[red]--r2rml needs a load that replaces each collection whole:[/red] pass "
+                "--drop-collections with --on-duplicate replace (or error), and not "
+                "--skip-existing. Otherwise documents this load did not write would sit "
+                "under its fingerprint."
+            )
+            raise typer.Exit(code=2)
+        from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+
+        try:
+            r2rml_ref = read_r2rml(r2rml_file)
+        except MappingProvenanceError as e:
+            console.print(f"[red]{e}[/red]")
+            raise typer.Exit(code=1)
     snapshot_schema: Schema | None = None
     if not schema_file:
         if not source_name:
@@ -1271,6 +1362,11 @@ def stream(
             since_column=since_column,
         )
 
+        provenance = (
+            _stream_provenance(pipeline, mapping, schema, r2rml_ref)
+            if r2rml_ref is not None else None
+        )
+
         mode_label = "[yellow]DRY RUN[/yellow] — " if dry_run else ""
         console.print(
             f"{mode_label}[green]Streaming from source → ArangoDB[/green]\n"
@@ -1315,6 +1411,18 @@ def stream(
             elif event == "done":
                 progress_ctx.update(progress_tasks[name], completed=total or current)
 
+        load_started = datetime.now(timezone.utc)
+        if provenance is not None and not dry_run:
+            # Before any write: a reload in progress, or one that fails, must not keep
+            # the record of the load it replaces.
+            writer.ensure_database()
+            cleared = clear_stamps(writer.connect(), provenance.physical)
+            writer.close()
+            if cleared:
+                console.print(
+                    f"  [dim]Cleared the _cdf_ingest record of {len(cleared)} collection(s) "
+                    f"until this load finishes[/dim]"
+                )
         with progress_ctx:
             results = pipeline.run(graph_name=graph_name, on_progress=on_progress)
 
@@ -1369,6 +1477,14 @@ def stream(
                         console.print(f"    {json.dumps(doc, default=str)}")
             if graph_name:
                 console.print(f"\n[yellow]Named graph '{graph_name}' would be created.[/yellow]")
+        elif import_errors:
+            # The details are capped per collection, so they count collections, not rows.
+            console.print(
+                f"[red]Stream finished with row errors in {len(import_errors)} "
+                "collection(s):[/red] "
+                f"{total_docs:,} documents and {total_edges:,} edges were read; "
+                "the rows above were not imported."
+            )
         else:
             console.print(
                 f"[green]Stream complete:[/green] {total_docs:,} documents, "
@@ -1377,11 +1493,127 @@ def stream(
             )
             if graph_name:
                 console.print(f"[green]Named graph '{graph_name}' created.[/green]")
+        if not dry_run:
+            # Also after row errors: the fingerprints are already gone, and each collection
+            # that loaded without errors still gets its record (a failed one gets none).
+            if results.get("fingerprints_cleared"):
+                console.print(
+                    f"  Removed the mapping fingerprint from the _cdf_ingest record of "
+                    f"{', '.join(results['fingerprints_cleared'])}: this load was not checked "
+                    f"against an R2RML (pass --r2rml to record one)"
+                )
+            if provenance is not None and r2rml_ref is not None:
+                _stamp_stream(writer, provenance, r2rml_ref, results, load_started)
+            if import_errors:
+                raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        if isinstance(e, MappingProvenanceError):
+            # A refusal that names what is missing, not a crash: no traceback.
+            console.print(f"[red]Stream refused:[/red] {e}")
+            raise typer.Exit(code=1)
         log.exception("stream_failed")
         console.print(f"[red]Streaming pipeline failed:[/red] {e}")
         raise typer.Exit(code=1)
+
+
+@dataclass(frozen=True)
+class _StreamProvenance:
+    """What ``stream --r2rml`` checked: the physical collections the run writes into
+    or empties, those whose every write the R2RML covers, and the physical
+    collections each mapping name writes into."""
+
+    physical: frozenset[str]
+    hashed: frozenset[str]
+    physical_of: dict[str, frozenset[str]]
+
+
+def _stream_provenance(pipeline: Any, mapping: Any, schema: Any, r2rml: Any) -> _StreamProvenance:
+    """Check the R2RML covers this run's writes; raise MappingProvenanceError if not."""
+    from r2g.mapping_provenance import check_coverage, hashed_collections
+
+    planned = pipeline.planned_writes()
+    coverage = check_coverage(
+        r2rml, mapping, schema, collections={p.collection for p in planned},
+    )
+    writes: dict[str, set[str]] = {}
+    for p in planned:
+        writes.setdefault(p.table, set()).add(p.physical)
+    # Everything the run writes into.
+    physical = frozenset(pipeline.collections_touched())
+    # A checked load must replace each collection it writes whole. Under a table filter,
+    # a collection that tables outside the run also write (the LPG pair, or one edge
+    # collection two edge definitions share) is kept and updated in place, so it would
+    # still hold content this run did not check. That is refused before any write.
+    in_run = {(p.table, p.collection) for p in planned}
+    outside: dict[str, set[str]] = {}
+    for p in pipeline.planned_writes(ignore_filters=True):
+        if p.physical in physical and (p.table, p.collection) not in in_run:
+            outside.setdefault(p.physical, set()).add(p.table)
+    if outside:
+        from r2g.mapping_provenance import MappingProvenanceError
+
+        raise MappingProvenanceError(
+            "--r2rml with a table filter cannot replace collections that tables outside "
+            "the run also write into: "
+            + "; ".join(f"{c} (also {', '.join(sorted(t))})" for c, t in sorted(outside.items()))
+            + ". Load every table that writes into them, or run without --r2rml."
+        )
+    hashed = frozenset(hashed_collections(coverage, mapping, writes))
+    console.print(
+        f"  R2RML {r2rml.path} [dim](sha256 {r2rml.sha256[:12]}…)[/dim] covers this run"
+    )
+    missed = sorted(physical - hashed)
+    if missed:
+        console.print(
+            f"  [yellow]No mapping_sha256 on {', '.join(missed)}:[/yellow] the R2RML does "
+            f"not cover every write into them (an edge to or from a non-entity collection, "
+            f"or a collection the run only empties)"
+        )
+    physical_of: dict[str, set[str]] = {}
+    for p in planned:
+        physical_of.setdefault(p.collection, set()).add(p.physical)
+    return _StreamProvenance(
+        physical=physical, hashed=hashed,
+        physical_of={k: frozenset(v) for k, v in physical_of.items()},
+    )
+
+
+def _stamp_stream(
+    writer: Any, provenance: _StreamProvenance, r2rml: Any, results: dict, started: datetime,
+) -> None:
+    """Write the _cdf_ingest record of each collection the run loaded without error."""
+    # The pipeline keys some errors by the mapping's name (a delegation error under
+    # LPG is keyed by the label, not the shared collection): map each name to every
+    # physical collection it writes into (a node label and an edge type may share a
+    # name), so an error anywhere in a collection withholds its record.
+    reported = set(results.get("errors") or {}) | set(results.get("skipped") or [])
+    failed: set[str] = set()
+    for name in reported:
+        failed |= provenance.physical_of.get(name, frozenset({name}))
+    loaded = provenance.physical - failed
+    writer.ensure_database()
+    try:
+        stamps = write_load_stamps(
+            writer.connect(), loaded, ingested_at=started, written_by="r2g stream",
+            mapping_sha256=r2rml.sha256, hashed=provenance.hashed,
+        )
+    finally:
+        writer.close()
+    hashed = sorted(c for c in stamps if c in provenance.hashed)
+    console.print(
+        f"[green]Recorded freshness[/green] for {len(stamps)} collection(s) in _cdf_ingest"
+        f" [dim](mapping_sha256 on {len(hashed)})[/dim]"
+    )
+    if failed & provenance.physical:
+        console.print(
+            f"  [yellow]No record for {', '.join(sorted(failed & provenance.physical))}:[/yellow] "
+            f"they were skipped or had errors in this run"
+        )
 
 
 @app.command("diff-schema")
@@ -1784,23 +2016,26 @@ def _print_cdc_session(handler, policy) -> None:
         console.print(ct)
 
 
-def _run_snowflake_cdc(
-    connection_string, handler, schema, mapping, *,
-    namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
-) -> None:
-    """Drive the Snowflake stream listener for ``cdc-start --source``."""
-    from r2g.cdc.snowflake_streams import SnowflakeStreamListener
+#: Where a collection with no fingerprint can get one, per change-capture source.
+_FINGERPRINT_SOURCE_HINT = {
+    "snowflake": "Load them with `r2g stream --r2rml` first.",
+    "delta": (
+        "No r2g load reads a Delta table yet, so a Delta copy keeps a fingerprint only "
+        "where a checked load of the same mapping from another source "
+        "(`r2g stream --r2rml`) left it."
+    ),
+}
 
-    listener = SnowflakeStreamListener(
-        connection_string, handler, schema, mapping,
-        source_schema=namespace, stream_schema=stream_schema,
-        stream_prefix=stream_prefix, poll_interval=poll_interval,
-        fetch_size=batch_size, recover_streams=recover_streams,
-        r2rml=r2rml,
-    )
-    # Before any stream is read: which stamps keep the mapping fingerprint, and
-    # which have it removed (change capture keeps one, never grants one; #144).
+
+def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake") -> None:
+    """Settle and report which ``_cdf_ingest`` records keep the mapping fingerprint.
+
+    Run before the listener reads any rows: change capture keeps a fingerprint a
+    checked load left, removes any other, and never grants one (#144). Shared by the
+    Snowflake and Delta Lake listeners, which expose the same ``recorder``,
+    ``coverage`` and ``hashed``; ``source_type`` picks the advice for a collection
+    with no fingerprint.
+    """
     kept = listener.recorder.settle_mapping_hashes()
     if listener.recorder.cleared:
         console.print(
@@ -1825,9 +2060,27 @@ def _run_snowflake_cdc(
         if not_granted:
             console.print(
                 f"  [yellow]No fingerprint on {', '.join(not_granted)}:[/yellow] their records do "
-                f"not already carry it, and change capture never grants one. Load them with "
-                f"`r2g stream --r2rml` first."
+                f"not already carry it, and change capture never grants one. "
+                f"{_FINGERPRINT_SOURCE_HINT[source_type]}"
             )
+
+
+def _run_snowflake_cdc(
+    connection_string, handler, schema, mapping, *,
+    namespace, stream_schema, stream_prefix, create_streams,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
+) -> None:
+    """Drive the Snowflake stream listener for ``cdc-start --source``."""
+    from r2g.cdc.snowflake_streams import SnowflakeStreamListener
+
+    listener = SnowflakeStreamListener(
+        connection_string, handler, schema, mapping,
+        source_schema=namespace, stream_schema=stream_schema,
+        stream_prefix=stream_prefix, poll_interval=poll_interval,
+        fetch_size=batch_size, recover_streams=recover_streams,
+        r2rml=r2rml,
+    )
+    _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
@@ -1845,6 +2098,50 @@ def _run_snowflake_cdc(
     listener.run(once=once)
 
 
+def _run_delta_cdc(
+    root, handler, schema, mapping, *,
+    poll_interval, batch_size, once, recover=True, r2rml=None,
+) -> None:
+    """Drive the Delta Lake listener for ``cdc-start --source`` (PRD P6.19).
+
+    ``root`` is the catalog source's connection string: mapped table ``T`` is read
+    from ``<root>/T``. Object-store credentials come from the environment variables
+    delta-rs reads (``AWS_*`` for S3, ``AZURE_STORAGE_*`` for Azure), never the catalog.
+    """
+    from r2g.cdc.delta_listener import DeltaLakeListener
+
+    listener = DeltaLakeListener(
+        root, handler, schema, mapping,
+        poll_interval=poll_interval, batch_size=batch_size,
+        recover=recover, r2rml=r2rml,
+    )
+    try:
+        # Discovery reads no rows and writes nothing, so a run it refuses leaves every
+        # fingerprint where it was.
+        targets = listener.discover()
+        _settle_cdc_fingerprints(listener, r2rml, source_type="delta")
+    except BaseException:
+        listener.close()  # run() closes the reader; a refusal before it must too
+        raise
+    for t in targets:
+        console.print(f"  delta table {t.source_object} -> {t.location}")
+    console.print(
+        f"[green]Delta Lake CDC {'cycle' if once else 'listener'} starting[/green] "
+        f"({len(targets)} table(s) under {listener.root}"
+        + ("" if once else f", poll={poll_interval}s") + ")"
+    )
+    if not once:
+        console.print("[dim]Press Ctrl+C to stop.[/dim]")
+    listener.run(once=once)
+
+
+#: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
+_NOT_FOR_DELTA = frozenset({
+    "namespace", "stream_schema", "stream_prefix", "create_streams",
+    "slot_name", "plugin", "create_slot",
+})
+
+
 @app.command("cdc-start")
 def cdc_start(
     ctx: typer.Context,
@@ -1854,7 +2151,8 @@ def cdc_start(
     source_name: Optional[str] = typer.Option(
         None, "--source",
         help="Catalog source to read changes from instead of --pg-conn "
-        "(postgresql: logical replication; snowflake: standard streams)",
+        "(postgresql: logical replication; snowflake: standard streams; "
+        "delta: each mapped table's change data feed, read from <root>/<table>)",
     ),
     schema_file: str = typer.Argument(..., help="Path to schema JSON file"),
     config_path: str = typer.Argument(..., help="Path to mapping config YAML/JSON"),
@@ -1883,8 +2181,8 @@ def cdc_start(
     ),
     poll_interval: Optional[float] = typer.Option(
         None, "--poll-interval",
-        help="Seconds between polls (default: 1 for PostgreSQL, 60 for Snowflake, "
-        "where every poll runs queries)",
+        help="Seconds between polls (default: 1 for PostgreSQL, 60 for Snowflake "
+        "and Delta Lake, where every poll runs queries or lists each table)",
     ),
     batch_size: int = typer.Option(
         1000, "--batch-size",
@@ -1943,15 +2241,17 @@ def cdc_start(
         help="Snowflake: when a stream can no longer be read (stale, or its source "
         "recreated), recreate it and resync the object, deleting documents whose "
         "rows are gone; with --no-recover-streams the run stops and names it, as it "
-        "does with --temporal, a policy other than source_wins, or an object without a key",
+        "does with --temporal, a policy other than source_wins, or an object without a key. "
+        "Delta Lake: the same when a table's change feed cannot serve the range "
+        "(history vacuumed) or the table was recreated",
     ),
     once: bool = typer.Option(
         False, "--once",
-        help="Snowflake: run one cycle and exit (for scheduled batches)",
+        help="Snowflake and Delta Lake: run one cycle and exit (for scheduled batches)",
     ),
     r2rml_file: Optional[str] = typer.Option(
         None, "--r2rml",
-        help="Snowflake: the R2RML a consumer federates this copy through. Checked, "
+        help="Snowflake and Delta Lake: the R2RML a consumer federates this copy through. Checked, "
         "both ways, before ArangoDB is touched; the run stops naming each difference. "
         "A collection whose _cdf_ingest record already carries this file's SHA-256 "
         "(from a checked bulk load, `r2g stream --r2rml`) keeps it as mapping_sha256; "
@@ -1967,6 +2267,14 @@ def cdc_start(
     ``_cdf_ingest`` (``ingested_at``), and an update that changes no mapped
     column writes nothing. A stream that can no longer be read is recreated
     and its object resynced, unless ``--no-recover-streams``.
+
+    With a Delta Lake ``--source`` (type ``delta``, its connection string a root
+    such as a directory, ``s3://…`` or ``abfss://…``) mapped table ``T`` is read
+    from ``<root>/T`` through its change data feed: a snapshot and a sweep on first
+    sync, then each new version in commit order, stamped in ``_cdf_ingest`` as for
+    Snowflake (PRD P6.19). A table whose history is gone, or that was recreated, is
+    resynced unless ``--no-recover-streams``. Object-store credentials come from
+    the environment, as delta-rs reads them.
 
     Connects to PostgreSQL via a logical replication slot and ArangoDB
     via the HTTP API.  Polls for row-level changes, transforms them
@@ -2017,28 +2325,54 @@ def cdc_start(
             raise typer.Exit(code=1)
         _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
-        source_conn = source.connection_string
-        if source_type not in ("postgresql", "snowflake"):
+        from r2g.connectors.base import expand_env_vars
+
+        # As loading reads the same catalog entry: $VAR / ${VAR} from the environment.
+        source_conn = expand_env_vars(source.connection_string)
+        if source_type not in ("postgresql", "snowflake", "delta"):
             console.print(
-                f"[red]cdc-start reads changes from PostgreSQL or Snowflake; "
+                f"[red]cdc-start reads changes from PostgreSQL, Snowflake or Delta Lake; "
                 f"source '{source_name}' is {source_type}.[/red]"
             )
             raise typer.Exit(code=1)
     is_snowflake = source_type == "snowflake"
-    if is_snowflake and policy == ConflictPolicy.LAST_WRITE_WINS:
+    is_delta = source_type == "delta"
+    polled = is_snowflake or is_delta  # polled capture: _cdf_ingest stamps, shared loop
+    if is_delta:
+        given = [
+            "/".join(p.opts + p.secondary_opts) for p in ctx.command.params
+            if p.name in _NOT_FOR_DELTA
+            and getattr(ctx.get_parameter_source(p.name), "name", "DEFAULT") != "DEFAULT"
+        ]
+        if given:
+            console.print(
+                f"[red]{', '.join(given)} {'does' if len(given) == 1 else 'do'} not apply to a "
+                f"Delta Lake source:[/red] its tables are read from <root>/<table>, with no "
+                "stream or replication slot."
+            )
+            raise typer.Exit(code=1)
+    if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
-            "[red]last_write_wins needs a per-change position to compare, and a "
-            "Snowflake stream gives none.[/red] Use source_wins (the default)."
+            "[red]last_write_wins needs a per-change position to compare, and "
+            + ("a Snowflake stream" if is_snowflake else "Delta Lake capture")
+            + " gives none.[/red] Use source_wins (the default)."
+        )
+        raise typer.Exit(code=1)
+    if is_delta and temporal:
+        console.print(
+            "[red]Delta Lake change capture does not write temporal versions yet:[/red] "
+            "every update is a remove and a write, which would end each entity's "
+            "history. Run it without --temporal."
         )
         raise typer.Exit(code=1)
     if poll_interval is None:
-        poll_interval = 60.0 if is_snowflake else 1.0
+        poll_interval = 60.0 if polled else 1.0
     r2rml_ref = None
     if r2rml_file is not None:
-        if not is_snowflake:
+        if not polled:
             console.print(
-                "[red]--r2rml needs a Snowflake --source:[/red] PostgreSQL change "
-                "capture writes no _cdf_ingest stamp to record the hash on."
+                "[red]--r2rml needs a Snowflake or Delta Lake --source:[/red] PostgreSQL "
+                "change capture writes no _cdf_ingest stamp to record the hash on."
             )
             raise typer.Exit(code=1)
         if temporal:
@@ -2071,9 +2405,32 @@ def cdc_start(
 
         if r2rml_ref is not None:
             # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
-            from r2g.cdc.snowflake_streams import plan_r2rml
+            from r2g.cdc.delta_listener import LOG_PREFIX as DELTA_LOG_PREFIX
+            from r2g.cdc.polled_capture import plan_r2rml
+            from r2g.cdc.snowflake_streams import LOG_PREFIX as SNOWFLAKE_LOG_PREFIX
 
-            plan_r2rml(schema, mapping, r2rml_ref)
+            plan_r2rml(
+                schema, mapping, r2rml_ref,
+                log_prefix=DELTA_LOG_PREFIX if is_delta else SNOWFLAKE_LOG_PREFIX,
+            )
+
+        if not polled:
+            # A document keyed by a selected identity (#157) is found for a DELETE only
+            # when the old row carries that identity, which takes REPLICA IDENTITY FULL.
+            from r2g.cdc.pg_listener import tables_without_full_replica_identity
+
+            keyed = [schema.tables[t] for t in sorted(selected_keys(mapping))
+                     if t in schema.tables]
+            short = tables_without_full_replica_identity(source_conn, keyed) if keyed else []
+            if short:
+                console.print(
+                    f"[red]Not started:[/red] {', '.join(short)} "
+                    f"{'is' if len(short) == 1 else 'are'} keyed by a selected identity "
+                    "(key_fields), and a DELETE carries only the primary key unless the "
+                    "table has REPLICA IDENTITY FULL, so its documents would not be deleted. "
+                    "Run ALTER TABLE ... REPLICA IDENTITY FULL on "
+                    f"{'it' if len(short) == 1 else 'each'}.")
+                raise typer.Exit(code=1)
 
         writer = ArangoWriter(
             endpoint=endpoint,
@@ -2107,10 +2464,19 @@ def cdc_start(
             _print_cdc_session(handler, policy)
             writer.close()
             return
+        if is_delta:
+            _run_delta_cdc(
+                source_conn, handler, schema, mapping,
+                poll_interval=poll_interval, batch_size=batch_size, once=once,
+                recover=recover_streams, r2rml=r2rml_ref,
+            )
+            _print_cdc_session(handler, policy)
+            writer.close()
+            return
 
         # Not checked against an R2RML: a fingerprint a checked load left on these
         # collections must not vouch for what this run writes (#144).
-        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import clear_mapping_fingerprints
 
         cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
         if cleared:
@@ -2146,11 +2512,22 @@ def cdc_start(
     except typer.Exit:
         raise
     except Exception as e:
+        from r2g.cdc.polled_capture import BatchNotAppliedError, ChangeCaptureError
         from r2g.mapping_provenance import MappingProvenanceError
 
         if isinstance(e, MappingProvenanceError):
             # A refusal that names what is missing, not a crash: no traceback.
             console.print(f"[red]CDC start refused:[/red] {e}")
+            raise typer.Exit(code=1)
+        if isinstance(e, BatchNotAppliedError):
+            # Only a single cycle (--once) ends on one; the next run reads it again.
+            log.error("cdc_cycle_incomplete", error=str(e), error_type=type(e).__name__)
+            console.print(f"[red]CDC cycle incomplete:[/red] {e}")
+            raise typer.Exit(code=1)
+        if isinstance(e, ChangeCaptureError):
+            # The listener named what it cannot keep current; no later cycle would.
+            log.error("cdc_stopped", error=str(e), error_type=type(e).__name__)
+            console.print(f"[red]CDC stopped:[/red] {e}")
             raise typer.Exit(code=1)
         log.exception("cdc_start_failed")
         console.print(f"[red]CDC start failed:[/red] {e}")
@@ -2301,7 +2678,7 @@ def kafka_start(
 
         # Not checked against an R2RML: a fingerprint a checked load left on these
         # collections must not vouch for what this run writes (#144).
-        from r2g.cdc.snowflake_streams import clear_mapping_fingerprints
+        from r2g.cdc.polled_capture import clear_mapping_fingerprints
 
         cleared = clear_mapping_fingerprints(writer.db, schema, mapping)
         if cleared:
@@ -2423,11 +2800,16 @@ def selective_reload_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing"),
     batch_size: int = typer.Option(10000, "--batch-size", help="Rows per batch for reload"),
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="On duplicate strategy"),
+    graph_name: Optional[str] = typer.Option(
+        None, "--graph-name", "-g",
+        help="Named graph holding these collections (dropped and rebuilt around the reload)",
+    ),
+    pg_schema: str = typer.Option("public", "--pg-schema", help="Source schema to reload from"),
 ) -> None:
     """Compute and execute a selective reload based on mapping changes."""
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.mapping_diff import diff_mappings
-    from r2g.selective_reload import SelectiveReloader
+    from r2g.selective_reload import REFUSED, SelectiveReloader
 
     try:
         old = ConfigManager.load_config(old_config)
@@ -2465,6 +2847,8 @@ def selective_reload_cmd(
             config=new,
             batch_size=batch_size,
             on_duplicate=on_duplicate,
+            pg_schema=pg_schema,
+            graph_name=graph_name,
         )
         # execute() removes mapping fingerprints before it writes (#144).
         report = reloader.execute(dry_run=dry_run)
@@ -2504,7 +2888,17 @@ def selective_reload_cmd(
 
         if report.rows_reloaded:
             console.print(f"[green]Rows reloaded:[/green] {report.rows_reloaded:,}")
+        if report.errors:
+            console.print(
+                "[red]Selective reload refused; nothing was changed.[/red] Pass the source "
+                "to reload from with --pg-conn (or PG_CONN)."
+                if report.errors[0].get("action") == REFUSED
+                else "[red]Selective reload stopped at the first error; see above.[/red]"
+            )
+            raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         log.exception("selective_reload_failed")
         console.print(f"[red]Selective reload failed:[/red] {e}")
@@ -2643,7 +3037,8 @@ def source_add(
         "--type",
         help=(
             "Source type: postgresql, mysql, sqlserver, snowflake, "
-            "clickhouse, csv, or kafka"
+            "clickhouse, csv, kafka, or delta (a root of Delta Lake tables, "
+            "read by cdc-start only)"
         ),
     ),
     conn: Optional[str] = typer.Option(
@@ -2859,10 +3254,11 @@ def source_dump(
     output_dir: str = typer.Option(
         "./dumps", "--output-dir", "-o", help="Directory to write CSV files"
     ),
-    pg_schema: str = typer.Option(
-        "public",
+    pg_schema: Optional[str] = typer.Option(
+        None,
         "--pg-schema",
-        help="Source namespace/schema to dump (meaning depends on source type)",
+        help="Source namespace/schema to dump (meaning depends on source type; "
+        "default: the latest snapshot's, else public)",
     ),
     tables: Optional[str] = typer.Option(
         None,
@@ -2904,6 +3300,9 @@ def source_dump(
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # The snapshot's tables live in the snapshot's schema; dumping public instead read
+    # nothing, or other tables of the same names.
+    pg_schema = pg_schema or (snap.pg_schema if snap is not None else None) or "public"
 
     try:
         connector = create_source_connector(
@@ -2925,6 +3324,7 @@ def source_dump(
     )
 
     session = connector.open_session()
+    failed: list[str] = []
     try:
         total_rows = 0
         for tbl in table_names:
@@ -2934,15 +3334,24 @@ def source_dump(
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
                 console.print(f"  [red]{tbl}[/red] → failed: {err}")
+                failed.append(tbl)
                 continue
             total_rows += rows
             console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({rows} rows)")
-        console.print(
-            f"[green]Done. {len(table_names)} CSV files written "
-            f"({total_rows:,} rows total).[/green]"
-        )
+        if not failed:
+            console.print(
+                f"[green]Done. {len(table_names)} CSV files written "
+                f"({total_rows:,} rows total).[/green]"
+            )
     finally:
         session.close()
+    if failed:
+        console.print(
+            f"[red]{len(failed)} of {len(table_names)} tables failed:[/red] "
+            + ", ".join(failed)
+            + f"; {len(table_names) - len(failed)} CSV files written ({total_rows:,} rows)."
+        )
+        raise typer.Exit(code=1)
 
 
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
@@ -3228,8 +3637,9 @@ def source_infer_fks(
     from r2g.connectors.base import normalize_source_type
     from r2g.fk_inference import (
         InferenceOptions,
-        create_value_sampler,
+        closing_samplers,
         infer_foreign_keys,
+        source_value_sampler,
     )
 
     mgr = _get_catalog()
@@ -3247,13 +3657,7 @@ def source_infer_fks(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = create_value_sampler(
-            source.source_type,
-            source.connection_string,
-            pg_schema=snap.pg_schema,
-            source_params=source.source_params,
-            limit=sample_limit,
-        )
+        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV sources (got "
@@ -3277,11 +3681,8 @@ def source_infer_fks(
         sampler = gated
 
     opts = InferenceOptions(min_confidence=min_confidence, sample_overlap=bool(sampler))
-    try:
+    with closing_samplers(sampler):
         candidates = infer_foreign_keys(snap.schema_data, options=opts, sampler=sampler)
-    finally:
-        if sampler is not None:
-            sampler.close()
 
     if not candidates:
         console.print("[dim]No FK candidates met the confidence threshold.[/dim]")
@@ -3389,6 +3790,7 @@ def shared_keys_infer(
     """
     from rich.table import Table as RichTable
 
+    from r2g.fk_inference import closing_samplers
     from r2g.xsk import SharedKeyOptions, infer_shared_keys
 
     mgr = _get_catalog()
@@ -3418,19 +3820,13 @@ def shared_keys_infer(
 
     samplers = {}
     if sample:
-        from r2g.fk_inference import create_value_sampler
+        from r2g.fk_inference import source_value_sampler
 
         for source_name in schemas:
             source = mgr.get_source(source_name)
             snap = mgr.get_latest_snapshot(source_name)
             try:
-                sampler = create_value_sampler(
-                    source.source_type,
-                    source.connection_string,
-                    pg_schema=snap.pg_schema,
-                    source_params=source.source_params,
-                    limit=sample_limit,
-                )
+                sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
             except Exception as err:  # noqa: BLE001
                 console.print(f"[yellow]Sampler init failed for '{source_name}': {err}[/yellow]")
                 sampler = None
@@ -3444,15 +3840,8 @@ def shared_keys_infer(
     opts = SharedKeyOptions(
         min_confidence=min_confidence, sample_overlap=sample, sample_limit=sample_limit
     )
-    try:
+    with closing_samplers(*samplers.values()):
         result = infer_shared_keys(schemas, options=opts, samplers=samplers)
-    finally:
-        for sampler in samplers.values():
-            if sampler is not None:
-                try:
-                    sampler.close()
-                except Exception:  # noqa: BLE001
-                    pass
 
     console.print(
         f"[dim]Considered {len(result.sources_considered)} sources: "
@@ -3559,7 +3948,7 @@ def source_analyze_denorm(
 
     from r2g.connectors.base import normalize_source_type
     from r2g.denorm import AnalyzeOptions, analyze_denormalization, remediation_hint, with_hints
-    from r2g.fk_inference import create_value_sampler
+    from r2g.fk_inference import closing_samplers, source_value_sampler
 
     mgr = _get_catalog()
     source = mgr.get_source(name)
@@ -3576,13 +3965,7 @@ def source_analyze_denorm(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = create_value_sampler(
-            source.source_type,
-            source.connection_string,
-            pg_schema=snap.pg_schema,
-            source_params=source.source_params,
-            limit=sample_limit,
-        )
+        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV "
@@ -3611,11 +3994,8 @@ def source_analyze_denorm(
         min_confidence=min_confidence,
         no_sample_columns=excluded,
     )
-    try:
+    with closing_samplers(sampler):
         findings = analyze_denormalization(snap.schema_data, options=opts, sampler=sampler)
-    finally:
-        if sampler is not None and hasattr(sampler, "close"):
-            sampler.close()
 
     if as_json:
         console.print_json(_json.dumps(with_hints(findings)))
@@ -3648,27 +4028,16 @@ def source_analyze_denorm(
 # ── External data catalog commands (Phase 8) ─────────────────────────
 
 
-def _resolve_env_ref(value: str) -> str:
-    """Resolve a ``$ENV_VAR`` reference to its environment value.
-
-    A leading ``$`` means "read this from the environment" (same convention as
-    source connection strings), so secrets can stay out of the catalog. A plain
-    value is returned unchanged.
-    """
-    if value and value.startswith("$"):
-        return os.environ.get(value[1:], value)
-    return value
-
-
 def _get_catalog_provider(mgr, name: str):
     """Build a live catalog provider from a registered catalog config, or exit."""
     from r2g.catalogs.base import create_catalog_provider
+    from r2g.security import resolve_env_ref
 
     cfg = mgr.get_catalog(name)
     if cfg is None:
         console.print(f"[red]Catalog '{name}' not found.[/red] Register it with `r2g catalog add`.")
         raise typer.Exit(code=1)
-    token = _resolve_env_ref(cfg.token) if cfg.token else None
+    token = resolve_env_ref(cfg.token) if cfg.token else None
     return create_catalog_provider(
         cfg.provider_type,
         cfg.endpoint,
@@ -3784,6 +4153,13 @@ def catalog_import_source(
             console.print(f"[red]Asset '{asset_fqn}' not found in catalog '{name}'.[/red]")
             raise typer.Exit(code=1)
         resolved = provider.resolve_source(asset)
+        if not resolved.classifications_complete:
+            # Stored empty, the map would read every column as public until a resync.
+            console.print(
+                f"[red]Import failed:[/red] classifications could not be read from catalog "
+                f"'{name}' ({resolved.classifications_error}); no source was stored."
+            )
+            raise typer.Exit(code=1)
         mgr.add_source(
             source_name,
             resolved.source_type,
@@ -3796,6 +4172,8 @@ def catalog_import_source(
             catalog_name=name,
             catalog_asset_fqn=asset_fqn,
         )
+    except typer.Exit:
+        raise
     except ValueError as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)
@@ -3882,6 +4260,14 @@ def catalog_resync_classifications(
     except Exception as e:
         log.exception("catalog_resync_failed")
         console.print(f"[red]Re-sync failed:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if not resolved.classifications_complete:
+        console.print(
+            f"[red]Re-sync failed:[/red] classifications could not be read from catalog "
+            f"'{source.catalog_name}' ({resolved.classifications_error}); the stored ones "
+            "are kept."
+        )
         raise typer.Exit(code=1)
 
     # Diff against the previously stored classifications before overwriting, so
@@ -4129,7 +4515,8 @@ def entitlements_report(
         )
     if report.key_exposures:
         source = mgr.get_source(proj.source_name)
-        for remedy in key_remedies(report.key_exposures, snap.schema_data, threshold=threshold,
+        for remedy in key_remedies(report.key_exposures, snap.schema_data, config=config,
+                                   threshold=threshold,
                                    source_name=proj.source_name,
                                    source_type=source.source_type if source else None):
             console.print(f"  [dim]{escape(remedy)}[/dim]")
@@ -4332,10 +4719,12 @@ def ontology_suggest(
         console.print(f"[red]Unknown --engine '{engine}'. Expected 'llm' or 'rsa'.[/red]")
         raise typer.Exit(code=1)
 
-    resolved_key = _resolve_env_ref(api_key) if api_key else None
+    from r2g.security import resolve_env_ref
+
+    resolved_key = resolve_env_ref(api_key) if api_key else None
 
     if engine_norm == "rsa":
-        from r2g.rsa_ontology import propose_ontology_from_schema
+        from r2g.rsa_ontology import propose_ontology_from_schema, rsa_provenance
 
         rsa_provider = provider if refine else None
         if not as_json:
@@ -4354,26 +4743,9 @@ def ontology_suggest(
             console.print(f"[red]Ontology analysis failed:[/red] {e}")
             raise typer.Exit(code=1)
 
-        llm_info = rsa_meta.get("llm") if isinstance(rsa_meta, dict) else None
-        provenance = {
-            "engine": "relational-schema-analyzer",
-            "refined": bool(refine),
-            "provider": provider if refine else None,
-            "model": (model or "(provider default)") if refine else None,
-            "domain_hint": domain,
-            "table_count": len(schema.tables),
-            "analyzer_confidence": rsa_meta.get("confidence") if isinstance(rsa_meta, dict) else None,
-            "detected_patterns": rsa_meta.get("detectedPatterns") if isinstance(rsa_meta, dict) else None,
-            "review_required": rsa_meta.get("reviewRequired") if isinstance(rsa_meta, dict) else None,
-            "physical_schema_fingerprint": (
-                rsa_meta.get("physicalSchemaFingerprint") if isinstance(rsa_meta, dict) else None
-            ),
-            "llm_refinement": llm_info,
-            "proposed_collections": len(proposal.collections),
-            "proposed_edges": len(proposal.edges),
-            "proposed_renames": len(proposal.renames),
-            "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
-        }
+        provenance = rsa_provenance(proposal, rsa_meta, table_count=len(schema.tables),
+                                    refine=refine, provider=provider, model=model,
+                                    domain=domain)
     else:
         from r2g.llm import create_llm_provider
         from r2g.llm.base import OntologyRequest
@@ -4383,6 +4755,7 @@ def ontology_suggest(
         sampled_columns = 0
         grounding = ""
         if sample or ground:
+            from r2g.fk_inference import closing_samplers
             from r2g.llm.grounding import build_grounding
             from r2g.llm.sampling import build_sampler_for_source, collect_samples
 
@@ -4397,7 +4770,7 @@ def ontology_suggest(
                     "[yellow]Value sampling unavailable for this source; "
                     "proceeding metadata-only.[/yellow]"
                 )
-            try:
+            with closing_samplers(sampler):
                 if sample and sampler is not None:
                     samples = collect_samples(
                         sampler, schema, per_column=max(1, samples_per_column)
@@ -4405,11 +4778,6 @@ def ontology_suggest(
                     sampled_columns = sum(len(cols) for cols in samples.values())
                 if ground:
                     grounding = build_grounding(schema, sampler=sampler)
-            finally:
-                if sampler is not None:
-                    close = getattr(sampler, "close", None)
-                    if callable(close):
-                        close()
 
         try:
             digest = build_schema_digest(

@@ -460,6 +460,19 @@ class TestCatalogBrowse:
             result = m.catalog_browse("corp", search="ord")
         assert result["count"] == 1
 
+    @pytest.mark.parametrize("stored, sent", [
+        ("$R2G_CATALOG_TOKEN", "tok-from-env"),  # a reference is read
+        ("", None),                              # no token: none sent
+    ])
+    def test_provider_resolves_an_env_reference_token(self, catalog, monkeypatch, stored, sent):
+        import r2g.mcp_server as m
+
+        monkeypatch.setenv("R2G_CATALOG_TOKEN", "tok-from-env")
+        catalog.add_catalog("corp", "openmetadata", "http://localhost:8585", token=stored)
+        with patch("r2g.catalogs.base.create_catalog_provider") as create:
+            m._build_catalog_provider(catalog, "corp")
+        assert create.call_args.kwargs["token"] == sent
+
 
 class TestCatalogImportSource:
     def test_import_creates_source(self, catalog):
