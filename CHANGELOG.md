@@ -40,6 +40,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Delta Lake capture grants the mapping fingerprint after a resync (#145, PRD P6.18, P6.19).**
+  With `cdc-start --r2rml` on a `delta` source, a covered collection's `_cdf_ingest` record gets
+  `mapping_sha256` when the one table writing it is resynced from a snapshot, as each is on its
+  first sync: that resync replaces the collection whole, as a checked bulk load does. A collection
+  another table also writes, and the LPG layout's shared collections, are never granted. The run
+  prints the collections it granted. No r2g load reads a Delta table, so before this no Delta copy
+  could carry the fingerprint. Snowflake capture still only keeps a fingerprint a checked load
+  left. `FreshnessRecorder(grant_on_resync=...)` takes the collections a resync may grant (empty
+  by default); `collections_replaced_by_resync` works them out from the sweep's rules.
 - **`cdc-start` reads `$VAR` in a catalog source's connection string (#192).** PostgreSQL,
   Snowflake and Delta Lake sources now expand `$VAR` and `${VAR}` from the environment, as loading
   from the same catalog entry already did; before, the string reached the driver unexpanded.
@@ -58,16 +67,25 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A snapshot no longer turns an unknown table-or-view into a table (related to #91, PRD P6.1,
-  P6.10).** `Table.is_view` is now true for a view or materialized view, false for a base table the
-  connector confirmed, and unset when nothing recorded which; building a snapshot keeps it unset
-  instead of defaulting it to false. Only `is_view: true` is written, as in 0.16.0, so a snapshot
-  without a view keeps its bytes and fingerprint. No new snapshot format.
-- **`source suggest-keys` and Snowflake views are now documented and tested (PRD P6.10).** The
-  behavior is unchanged since 0.16.0: with `include_views=true`, which is off by default, a
-  recognized view is reported as not evaluated and gets no proposed key, and a table that refers
-  to it gets no suggested relationship, because the view has no key to point at. A reviewed key
-  overlay declaring the view's key and the reference restores both.
+- **The README's Mapping Studio screenshot loads on PyPI (#195).** `README.md` is the package
+  description; its image used a path inside the repo, which PyPI leaves as written, so the project
+  page showed no picture. The image now uses an absolute `raw.githubusercontent.com` address on
+  `main`, the file is named `.jpg` to match its JPEG bytes, and the README's in-repo file links and
+  the package's Homepage/Repository/Issues/Changelog/Documentation URLs name
+  `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
+  image or in-repo file link in `README.md`.
+- **`Table.is_view` keeps "unknown" in memory (related to #91, PRD P6.1).** The field is now
+  `Optional[bool]`, defaulting to `None`: true for a view or materialized view, false for a base
+  table the connector confirmed, and `None` when nothing recorded which. Building a snapshot keeps
+  an unrecorded value as `None` instead of turning it into false, so Python callers see `None`
+  where they used to see `False`. Saved snapshots are unchanged: only `is_view: true` is written,
+  as in 0.16.0, so the bytes and fingerprint stay the same, a table reloaded from a snapshot is
+  `None`, and ontology import still treats `None` as a table.
+- **`source suggest-keys` and Snowflake views: documented and tested since 0.16.0 (PRD P6.10).**
+  The behavior shipped in 0.16.0 (#106) and is unchanged: with `include_views=true`, which is off
+  by default, a recognized view is reported as not evaluated and gets no proposed key, and a table
+  that refers to it gets no suggested relationship, because the view has no key to point at. A
+  reviewed key overlay declaring the view's key and the reference restores both.
 
 ## [0.19.2] — 2026-12-07
 
@@ -2006,31 +2024,31 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.2...HEAD
-[0.19.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...v0.19.2
-[0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
-[0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
-[0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
-[0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
-[0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
-[0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
-[0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
-[0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
-[0.12.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...v0.12.0
-[0.11.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.0...v0.11.1
-[0.11.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.10.0...v0.11.0
-[0.10.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.9.0...v0.10.0
-[0.9.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.2...v0.9.0
-[0.8.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.1...v0.8.2
-[0.8.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.0...v0.8.1
-[0.8.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.6.1...v0.7.0
-[0.6.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.6.0...v0.6.1
-[0.6.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.3...v0.5.0
-[0.4.3]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.2...v0.4.3
-[0.4.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.1...v0.4.2
-[0.4.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ArthurKeen/r2g-arango/releases/tag/v0.2.0
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.1...v0.19.2
+[0.19.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.11.1...v0.12.0
+[0.11.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.3...v0.5.0
+[0.4.3]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/arango-solutions-org/r2g-arango/releases/tag/v0.2.0

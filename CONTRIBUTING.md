@@ -29,7 +29,7 @@ Requirements:
 - Optional: Docker (for integration tests against PostgreSQL / MySQL / SQL Server + ArangoDB)
 
 ```bash
-git clone https://github.com/ArthurKeen/r2g-arango.git
+git clone https://github.com/arango-solutions-org/r2g-arango.git
 cd r2g-arango
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[test,dev,ui]"

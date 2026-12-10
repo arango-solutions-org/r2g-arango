@@ -23,6 +23,7 @@ from r2g.cdc.polled_capture import (
     FreshnessRecorder,
     StreamWatermark,
     apply_rows_as_inserts,
+    collections_replaced_by_resync,
     iso_utc,
     plan_r2rml,
     state_key,
@@ -31,7 +32,7 @@ from r2g.cdc.polled_capture import (
 )
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.freshness import FRESHNESS_COLLECTION
-from r2g.types import CollectionMapping, Column, MappingConfig, Schema, Table
+from r2g.types import CollectionMapping, Column, EdgeDefinition, MappingConfig, Schema, Table
 
 T0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
 
@@ -253,6 +254,214 @@ class TestRecorderLabels:
             rec.record([_Target("ACCOUNT", "TABLE", "s")], {"s": StreamWatermark(T0, "b")})
         assert log.warning.call_args.args == ("delta_cdc_mapping_hash_dropped",)
         assert "mapping_sha256" not in db.docs[FRESHNESS_COLLECTION]["Account"]
+
+
+class TestGrantOnResync:
+    """Delta Lake capture grants the fingerprint after a resync (decided 2026-12-08)."""
+
+    SHA = "ab" * 32
+    #: ACCOUNT writes Account and the edge collection ownedBy; CASES writes Case and ownedBy.
+    WRITES = {"ACCOUNT": {"Account", "ownedBy"}, "CASES": {"Case", "ownedBy"}}
+    #: What ``collections_replaced_by_resync`` gives for WRITES: ownedBy has two writers.
+    WHOLE = ("Account", "Case")
+    ACCOUNT = _Target("ACCOUNT", "DELTA TABLE", "a")
+    CASES = _Target("CASES", "DELTA TABLE", "c")
+
+    def _recorder(self, db=None, *, grant=WHOLE, sha=SHA, hashed=("Account", "Case", "ownedBy")):
+        return FreshnessRecorder(db or FakeDB(), self.WRITES, mapping_sha256=sha,
+                                 hashed=set(hashed), grant_on_resync=set(grant))
+
+    @staticmethod
+    def _marks(*, resynced=(), failed=()):
+        return {
+            name: StreamWatermark(T0, "b", resynced=name in resynced)
+            for name in ("a", "c") if name not in failed
+        }
+
+    @staticmethod
+    def _sha(db, coll):
+        return db.docs.get(FRESHNESS_COLLECTION, {}).get(coll, {}).get("mapping_sha256")
+
+    def test_a_collection_its_one_writer_resynced_is_granted_and_a_shared_one_is_not(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.settle_mapping_hashes()
+        assert rec.not_granted == {"Account", "Case", "ownedBy"}
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == rec.kept == {"Account", "Case"}
+        assert rec.not_granted == {"ownedBy"}  # both writers resynced; neither sweeps it
+        assert self._sha(db, "Account") == self._sha(db, "Case") == self.SHA
+        assert self._sha(db, "ownedBy") is None
+
+    def test_only_the_collections_of_a_table_resynced_this_cycle_are_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",)))
+        assert rec.granted == {"Account"}
+        assert self._sha(db, "Case") is None
+
+    def test_a_collection_is_granted_only_in_a_cycle_that_stamps_it(self):
+        # Given ownedBy as replaceable (the listener never says so for a shared
+        # collection), the recorder still grants only with the cycle's stamp: CASES
+        # has no watermark, so ownedBy is not stamped and must not be kept.
+        db = FakeDB()
+        rec = self._recorder(db, grant=("Account", "Case", "ownedBy"))
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",), failed=("c",)))
+        assert rec.granted == rec.kept == {"Account"}
+        assert "ownedBy" not in db.docs[FRESHNESS_COLLECTION]
+
+    def test_a_cycle_without_a_resync_grants_nothing(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks())
+        assert rec.granted == frozenset()
+        assert all(self._sha(db, c) is None for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_collection_the_r2rml_does_not_cover_is_not_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db, hashed=("Account",))
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == {"Account"}
+        assert self._sha(db, "Case") is None
+
+    def test_without_an_r2rml_nothing_is_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db, sha=None)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == frozenset()
+        assert all(self._sha(db, c) is None for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_recorder_that_does_not_grant_only_keeps(self):
+        # Snowflake capture: a resync there does not grant (r2g-arango#144).
+        db = FakeDB()
+        rec = self._recorder(db, grant=())
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == frozenset() and rec.kept == frozenset()
+        assert all(self._sha(db, c) is None for c in ("Account", "Case", "ownedBy"))
+
+    def test_a_grant_another_writer_removed_is_dropped_until_the_next_resync(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        # An unchecked reload replaces Account's record without the fingerprint.
+        db.docs[FRESHNESS_COLLECTION]["Account"] = {"_key": "Account", "ingested_at": iso_utc(T0)}
+        rec.record([self.ACCOUNT, self.CASES], self._marks())
+        assert self._sha(db, "Account") is None and "Account" in rec.not_granted
+        assert rec.granted == {"Case"}  # no longer reported as granted
+        assert self._sha(db, "Case") == self.SHA  # untouched
+        rec.record([self.ACCOUNT, self.CASES], self._marks())  # still no resync: still none
+        assert self._sha(db, "Account") is None
+        rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a",)))
+        assert self._sha(db, "Account") == self.SHA and rec.granted == {"Account", "Case"}
+
+    def test_a_grant_whose_stamp_is_not_written_is_not_granted(self):
+        db = FakeDB()
+        rec = self._recorder(db)
+        rec.settle_mapping_hashes()
+        db.create_collection(FRESHNESS_COLLECTION)
+        failing = MagicMock()
+        failing.insert_many.side_effect = RuntimeError("write failed")
+        real = db.collection
+        with patch.object(db, "collection",
+                          side_effect=lambda n: failing if n == FRESHNESS_COLLECTION else real(n)), \
+                patch("r2g.cdc.polled_capture.logger") as log, pytest.raises(RuntimeError):
+            rec.record([self.ACCOUNT, self.CASES], self._marks(resynced=("a", "c")))
+        assert rec.granted == rec.kept == frozenset()
+        assert rec.not_granted == {"Account", "Case", "ownedBy"}
+        assert not [c for c in log.info.call_args_list if c.args[0].endswith("_granted")]
+        # The next cycle writes its stamps without the hash, and says nothing was removed.
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            rec.record([self.ACCOUNT, self.CASES], self._marks())
+        assert self._sha(db, "Account") is None
+        assert not log.warning.called
+
+    def test_a_grant_is_logged_under_the_listeners_prefix(self):
+        rec = FreshnessRecorder(FakeDB(), {"ACCOUNT": {"Account"}}, mapping_sha256=self.SHA,
+                                hashed={"Account"}, log_prefix="delta_cdc",
+                                grant_on_resync={"Account"})
+        with patch("r2g.cdc.polled_capture.logger") as log:
+            rec.record([self.ACCOUNT], {"a": StreamWatermark(T0, "b", resynced=True)})
+        names = [c.args[0] for c in log.info.call_args_list]
+        assert "delta_cdc_mapping_hash_granted" in names
+
+
+class TestCollectionsReplacedByResync:
+    """Which collections one table's resync replaces whole (r2g-arango#193)."""
+
+    @staticmethod
+    def _schema(*names):
+        cols = [Column(name="id", data_type="BIGINT", is_primary_key=True),
+                Column(name="ref_id", data_type="BIGINT")]
+        return Schema(tables={n: Table(name=n, columns=cols, primary_key=["id"]) for n in names})
+
+    def _whole(self, mapping, *tables):
+        return collections_replaced_by_resync(
+            _handler(self._schema(*tables), mapping), tables)
+
+    def test_a_collection_one_table_writes_is_replaced_by_its_resync(self):
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="A"),
+            "b": CollectionMapping(source_table="b", target_collection="B"),
+        }, edges=[EdgeDefinition(edge_collection="aToB", from_collection="a",
+                                 to_collection="b", from_field="ref_id", to_field="id")])
+        assert self._whole(mapping, "a", "b") == {"A", "B", "aToB"}
+
+    def test_a_collection_two_tables_write_is_not(self):
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="Thing"),
+            "b": CollectionMapping(source_table="b", target_collection="Thing"),
+        })
+        assert self._whole(mapping, "a", "b") == frozenset()
+
+    def test_an_edge_collection_two_tables_write_is_not(self):
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="A"),
+            "b": CollectionMapping(source_table="b", target_collection="B"),
+            "c": CollectionMapping(source_table="c", target_collection="C"),
+        }, edges=[
+            EdgeDefinition(edge_collection="to", from_collection="a", to_collection="c",
+                           from_field="ref_id", to_field="id"),
+            EdgeDefinition(edge_collection="to", from_collection="b", to_collection="c",
+                           from_field="ref_id", to_field="id"),
+        ])
+        assert self._whole(mapping, "a", "b", "c") == {"A", "B", "C"}
+
+    def test_a_collection_a_mapped_table_outside_the_run_writes_is_not(self):
+        # b is mapped into Thing but not read by this run; its documents would survive.
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="Thing"),
+            "b": CollectionMapping(source_table="b", target_collection="Thing"),
+        })
+        assert collections_replaced_by_resync(_handler(self._schema("a", "b"), mapping),
+                                              ["a"]) == frozenset()
+
+    def test_an_edge_collection_a_join_table_and_a_foreign_key_both_write_is_not(self):
+        # The join table's own scope names no other writer, but the foreign-key edge
+        # from a names the join table: one sweep cannot clear what the other wrote.
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="A"),
+            "b": CollectionMapping(source_table="b", target_collection="B"),
+            "ab": CollectionMapping(source_table="ab", target_collection="link",
+                                    collection_type="edge", is_join_table=True),
+        }, edges=[EdgeDefinition(edge_collection="link", from_collection="a",
+                                 to_collection="b", from_field="ref_id", to_field="id")])
+        assert self._whole(mapping, "a", "b", "ab") == {"A", "B"}
+
+    def test_the_lpg_layouts_shared_collections_are_not(self):
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="A"),
+            "b": CollectionMapping(source_table="b", target_collection="B"),
+        }, edges=[EdgeDefinition(edge_collection="aToB", from_collection="a",
+                                 to_collection="b", from_field="ref_id", to_field="id")],
+            graph_layout="lpg")
+        assert self._whole(mapping, "a", "b") == frozenset()
+
+    def test_a_table_mapped_to_two_collections_replaces_both(self):
+        mapping = MappingConfig(collections={
+            "a": CollectionMapping(source_table="a", target_collection="A"),
+            "a2": CollectionMapping(source_table="a", target_collection="AlsoA"),
+        })
+        assert self._whole(mapping, "a") == {"A", "AlsoA"}
 
 
 class TestPlanR2rmlLogPrefix:

@@ -174,7 +174,11 @@ def test_a_sampler_that_cannot_connect_fails_loudly_and_writes_nothing(warehouse
 
 
 def _mark_views(monkeypatch, *names: str) -> None:
-    """fakesnow lists no views, so mark them where r2g's connector returns them."""
+    """fakesnow lists no views, so mark them where r2g's connector returns them.
+
+    The connector's own ``TABLE_TYPE`` handling is covered by ``TestIncludeViews``
+    in ``tests/test_snowflake_connector.py``.
+    """
     from r2g.connectors.snowflake import SnowflakeConnector
 
     real = SnowflakeConnector.get_schema

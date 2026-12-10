@@ -160,13 +160,19 @@ def test_a_copy_follows_its_delta_tables_through_changes_and_lost_history(listen
 
 
 def test_cdc_start_keeps_a_copy_current_from_a_delta_source(tmp_path, monkeypatch, arango_test_db):
-    """``r2g cdc-start --source <delta source> --once``, from the command line to ArangoDB."""
+    """``r2g cdc-start --source <delta source> --once --r2rml``, from the command line to ArangoDB.
+
+    The first sync is a resync through the checked R2RML, so it grants the fingerprint
+    (PRD P6.19, decided 2026-12-08); the next run reads changes and keeps it.
+    """
     import structlog
     from typer.testing import CliRunner
 
     from r2g.catalog import CatalogManager
     from r2g.config import ConfigManager
     from r2g.main import app
+    from r2g.mapping_provenance import read_r2rml
+    from r2g.r2rml import mapping_to_r2rml
 
     db_name, db = arango_test_db
     root = str(tmp_path / "lake")
@@ -182,17 +188,23 @@ def test_cdc_start_keeps_a_copy_current_from_a_delta_source(tmp_path, monkeypatc
     monkeypatch.setattr("r2g.main._get_catalog", lambda: catalog)
     SCHEMA.save_to_file(str(tmp_path / "schema.json"))
     ConfigManager.save_config(MAPPING, str(tmp_path / "mapping.yaml"))
+    r2rml = tmp_path / "mapping.ttl"
+    r2rml.write_text(mapping_to_r2rml(MAPPING, SCHEMA), encoding="utf-8")
+    sha = read_r2rml(r2rml).sha256
 
     def cycle():
         result = CliRunner().invoke(app, [
             "cdc-start", "--source", "lake", str(tmp_path / "schema.json"),
             str(tmp_path / "mapping.yaml"), "--once", "--endpoint", ARANGO_ENDPOINT,
             "--database", db_name, "--username", ARANGO_USER, "--password", ARANGO_PASSWORD,
+            "--r2rml", str(r2rml),
         ])
         assert result.exit_code == 0, result.output
+        return result.output
 
     try:
-        cycle()
+        out = cycle()
+        assert "Granted the mapping fingerprint to Customer, Order, placedBy" in out
         assert _keys(db, "Order") == {"10", "20"}
         deltalake.write_deltalake(os.path.join(root, "orders"), _orders([30], [2], ["open"]),
                                   mode="append")
@@ -202,6 +214,8 @@ def test_cdc_start_keeps_a_copy_current_from_a_delta_source(tmp_path, monkeypatc
         assert _edges(db) == {("Order/20", "Customer/2"), ("Order/30", "Customer/2")}
         state = db.collection(STREAM_STATE_COLLECTION).get(state_key(table_location(root, "orders")))
         assert state[CURSOR_FIELD] == 2
-        assert db.collection(FRESHNESS_COLLECTION).get("Order")["written_by"] == WRITTEN_BY
+        for coll in ("Customer", "Order", "placedBy"):
+            stamp = db.collection(FRESHNESS_COLLECTION).get(coll)
+            assert stamp["written_by"] == WRITTEN_BY and stamp["mapping_sha256"] == sha, coll
     finally:
         structlog.reset_defaults()
