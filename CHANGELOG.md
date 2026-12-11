@@ -51,6 +51,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The vendored CSI schema follows arangodb-schema-analyzer 0.23.0 (PRD P12.10, P12.14).** The
+  analyzer's 0.23.0 schema adds only optional keys: on a conceptual property, `datatype` (a closed
+  set of XSD datatypes), `datatypeSource`, `typeEvidence` and `allowedValues`, and on a relational
+  column, `property` (the property that column feeds). r2g writes none of them, so its documents
+  are unchanged. Without the analyzer installed, `validate_csi` validates against this copy, so
+  it now refuses a malformed value for one of these keys (a `datatype` outside the set, a
+  `datatypeSource` without a `datatype`, an empty column `property`) that it accepted before.
+  With the analyzer installed it already used the analyzer's schema. The `[test]`/`[dev]`
+  analyzer range is now `>=0.23.0,<0.24`; the floor rises with it because the drift test compares
+  the vendored copy with the installed analyzer's. No runtime dependency.
 - **Delta Lake capture grants the mapping fingerprint after a resync (#145, PRD P6.18, P6.19).**
   With `cdc-start --r2rml` on a `delta` source, a covered collection's `_cdf_ingest` record gets
   `mapping_sha256` when the one table writing it is resynced from a snapshot, as each is on its
