@@ -37,6 +37,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table's schema or load one yet.
 - **`DeltaTableInfo.table_id` (#145).** `DeltaRsReader.describe` reports the table's Delta id, which
   every write, overwrite, property change and VACUUM keeps and only a drop-and-create changes.
+- **Studio-to-export ontology term comparison in Mapping Studio (#54, PRD P14.20).** The exported
+  mapping viewer now displays the ontology terms selected in the saved MappingConfig alongside the
+  actual exported R2RML IRIs, identifies matches and differences, and reports missing or
+  non-comparable values. Terms saved on a table mapped as an edge collection are listed too, marked
+  as carried by no export element (`exported_as_relationship`). CSI conceptual names are displayed
+  as structural information rather than treated as ontology IRIs. R2RML is compared whenever its
+  own export is current and verified, even with no CSI export; a missing, stale or differently
+  labelled CSI export only hides the CSI names. Stale or unverified exports are not presented as
+  confirmed comparisons. `term_parity.reason` and `term_parity.csi_names.reason` are always
+  machine-readable codes (`export_missing`, `export_unverified`, `mapping_changed`,
+  `schema_changed`, `mapping_unreadable`, `different_curated_labels`), worded by the viewer.
 
 ### Changed
 

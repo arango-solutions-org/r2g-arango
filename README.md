@@ -140,6 +140,18 @@ The commands write four files to `<catalog>/projects/NAME/`:
 
 Each export has its own receipt because each exporter has its own options and generation details.
 
+The Mapping tab also compares the ontology terms you selected in the Studio with what the exports
+carry. For each table, column and relationship it shows the Studio term beside the `rr:class` or
+`rr:predicate` IRI in the R2RML export, marked **Match**, **Differs**, **No term selected** or
+**Not in export**. CSI has no ontology IRIs: its entity and property names are structural, so they
+are shown beside the Studio term and never compared. Today R2RML builds its IRIs from the
+export's concept base and the mapping's names, not from the terms selected in the Studio, so a
+term from an external vocabulary such as `https://schema.org/Person` shows as **Differs** by
+design. A term on a table mapped as an edge collection shows as **Not in export**, since that table
+is exported as a relationship. When the R2RML export is missing, out of date or fails its checks,
+nothing is compared: the selected terms are listed as not compared, with the reason, so an export
+that cannot be trusted is never presented as a confirmed comparison.
+
 Under a control plane, the Studio has no export action. An administrator runs these commands as
 a non-root user in the tenant's Studio environment, with the same `R2G_CATALOG_DIR`, `R2G_TENANT`
 and secret key as the Studio. `/data` must persist and be shared by every Studio replica.
