@@ -85,7 +85,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the package's Homepage/Repository/Issues/Changelog/Documentation URLs name
   `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
   image or in-repo file link in `README.md`.
-
+- **`Table.is_view` keeps "unknown" in memory (related to #91, PRD P6.1).** The field is now
+  `Optional[bool]`, defaulting to `None`: true for a view or materialized view, false for a base
+  table the connector confirmed, and `None` when nothing recorded which. Building a snapshot keeps
+  an unrecorded value as `None` instead of turning it into false, so Python callers see `None`
+  where they used to see `False`. Saved snapshots are unchanged: only `is_view: true` is written,
+  as in 0.16.0, so the bytes and fingerprint stay the same, a table reloaded from a snapshot is
+  `None`, and ontology import still treats `None` as a table.
+- **`source suggest-keys` and Snowflake views: documented and tested since 0.16.0 (PRD P6.10).**
+  The behavior shipped in 0.16.0 (#106) and is unchanged: with `include_views=true`, which is off
+  by default, a recognized view is reported as not evaluated and gets no proposed key, and a table
+  that refers to it gets no suggested relationship, because the view has no key to point at. A
+  reviewed key overlay declaring the view's key and the reference restores both.
 
 ## [0.19.2] — 2026-12-07
 
