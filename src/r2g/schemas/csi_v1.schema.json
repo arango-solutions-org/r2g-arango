@@ -63,7 +63,7 @@
             "properties": {
               "name": { "type": "string", "minLength": 1 },
               "labels": { "type": "array", "items": { "type": "string" } },
-              "properties": { "type": "array", "items": { "type": "object" } }
+              "properties": { "type": "array", "items": { "$ref": "#/$defs/ConceptualProperty" } }
             }
           }
         },
@@ -77,7 +77,7 @@
               "type": { "type": "string", "minLength": 1 },
               "fromEntity": { "type": "string", "minLength": 1 },
               "toEntity": { "type": "string", "minLength": 1 },
-              "properties": { "type": "array", "items": { "type": "object" } },
+              "properties": { "type": "array", "items": { "$ref": "#/$defs/ConceptualProperty" } },
               "reference": {
                 "type": "object",
                 "additionalProperties": true,
@@ -188,6 +188,45 @@
   },
 
   "$defs": {
+    "ConceptualProperty": {
+      "description": "A conceptual property. `type` names what the sampled values were (`unknown` when the sample does not say). `datatype` is the XSD datatype every stored value has: a JSON number for the numeric types, a JSON boolean for xsd:boolean, the lexical form as a string for the others; absent means unknown, never a default. `datatypeSource` says who decided it: `sampled` (the analyzer, when every sampled value supports it; `typeEvidence` holds the counts) or `declared` (a person or a producer that knows the type, kept when the document is regenerated). `allowedValues` lists the text values the sample held (issue #93). Additive on every csiVersion (issues #21, #86, #93).",
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "datatype": {
+          "type": "string",
+          "enum": ["xsd:string", "xsd:integer", "xsd:decimal", "xsd:double", "xsd:float", "xsd:boolean", "xsd:date", "xsd:dateTime", "xsd:anyURI"]
+        },
+        "datatypeSource": { "type": "string", "enum": ["sampled", "declared"] },
+        "typeEvidence": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "values": { "type": "integer", "minimum": 0 },
+            "kinds": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+          }
+        },
+        "allowedValues": {
+          "description": "The text values the sample held, each with how often it was read, most frequent first (issue #93; written only when the producer was asked for it). Observed, not enforced: a value outside the list may still be stored. `complete` is true only when the sample read every document of the owner.",
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["values", "complete"],
+          "properties": {
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["value", "count"],
+                "properties": { "value": { "type": "string" }, "count": { "type": "integer", "minimum": 1 } }
+              }
+            },
+            "complete": { "type": "boolean" }
+          }
+        }
+      },
+      "dependentRequired": { "datatypeSource": ["datatype"] }
+    },
     "MappingId": {
       "description": "A publisher-minted mapping identity: an absolute http(s) URI without query or fragment.",
       "type": "string",
@@ -210,14 +249,15 @@
       }
     },
     "RelationalColumn": {
-      "description": "One column of the relational source, with its SQL type.",
+      "description": "One column of the relational source, with its SQL type. `name` is the physical column. `property`, when present, is the key in the sibling `properties` that this column feeds (the final conceptual name, not the column), so a reader can follow a renamed column to its property and, with a publisher, to `propertyIds[property]`. A producer omits it when the column feeds no single property (a computed or multi-source value). At most one column names a given property: a value several columns feed is multi-source and carries no `property`.",
       "type": "object",
       "additionalProperties": true,
       "required": ["name", "sqlType"],
       "properties": {
         "name": { "type": "string", "minLength": 1 },
         "sqlType": { "type": "string", "minLength": 1 },
-        "nullable": { "type": "boolean" }
+        "nullable": { "type": "boolean" },
+        "property": { "type": "string", "minLength": 1 }
       }
     },
     "PropertyMapping": {
