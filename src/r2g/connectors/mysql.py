@@ -54,7 +54,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from r2g.connectors.base import execute_since, write_rows_csv
 from r2g.log import get_logger
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, redact_connection_string, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 logger = get_logger(__name__)
@@ -171,12 +171,9 @@ class MySQLConnector:
 
     def get_schema(self) -> Schema:
         """Introspect the MySQL schema and return a populated :class:`Schema`."""
-        logger.info(
-            "mysql_connect",
-            host=self._connect_params.get("host"),
-            port=self._connect_params.get("port"),
-            database=self.schema_name,
-        )
+        # The source as callers see it, not the parsed host and database: a mistyped
+        # password lands in those.
+        logger.info("mysql_connect", source=redact_connection_string(self.connection_string))
         conn = self._connect()
         try:
             return self._introspect(conn)

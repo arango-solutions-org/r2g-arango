@@ -28,7 +28,7 @@ import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -146,11 +146,28 @@ def redact_for_display(value: str, keep: int = 3) -> str:
 
 # Credentials embedded in a DSN anywhere within a larger string, e.g.
 # "could not connect to postgresql://user:secret@host:5432/db" in an error message.
-# The start of a ``user:`` in a mistyped DSN (``postgres:/u:pass@h``, ``postgres:u:pass@h``):
-# a user run at the start of a word, a path segment or a quoted string, then ``:`` that does
-# not begin a ``scheme://``.
-_USER_COLON_RE = re.compile(r"(?:^|(?<=[/:'\"(=,;<\[`]))[^\s:/@'\"]+:(?!//)")
 _SPACES_RE = re.compile(r"(\s+)")
+# Where a user may start in a mistyped DSN (``postgres:/u:pass@h``, ``postgres:u:pass@h``):
+# after one of these, at the start of a word, a path segment or a quoted string. A user
+# runs until one of the stop characters, and is followed by a ``:`` that does not begin
+# a ``scheme://``.
+_USER_STARTS = frozenset("/:'\"(=,;<[`")
+_USER_STOPS = frozenset(":/@'\"")
+
+
+def _user_start(word: str, end: int) -> int:
+    """The first ``user:`` start before ``end``, or -1. One pass from the right finds where
+    each run stops, so the scan is linear however many starts the word has."""
+    stop = [end] * (end + 1)
+    for i in range(end - 1, -1, -1):
+        stop[i] = i if word[i] in _USER_STOPS or word[i].isspace() else stop[i + 1]
+    for i in range(end):
+        if i and word[i - 1] not in _USER_STARTS:
+            continue
+        j = stop[i]
+        if j > i and j < end and word[j] == ":" and not word.startswith("//", j + 1):
+            return i
+    return -1
 
 
 def _scrub_word(word: str) -> str:
@@ -161,10 +178,9 @@ def _scrub_word(word: str) -> str:
     if scheme_end >= 0 and ":" in word[scheme_end + 3:at]:
         start = scheme_end + 3
     else:
-        m = _USER_COLON_RE.search(word, 0, at)
-        if not m:
+        start = _user_start(word, at)
+        if start < 0:
             return word
-        start = m.start()
     return word[:start] + "***:***@" + word[at + 1:]
 
 
@@ -279,6 +295,15 @@ class _Word(str):
 
 
 _WORD_RE = re.compile(r"[^\W_]+")
+# In error text a word may run on from an escape a driver or Python printed (``\xad``,
+# ``\u200b``, ``\xc3\xa9``): the escape is its own token, so the letters after it are a word.
+_TEXT_WORD_RE = re.compile(r"\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})|[^\W_]+")
+#: Longest error text masked; the rest is cut. A driver's message is never this long but a
+#: connection string it repeats can be, and masking is not linear in both together.
+MAX_MASKED_TEXT = 8192
+#: Most secret-word characters searched per word of error text; past it, every word of
+#: three characters or more is masked (failing closed on an absurd connection string).
+_MAX_WORD_SEARCH = 65536
 
 
 def _words(text: str) -> list[str]:
@@ -307,7 +332,16 @@ def secrets_in(*sources: Any) -> list[str]:
             if len(source) <= MAX_PARSED_DSN:
                 found |= _more_secrets_in(source)
             shown = set(_words(redact_connection_string(source)))
+            scheme = _SCHEME_RE.match(source.strip())
+            if scheme:  # an engine's name is never a secret
+                shown |= set(_words(scheme.group(0)))
             found |= {_Word(w) for w in _words(source) if w not in shown}
+    # As a driver or Python may print a secret: escaped (repr) and as UTF-8 bytes.
+    found |= {
+        form
+        for s in list(found) if not isinstance(s, _Word) and not s.isascii()
+        for form in (s.encode("unicode_escape").decode("ascii"), str(s.encode("utf-8"))[2:-1])
+    }
     return sorted((s for s in found if s), key=len, reverse=True)
 
 
@@ -321,6 +355,8 @@ def redact(text: str, secrets: Iterable[str]) -> str:
     from relational_schema_analyzer.redact import redact as rsa_redact
 
     secrets = list(secrets)
+    if len(text) > MAX_MASKED_TEXT:
+        text = text[:MAX_MASKED_TEXT] + " [truncated]"
     # A secret shorter than four characters is masked as a word only: replaced wherever
     # it occurs, a one-letter password would cut every word holding that letter.
     exact = [s for s in secrets if not isinstance(s, _Word) and len(s) >= 4]
@@ -328,15 +364,19 @@ def redact(text: str, secrets: Iterable[str]) -> str:
     words = {w for s in secrets for w in _words(s)}
     if not words:
         return masked
-    long_words = [w for w in words if len(w) >= 3]
+    haystack = "\x00".join(w for w in words if len(w) >= 3)
+    every_long_word = len(haystack) > _MAX_WORD_SEARCH
 
     def mask(m: re.Match[str]) -> str:
-        w = m.group(0).casefold()
-        if w in words or (len(w) >= 3 and any(w in s for s in long_words)):
+        token = m.group(0)
+        if token.startswith("\\"):
+            return token
+        w = token.casefold()
+        if w in words or (len(w) >= 3 and (every_long_word or w in haystack)):
             return SECRET_MASK
-        return m.group(0)
+        return token
 
-    return _WORD_RE.sub(mask, masked)
+    return _TEXT_WORD_RE.sub(mask, masked)
 
 
 def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> RuntimeError:
@@ -362,25 +402,29 @@ def resolve_env_ref(value: str) -> str:
     return value
 
 
-_SECRET_PARAM_RE = re.compile(
-    r"(password|passwd|pwd|secret|token|api[_-]?key|passphrase|private[_-]?key|credential)",
-    re.IGNORECASE,
-)
+#: ``source_params`` shown as they are: CSV parsing, the Kafka topic and subject, Snowflake's
+#: view switch. A URL among them is shown as :func:`redact_connection_string` shows it.
+_SHOWN_PARAMS = frozenset({
+    "delimiter", "delimiter_label", "encoding", "has_header", "include_views", "null_values",
+    "quotechar", "subject", "topic",
+})
+_URL_PARAMS = frozenset({"bootstrap_servers", "schema_registry_url"})
 
 
-def _redact_params(value: Any, key: str = "") -> Any:
-    """``source_params`` with secret-named values masked and URLs shown as
-    :func:`redact_connection_string` shows them (a schema-registry URL can hold a password)."""
-    if isinstance(value, dict):
-        return {k: _redact_params(v, str(k)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_params(v, key) for v in value]
-    if isinstance(value, str) and value:
-        if _SECRET_PARAM_RE.search(key):
-            return SECRET_MASK
-        if "://" in value or "@" in value:
-            return redact_connection_string(value)
-    return value
+def _redact_params(params: dict) -> dict:
+    """``source_params`` with every value r2g does not know to be harmless masked: a
+    parameter's name does not say whether it holds a secret (``basic.auth.user.info``,
+    ``sasl.jaas.config``), nor does its type."""
+    out: dict = {}
+    for key, value in params.items():
+        name = str(key).lower()
+        if name in _SHOWN_PARAMS:
+            out[key] = value
+        elif name in _URL_PARAMS and isinstance(value, str):
+            out[key] = redact_connection_string(value)
+        else:
+            out[key] = SECRET_MASK
+    return out
 
 
 def redact_source_dump(dump: dict) -> dict:
@@ -396,6 +440,8 @@ def redact_target_dump(dump: dict) -> dict:
     """Return a copy of a serialized ``TargetConfig`` with its password masked."""
     out = dict(dump)
     out["password"] = redact_for_display(out.get("password") or "")
+    if out.get("endpoint"):
+        out["endpoint"] = redact_connection_string(str(out["endpoint"]))
     return out
 
 
@@ -411,13 +457,15 @@ def redact_target_dump(dump: dict) -> dict:
 #: shown as ``***`` (an unknown name may be a piece of a password an unencoded ``&`` split).
 _SHOWN_QUERY_KEYS = frozenset({
     "account", "application_name", "authenticator", "charset", "compress", "connect_timeout",
-    "database", "db", "encrypt", "role", "schema", "secure", "sslmode", "target_session_attrs",
-    "timezone", "trustservercertificate", "warehouse",
+    "client_session_keep_alive", "database", "db", "encrypt", "include_views", "login_timeout",
+    "network_timeout", "role", "schema", "secure", "sslcert", "sslcrl", "sslmode", "sslrootcert",
+    "target_session_attrs", "timezone", "trustservercertificate", "warehouse",
 })
 #: libpq parameters shown with their value.
 _SHOWN_LIBPQ_KEYS = frozenset({
     "application_name", "channel_binding", "connect_timeout", "dbname", "gssencmode", "host",
-    "hostaddr", "load_balance_hosts", "port", "sslmode", "target_session_attrs", "user",
+    "hostaddr", "load_balance_hosts", "port", "sslcert", "sslcrl", "sslcrldir", "sslmode",
+    "sslrootcert", "target_session_attrs", "user",
 })
 #: Every libpq keyword (PostgreSQL 17), for reading ``key=value`` without psycopg.
 _LIBPQ_KEYWORDS = _SHOWN_LIBPQ_KEYS | frozenset({
@@ -442,6 +490,12 @@ _ENV_REF_RE = re.compile(r"\$\{?\w+\}?")
 # What a shown part may hold. Anything else may be a piece of a password that r2g's parser
 # put in the wrong part, so the whole string is masked instead.
 _SAFE_USER_RE = re.compile(r"[\w.\-$%+]*")
+# As libpq reads them (decoded): an Azure-style user holds "@", a database a space, and a
+# host may be a Unix-socket directory.
+_SAFE_PG_USER_RE = re.compile(r"[\w.\-$%+@]*")
+_SAFE_PG_DB_RE = re.compile(r"[\w.\-$%+ ]*")
+_SOCKET_DIR_RE = re.compile(r"/[\w.\-/]*")
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^@:]*")
 _SAFE_HOST_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.\-$%]+)(?::\d*)?")
 _SAFE_PATH_RE = re.compile(r"/?[\w.\-$%]*(?:/[\w.\-$%]*)*")
 _SAFE_VALUE_RE = re.compile(r"[\w.\-$:/,%+]*")
@@ -458,8 +512,14 @@ def _value_shown(key: str, value: str) -> bool:
     """Whether a shown keyword's value holds only what that keyword should: a user or a
     database with ``:`` or ``@``, or a host with ``@``, is a misplaced credential."""
     name = key.strip().lower()
-    if name in ("user", "uid", "user id", "dbname", "database", "initial catalog"):
+    if name == "user":  # libpq's, decoded
+        return bool(_SAFE_PG_USER_RE.fullmatch(value))
+    if name == "dbname":
+        return bool(_SAFE_PG_DB_RE.fullmatch(value))
+    if name in ("uid", "user id", "database", "initial catalog"):
         return bool(_SAFE_USER_RE.fullmatch(value))
+    if name == "host" and _SOCKET_DIR_RE.fullmatch(value):
+        return True
     if name in ("host", "hostaddr", "server", "address", "addr"):
         return _hosts_ok(value.removeprefix("tcp:"))
     return bool(_SAFE_ODBC_VALUE_RE.fullmatch(value))
@@ -485,12 +545,15 @@ def _show_postgres_url(scheme: str, reading: dict[str, str]) -> str:
     hosts = reading.get("host", "").split(",") if reading.get("host") else []
     ports = reading.get("port", "").split(",") if reading.get("port") else []
     dbname = reading.get("dbname", "")
-    if not _SAFE_USER_RE.fullmatch(user) or not _SAFE_PATH_RE.fullmatch(dbname):
+    if not _SAFE_PG_USER_RE.fullmatch(user) or not _SAFE_PG_DB_RE.fullmatch(dbname):
         return SECRET_MASK
+    user, dbname = quote(user, safe=""), quote(dbname, safe="")
     netloc_hosts = []
     for i, host in enumerate(hosts or [""]):
         port = ports[i] if i < len(ports) else (ports[0] if len(ports) == 1 else "")
-        if ":" in host and not host.startswith("["):
+        if _SOCKET_DIR_RE.fullmatch(host):
+            host = quote(host, safe="")
+        elif ":" in host and not host.startswith("["):
             host = f"[{host}]"
         shown = f"{host}:{port}" if port else host
         if shown and not _SAFE_HOST_RE.fullmatch(shown):
@@ -511,7 +574,8 @@ def _show_url(text: str) -> str:
         if reading is not None:
             return _show_postgres_url(scheme, reading)
     try:
-        parts = urlsplit(text)
+        # urlsplit reads no scheme holding "_" (SASL_SSL://): parse under a stand-in.
+        parts = urlsplit("x" + text[len(scheme):])._replace(scheme=scheme)
         query = parse_qsl(parts.query, keep_blank_values=True)
     except ValueError:
         return SECRET_MASK
@@ -575,7 +639,7 @@ def _show_odbc(text: str) -> str:
 
 def _show_plain(text: str) -> str:
     """A string with no scheme or ``=``: a broker or host list, or a path, is shown."""
-    if _hosts_ok(text):
+    if _hosts_ok(text) or _WINDOWS_PATH_RE.fullmatch(text):
         return text
     if "@" in text or ":" in text:
         return SECRET_MASK  # may be a mistyped ``user:password``

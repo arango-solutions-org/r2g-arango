@@ -58,7 +58,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from r2g.connectors.base import execute_since, fetch_in_batches, write_rows_csv
 from r2g.log import get_logger
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, redact_connection_string, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 logger = get_logger(__name__)
@@ -165,13 +165,9 @@ class SQLServerConnector:
 
     def get_schema(self) -> Schema:
         """Introspect the SQL Server schema and return a populated :class:`Schema`."""
-        logger.info(
-            "mssql_connect",
-            server=self._connect_params.get("server"),
-            port=self._connect_params.get("port"),
-            database=self._database,
-            schema=self.schema_name,
-        )
+        # The source as callers see it, not the parsed server and database: a mistyped
+        # password lands in those.
+        logger.info("mssql_connect", source=redact_connection_string(self.connection_string))
         conn = self._connect()
         try:
             return self._introspect(conn)

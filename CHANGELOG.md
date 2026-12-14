@@ -134,8 +134,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-secret parameters, with libpq's own parser where psycopg is installed), every other value
   masked; one r2g cannot parse completely, with a part holding characters it should not (a user or
   database with `:` or `@`, a path with a space), or longer than 4096 characters, is shown as `***`. A
-  `$VAR` reference, a path or a broker list is shown as written. Secret-named values and URL
-  credentials in a source's `source_params` (a schema-registry URL, for one) are masked too.
+  `$VAR` reference, a path or a broker list is shown as written. A source's `source_params` show
+  only the CSV, Kafka topic and subject, and Snowflake view settings, with a schema-registry URL
+  masked like a connection string; any other parameter's value is masked, since a name such as
+  `basic.auth.user.info` does not say it holds a secret. A target's endpoint is masked as well
+  (`GET /api/targets` showed `https://root:pass@host` as written).
 - **A malformed connection string's password stays out of error messages.** Drivers repeat a
   connection string they cannot parse, and r2g masked only the password it read itself and
   `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
@@ -147,10 +150,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now mask the password however libpq or the driver reads it and, failing closed, every word of
   the connection string that its masked display does not show, in any case; a string r2g cannot
   parse has all its words masked. Errors raised while a connector reads its connection string are
-  masked the same way, the Kafka message shows the registry URL masked, and any `user:pass@`
-  starting a word or a quoted string is masked whatever it holds. The credential scrubber is now
-  linear in the length of its input: a long run of `a:` in a connection string took 18 seconds to
-  scrub at 128 KB, holding the Studio's event loop.
+  masked the same way, as are the warnings of the value samplers behind `infer-fks --sample` and
+  `analyze-denorm --sample` (relational-schema-analyzer's own masking is replaced with r2g's) and
+  Snowflake change capture's; the MySQL, SQL Server and Snowflake connectors log the masked
+  source instead of the host and database they parsed from it; the Kafka message shows the
+  registry URL masked; and any `user:pass@` starting a word or a quoted string is masked
+  whatever it holds. Masking reads a piece of a secret Python printed escaped (`\xad`,
+  `\xc3\xa9`) and keeps the engine's name. The credential scrubber is now linear in the length
+  of its input and masking is bounded (error text past 8192 characters is cut): a connection
+  string built to backtrack took 18 to 42 seconds to mask at 128 KB, holding the Studio's event
+  loop.
 
 ## [0.19.2] — 2026-12-07
 

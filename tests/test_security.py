@@ -464,6 +464,97 @@ class TestRedaction:
         scrub_dsn_credentials("host=127.0.0.1 " + "a:" * 100_000 + " x@y " + "a:" * 100_000)
         assert time.perf_counter() - start < 1.0
 
+    # Fourth review.
+    @pytest.mark.parametrize("dsn, echoed", [
+        ("clickhouse://default:Ab3\u00adSecret9/x@127.0.0.1:1/shop",
+         "Port could not be cast to integer value as 'Ab3\\xadSecret9'"),
+        ("clickhouse://default:Ab3\u200bSecret9/x@127.0.0.1:1/shop",
+         "Port could not be cast to integer value as 'Ab3\\u200bSecret9'"),
+        ("mssql://sa:x7@Zq4S\u00e9cret9.invalid/y@db.invalid/shop",
+         "b'...does not exist (zq4s\\xc3\\xa9cret9.invalid)'"),
+    ])
+    def test_an_escaped_piece_of_the_secret_is_masked(self, dsn, echoed):
+        from r2g.security import redact, secrets_in
+
+        out = redact(echoed, secrets_in(dsn))
+        assert "Secret9" not in out and "cret9" not in out, out
+
+    def test_a_masked_error_keeps_the_engine_name(self):
+        from r2g.security import redact, secrets_in
+
+        dsn = "mysql://alice:Hq@Zr:KQXAsecret/JWVBpart@127.0.0.1:1/shop"
+        out = redact("Can't connect to MySQL server on 'zr'", secrets_in(dsn))
+        assert "MySQL" in out and "zr" not in out
+
+    def test_source_params_show_only_known_harmless_values(self):
+        from r2g.security import redact_source_dump
+
+        out = redact_source_dump({"connection_string": "broker:9092", "source_params": {
+            "password": 482913, "basic.auth.user.info": "SRKEY:Zq4Secret9a",
+            "sasl.jaas.config": 'x password="Zq4Secret9b";', "delimiter": ";", "has_header": True,
+        }})["source_params"]
+        assert "Zq4Secret9" not in str(out) and "482913" not in str(out)
+        assert out["delimiter"] == ";" and out["has_header"] is True
+
+    def test_a_target_endpoint_is_masked(self):
+        from r2g.security import redact_target_dump
+
+        out = redact_target_dump({"endpoint": "https://root:Zq4Secret9@arango.invalid:8529",
+                                  "password": ""})
+        assert out["endpoint"] == "https://root:***@arango.invalid:8529"
+
+    @pytest.mark.parametrize("dsn, shown", [
+        ("postgresql://myadmin%40mydemoserver:x@srv.example.com:5432/postgres",
+         "myadmin%40mydemoserver:***@srv.example.com:5432/postgres"),
+        ("postgresql://u:x@/d?host=/var/run/postgresql", "%2Fvar%2Frun%2Fpostgresql/d"),
+        ("postgresql://u:x@h/My%20Shop", "@h/My%20Shop"),
+        ("host=/tmp dbname=d", "host=/tmp"),
+        ("C:\\data\\shop.csv", "C:\\data\\shop.csv"),
+        ("SASL_SSL://broker:9092", "SASL_SSL://broker:9092"),
+        ("postgresql://u:x@h/d?sslrootcert=/etc/ssl/certs/root.crt", "sslrootcert=/etc/ssl/certs/root.crt"),
+        ("snowflake://u:x@acct/DB/S?warehouse=WH&include_views=true", "include_views=true"),
+    ])
+    def test_a_legitimate_source_stays_identifiable(self, dsn, shown):
+        pytest.importorskip("psycopg") if dsn.startswith("postgresql") else None
+        assert shown in redact_connection_string(dsn)
+
+    def test_scrub_and_redact_stay_fast_on_adversarial_input(self):
+        import time
+
+        from r2g.security import redact, secrets_in
+
+        dsn = "postgresql://u@db.invalid/d?application_name=" + "(a" * 64_000 + "@%zz"
+        start = time.perf_counter()
+        scrub_dsn_credentials(dsn)
+        redact(f'invalid "{dsn}"', secrets_in(dsn))
+        words = "clickhouse://u:p@127.0.0.1:" + "\x01".join(f"w{i}" for i in range(20_000)) + "/d"
+        redact(f"Port could not be cast as '{words}'", secrets_in(words))
+        assert time.perf_counter() - start < 2.0
+
+    def test_sampler_errors_are_masked_as_r2g_masks_them(self):
+        import relational_schema_analyzer.fk_inference as rsa_fk
+
+        from r2g import fk_inference
+
+        assert rsa_fk._masked is fk_inference._masked
+
+        class Sampler:
+            connection_string = "postgresql://app:x7@Zq4Secret9/y@db.invalid/shop"
+
+        out = fk_inference._masked(Sampler(), OSError("failed to resolve host 'Zq4Secret9'"))
+        assert "Zq4Secret9" not in out
+
+    def test_connect_log_lines_show_the_masked_source(self, monkeypatch):
+        from structlog.testing import capture_logs
+
+        from r2g.connectors.mysql import MySQLConnector
+
+        connector = MySQLConnector("mysql://app:x7@lm/Zq4Secret9@db.invalid/shop")
+        monkeypatch.setattr(connector, "_connect", lambda: (_ for _ in ()).throw(OSError("no")))
+        with capture_logs() as logs, pytest.raises(Exception):
+            connector.get_schema()
+        assert logs and "Zq4Secret9" not in str(logs)
+
     def test_redact_connection_string_empty(self):
         assert redact_connection_string("") == ""
 

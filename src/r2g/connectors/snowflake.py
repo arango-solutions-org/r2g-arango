@@ -74,7 +74,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from r2g.connectors.base import execute_since, fetch_in_batches, quote_double, write_rows_csv
 from r2g.log import get_logger
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, redact_connection_string, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 logger = get_logger(__name__)
@@ -175,14 +175,9 @@ class SnowflakeConnector:
         connect_kwargs = dict(self._connect_params)
         connect_kwargs.setdefault("schema", self.schema_name)
 
-        logger.info(
-            "snowflake_connect",
-            account=connect_kwargs.get("account"),
-            database=self._database,
-            schema=self.schema_name,
-            warehouse=connect_kwargs.get("warehouse"),
-            role=connect_kwargs.get("role"),
-        )
+        # The source as callers see it, not the parsed account and database: a mistyped
+        # password lands in those.
+        logger.info("snowflake_connect", source=redact_connection_string(self.connection_string))
 
         try:
             conn = snowflake.connect(**connect_kwargs)
