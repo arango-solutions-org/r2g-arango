@@ -468,6 +468,20 @@ class TestFailureOutputHidesSecrets:
         assert "Traceback" in result.output  # the failure is still reported
         assert "sentinel-pw-91" not in result.output
 
+    def test_a_mistyped_dsn_does_not_print_its_password(self, tmp_path, monkeypatch):
+        """libpq repeats a DSN it cannot parse; one slash short, it is not a URL to mask."""
+        pytest.importorskip("psycopg")
+        import structlog
+
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        result = runner.invoke(app, [
+            "dump-tables", "--conn", "postgres:/u:sentinel-pw-92@h/db",
+            "--output-dir", str(tmp_path),
+        ])
+        assert result.exit_code == 1
+        assert "Failed to dump tables" in result.output
+        assert "sentinel-pw-92" not in result.output
+
 
 class TestGenerateCsvImport:
     def test_generate_csv_script(self, schema_file, config_file, dumps_dir, tmp_path):

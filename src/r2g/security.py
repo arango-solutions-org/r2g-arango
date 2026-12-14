@@ -28,7 +28,7 @@ import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -144,33 +144,44 @@ def redact_for_display(value: str, keep: int = 3) -> str:
     return "***" + value[-keep:]
 
 
-# Matches credentials embedded in a DSN anywhere within a larger string, e.g.
+# Credentials embedded in a DSN anywhere within a larger string, e.g.
 # "could not connect to postgresql://user:secret@host:5432/db" in an error message.
-_DSN_CRED_RE = re.compile(r"([A-Za-z][\w+.\-]*://)[^\s:/@]+:[^\s:/@]+@")
-_SENSITIVE_DSN_QUERY_KEYS = frozenset(
-    {
-        "access_token",
-        "oauth_token",
-        "password",
-        "private_key",
-        "private_key_file",
-        "private_key_file_pwd",
-        "token",
-    }
-)
+# The start of a ``user:`` in a mistyped DSN (``postgres:/u:pass@h``, ``postgres:u:pass@h``):
+# a user run at the start of a word, a path segment or a quoted string, then ``:`` that does
+# not begin a ``scheme://``.
+_USER_COLON_RE = re.compile(r"(?:^|(?<=[/:'\"(=,;<\[`]))[^\s:/@'\"]+:(?!//)")
+_SPACES_RE = re.compile(r"(\s+)")
+
+
+def _scrub_word(word: str) -> str:
+    at = word.rfind("@")
+    if at < 0:
+        return word
+    scheme_end = word.find("://", 0, at)
+    if scheme_end >= 0 and ":" in word[scheme_end + 3:at]:
+        start = scheme_end + 3
+    else:
+        m = _USER_COLON_RE.search(word, 0, at)
+        if not m:
+            return word
+        start = m.start()
+    return word[:start] + "***:***@" + word[at + 1:]
 
 
 def scrub_dsn_credentials(text: str) -> str:
-    """Replace ``scheme://user:pass@`` credential pairs anywhere in ``text``.
+    """Replace ``user:pass@`` credential pairs anywhere in ``text``.
 
     Used to sanitize free-form strings (log fields, error messages) that may
     have a connection string embedded in them. Leaves the rest of the text
-    intact so the message is still useful.
+    intact so the message is still useful. Whether or not the DSN is well formed
+    (``scheme://user:pass@``, a mistyped ``postgres:/u:pass@``), everything from
+    the user to the last ``@`` before a space is replaced, so a password holding
+    ``/``, quotes or ``@`` goes with it. Linear in the length of ``text``.
     """
 
-    if not text:
+    if not text or "@" not in text:
         return text
-    return _DSN_CRED_RE.sub(r"\1***:***@", text)
+    return "".join(_scrub_word(w) if "@" in w else w for w in _SPACES_RE.split(text))
 
 
 # ── Connection errors (#118, #119) ───────────────────────────────────────────
@@ -187,22 +198,145 @@ def scrub_dsn_credentials(text: str) -> str:
 SECRET_MASK = "***"
 
 
+#: Longest connection string r2g parses to show or to find secrets in; a longer one is
+#: masked whole. Parsing is not linear in every reading, and a request handler waits on it.
+MAX_PARSED_DSN = 4096
+
+#: Parameter names whose value is a secret, beyond relational-schema-analyzer's list
+#: (``SENSITIVE_KEYS``): libpq's client-key passphrase, and other drivers' tokens.
+_MORE_SECRET_KEYS = frozenset({"sslpassword", "oauth_token", "private_key", "sasl_plain_password"})
+
+
+def _is_secret_key(name: str) -> bool:
+    from relational_schema_analyzer.redact import SENSITIVE_KEYS
+
+    key = name.strip().lower()
+    return key in SENSITIVE_KEYS or key in _MORE_SECRET_KEYS
+
+
+def _libpq_reading(text: str) -> dict[str, str] | None:
+    """The parameters libpq reads from ``text`` (a ``key=value`` string or a URI), or
+    ``None`` when psycopg is not installed or libpq refuses the string."""
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+    except Exception:  # not installed, or no libpq to load
+        return None
+    try:
+        return {k: str(v) for k, v in conninfo_to_dict(text).items() if v is not None}
+    except Exception:
+        return None
+
+
+_QUOTED_VALUE_RE = re.compile(r"(\w+)\s*=\s*'((?:[^'\\]|\\.)*)'")
+_UNQUOTED_RUN_RE = re.compile(r"(\w+)\s*=\s*(?!')(.*?)(?=\s+\w+\s*=|$)")
+_KV_START_RE = re.compile(r"\s*\w+\s*=")
+_SCHEME_PREFIX_RE = re.compile(r"\s*[A-Za-z][\w+.\-]*:/{0,2}")
+_PIECE_SPLIT_RE = re.compile(r"[\s@/'\"#?\\=]+")
+_KEY_RE = re.compile(r"(\w+)\s*=\s*")
+
+
+def _more_secrets_in(text: str) -> set[str]:
+    """Readings of a connection string that relational-schema-analyzer's does not make.
+
+    A driver may echo any of them: libpq's own reading (``#`` or ``?`` in a URI password,
+    escapes in a quoted value); a quoted value as written, escapes and all; the whole run
+    of an unquoted value that a space split, and its pieces; and, for a mistyped URL, the
+    password up to its last ``@``, up to its first, and its pieces.
+    """
+    found: set[str] = set()
+    reading = _libpq_reading(text)
+    for key, value in (reading or {}).items():
+        if _is_secret_key(key):
+            found.add(value)
+    if reading is None and _KV_START_RE.match(text):
+        # libpq refused it, so an unquoted value may run on past a space into what it
+        # reports as an unknown keyword: everything after a secret key is secret.
+        for m in _KEY_RE.finditer(text):
+            rest = text[m.end():]
+            if _is_secret_key(m.group(1)) and rest.strip():
+                found.add(rest.strip())
+                found.update(p for p in _PIECE_SPLIT_RE.split(rest) if len(p) >= 3)
+    for key, raw in _QUOTED_VALUE_RE.findall(text):
+        if _is_secret_key(key):
+            found.update({raw, raw.replace("\\'", "'").replace("\\\\", "\\")})
+    for key, run in _UNQUOTED_RUN_RE.findall(text):
+        if _is_secret_key(key) and run.strip():
+            found.add(run.strip())
+            found.update(p for p in _PIECE_SPLIT_RE.split(run) if len(p) >= 3)
+    if "@" in text and not _KV_START_RE.match(text):
+        head = text[: text.rfind("@")]
+        scheme = _SCHEME_PREFIX_RE.match(head)
+        _, colon, password = head[scheme.end() if scheme else 0:].partition(":")
+        if colon and password:
+            found.update({password, password.split("@", 1)[0]})
+            found.update(p for p in _PIECE_SPLIT_RE.split(password) if len(p) >= 3)
+    return found | {unquote(v) for v in found}
+
+
+class _Word(str):
+    """A word of a connection string that its display does not show. :func:`redact` masks
+    it as a whole word, case-insensitively, never as a substring of other text."""
+
+
+_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def _words(text: str) -> list[str]:
+    return [w.casefold() for w in _WORD_RE.findall(text)]
+
+
 def secrets_in(*sources: Any) -> list[str]:
     """Every credential in ``sources``, longest first.
 
     A source is a connection string (URL or libpq ``key=value`` form), a mapping of
-    connection parameters, or ``None``. Anything else is ignored.
+    connection parameters, or ``None``. Anything else is ignored. Beyond
+    relational-schema-analyzer's reading, a string is read as libpq and a driver would
+    read it, including when it is malformed (:func:`_more_secrets_in`).
+
+    Then, failing closed: every word of a connection string that its display
+    (:func:`redact_connection_string`) does not show is returned as a :class:`_Word`, so a
+    driver that echoes part of the string in another case, split at another character or
+    cut shorter than any reading above still has it masked. A string r2g cannot parse is
+    displayed as ``***``, so all its words are masked.
     """
     from relational_schema_analyzer.redact import secrets_in as rsa_secrets_in
 
-    return rsa_secrets_in(*sources)
+    found: set[str] = set(rsa_secrets_in(*sources))
+    for source in sources:
+        if isinstance(source, str) and source:
+            if len(source) <= MAX_PARSED_DSN:
+                found |= _more_secrets_in(source)
+            shown = set(_words(redact_connection_string(source)))
+            found |= {_Word(w) for w in _words(source) if w not in shown}
+    return sorted((s for s in found if s), key=len, reverse=True)
 
 
 def redact(text: str, secrets: Iterable[str]) -> str:
-    """``text`` with every secret masked (longest first) and any ``user:pass@`` scrubbed."""
+    """``text`` with every secret masked (longest first) and any ``user:pass@`` scrubbed.
+
+    A secret of four characters or more is replaced wherever it occurs; then each word of
+    ``text`` that is a word of a secret, or (three characters or longer) part of one, is
+    masked whatever its case.
+    """
     from relational_schema_analyzer.redact import redact as rsa_redact
 
-    return scrub_dsn_credentials(rsa_redact(text, secrets))
+    secrets = list(secrets)
+    # A secret shorter than four characters is masked as a word only: replaced wherever
+    # it occurs, a one-letter password would cut every word holding that letter.
+    exact = [s for s in secrets if not isinstance(s, _Word) and len(s) >= 4]
+    masked = scrub_dsn_credentials(rsa_redact(text, exact))
+    words = {w for s in secrets for w in _words(s)}
+    if not words:
+        return masked
+    long_words = [w for w in words if len(w) >= 3]
+
+    def mask(m: re.Match[str]) -> str:
+        w = m.group(0).casefold()
+        if w in words or (len(w) >= 3 and any(w in s for s in long_words)):
+            return SECRET_MASK
+        return m.group(0)
+
+    return _WORD_RE.sub(mask, masked)
 
 
 def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> RuntimeError:
@@ -228,10 +362,33 @@ def resolve_env_ref(value: str) -> str:
     return value
 
 
+_SECRET_PARAM_RE = re.compile(
+    r"(password|passwd|pwd|secret|token|api[_-]?key|passphrase|private[_-]?key|credential)",
+    re.IGNORECASE,
+)
+
+
+def _redact_params(value: Any, key: str = "") -> Any:
+    """``source_params`` with secret-named values masked and URLs shown as
+    :func:`redact_connection_string` shows them (a schema-registry URL can hold a password)."""
+    if isinstance(value, dict):
+        return {k: _redact_params(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_params(v, key) for v in value]
+    if isinstance(value, str) and value:
+        if _SECRET_PARAM_RE.search(key):
+            return SECRET_MASK
+        if "://" in value or "@" in value:
+            return redact_connection_string(value)
+    return value
+
+
 def redact_source_dump(dump: dict) -> dict:
-    """Return a copy of a serialized ``SourceConfig`` with its DSN masked."""
+    """Return a copy of a serialized ``SourceConfig`` with its DSN and secret parameters masked."""
     out = dict(dump)
     out["connection_string"] = redact_connection_string(out.get("connection_string") or "")
+    if out.get("source_params"):
+        out["source_params"] = _redact_params(out["source_params"])
     return out
 
 
@@ -242,47 +399,218 @@ def redact_target_dump(dump: dict) -> dict:
     return out
 
 
-def redact_connection_string(url: str) -> str:
-    """Redact credentials and sensitive query parameters in a DSN.
+# ── Showing a connection string ─────────────────────────────────────────────
+#
+# A connection string is shown rebuilt from the parts that tell sources apart, never masked
+# in place: a password that r2g's parser reads differently from the driver (a ``#`` or ``?``
+# in a URL's password, an escaped quote in a libpq value) would survive in-place masking,
+# but it is never written out when only parsed, allowlisted parts are. A string r2g cannot
+# parse completely is masked whole.
 
-    Leaves host, port, database, and username visible so operators can
-    still tell sources apart. Snowflake key paths/passphrases and common token
-    fields are masked even when the netloc itself has no password.
+#: Query parameters shown with their value; a secret one shows its name, any other is
+#: shown as ``***`` (an unknown name may be a piece of a password an unencoded ``&`` split).
+_SHOWN_QUERY_KEYS = frozenset({
+    "account", "application_name", "authenticator", "charset", "compress", "connect_timeout",
+    "database", "db", "encrypt", "role", "schema", "secure", "sslmode", "target_session_attrs",
+    "timezone", "trustservercertificate", "warehouse",
+})
+#: libpq parameters shown with their value.
+_SHOWN_LIBPQ_KEYS = frozenset({
+    "application_name", "channel_binding", "connect_timeout", "dbname", "gssencmode", "host",
+    "hostaddr", "load_balance_hosts", "port", "sslmode", "target_session_attrs", "user",
+})
+#: Every libpq keyword (PostgreSQL 17), for reading ``key=value`` without psycopg.
+_LIBPQ_KEYWORDS = _SHOWN_LIBPQ_KEYS | frozenset({
+    "client_encoding", "fallback_application_name", "gssdelegation", "gsslib", "keepalives",
+    "keepalives_count", "keepalives_idle", "keepalives_interval", "krbsrvname",
+    "max_protocol_version", "min_protocol_version", "options", "passfile", "password",
+    "replication", "require_auth", "requirepeer", "service", "ssl_max_protocol_version",
+    "ssl_min_protocol_version", "sslcert", "sslcertmode", "sslcompression", "sslcrl",
+    "sslcrldir", "sslkey", "sslnegotiation", "sslpassword", "sslrootcert", "sslsni",
+    "tcp_user_timeout",
+})
+#: ODBC keywords shown with their value.
+_SHOWN_ODBC_KEYS = frozenset({
+    "addr", "address", "applicationintent", "authentication", "connection timeout", "database",
+    "driver", "encrypt", "initial catalog", "multisubnetfailover", "port", "server",
+    "trustservercertificate", "uid", "user", "user id",
+})
+_MASKED_IN_QUERY = "%2A%2A%2A"
+
+_SCHEME_RE = re.compile(r"[A-Za-z][\w+.\-]*:")
+_ENV_REF_RE = re.compile(r"\$\{?\w+\}?")
+# What a shown part may hold. Anything else may be a piece of a password that r2g's parser
+# put in the wrong part, so the whole string is masked instead.
+_SAFE_USER_RE = re.compile(r"[\w.\-$%+]*")
+_SAFE_HOST_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.\-$%]+)(?::\d*)?")
+_SAFE_PATH_RE = re.compile(r"/?[\w.\-$%]*(?:/[\w.\-$%]*)*")
+_SAFE_VALUE_RE = re.compile(r"[\w.\-$:/,%+]*")
+_SAFE_ODBC_VALUE_RE = re.compile(r"[\w.\-$:/,% ]*")
+_LIBPQ_PAIR_RE = re.compile(r"\s*(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|(?:[^\s'\\]|\\.)+)")
+_ODBC_PAIR_RE = re.compile(r"\s*([A-Za-z][A-Za-z ]*?)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;{}=]*?)\s*(?:;|$)")
+
+
+def _hosts_ok(hosts: str) -> bool:
+    return all(_SAFE_HOST_RE.fullmatch(h) for h in hosts.split(","))
+
+
+def _value_shown(key: str, value: str) -> bool:
+    """Whether a shown keyword's value holds only what that keyword should: a user or a
+    database with ``:`` or ``@``, or a host with ``@``, is a misplaced credential."""
+    name = key.strip().lower()
+    if name in ("user", "uid", "user id", "dbname", "database", "initial catalog"):
+        return bool(_SAFE_USER_RE.fullmatch(value))
+    if name in ("host", "hostaddr", "server", "address", "addr"):
+        return _hosts_ok(value.removeprefix("tcp:"))
+    return bool(_SAFE_ODBC_VALUE_RE.fullmatch(value))
+
+
+def _show_query(pairs: Iterable[tuple[str, str]], shown_keys: frozenset[str]) -> str:
+    out = []
+    for key, value in pairs:
+        name = key.lower()
+        if name in shown_keys and _SAFE_VALUE_RE.fullmatch(value):
+            out.append(f"{key}={value}")
+        elif name in shown_keys or name in _LIBPQ_KEYWORDS or _is_secret_key(name):
+            out.append(f"{key}={_MASKED_IN_QUERY}")
+        else:
+            out.append(_MASKED_IN_QUERY)
+    return "&".join(out)
+
+
+def _show_postgres_url(scheme: str, reading: dict[str, str]) -> str:
+    """A PostgreSQL URI as libpq reads it, so a password holding ``#``, ``?`` or ``/`` is
+    told apart from the host, path and query as the driver tells it apart."""
+    user = reading.get("user", "")
+    hosts = reading.get("host", "").split(",") if reading.get("host") else []
+    ports = reading.get("port", "").split(",") if reading.get("port") else []
+    dbname = reading.get("dbname", "")
+    if not _SAFE_USER_RE.fullmatch(user) or not _SAFE_PATH_RE.fullmatch(dbname):
+        return SECRET_MASK
+    netloc_hosts = []
+    for i, host in enumerate(hosts or [""]):
+        port = ports[i] if i < len(ports) else (ports[0] if len(ports) == 1 else "")
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        shown = f"{host}:{port}" if port else host
+        if shown and not _SAFE_HOST_RE.fullmatch(shown):
+            return SECRET_MASK
+        netloc_hosts.append(shown)
+    netloc = ",".join(netloc_hosts)
+    if user or "password" in reading:
+        netloc = f"{user}:{SECRET_MASK}@{netloc}" if "password" in reading else f"{user}@{netloc}"
+    rest = [(k, v) for k, v in reading.items() if k not in ("user", "password", "host", "port", "dbname")]
+    query = _show_query(rest, _SHOWN_LIBPQ_KEYS)
+    return f"{scheme}://{netloc}" + (f"/{dbname}" if dbname else "") + (f"?{query}" if query else "")
+
+
+def _show_url(text: str) -> str:
+    scheme = text.split(":", 1)[0]
+    if scheme.lower() in ("postgres", "postgresql"):
+        reading = _libpq_reading(text)
+        if reading is not None:
+            return _show_postgres_url(scheme, reading)
+    try:
+        parts = urlsplit(text)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return SECRET_MASK
+    # A password holding "/", "?" or "#" ends the netloc early; the rest of it lands in the
+    # path, query or fragment, which then fail their checks or hold the "@".
+    if parts.fragment or "@" in parts.path + parts.query:
+        return SECRET_MASK
+    userinfo, at, hosts = parts.netloc.rpartition("@")
+    if hosts and not _hosts_ok(hosts):
+        return SECRET_MASK
+    if not _SAFE_PATH_RE.fullmatch(parts.path):
+        return SECRET_MASK
+    netloc = hosts
+    if at:
+        user, colon, _ = userinfo.partition(":")
+        if not _SAFE_USER_RE.fullmatch(user):
+            return SECRET_MASK
+        netloc = f"{user}:{SECRET_MASK}@{hosts}" if colon else f"{user}@{hosts}"
+    return urlunsplit((parts.scheme, netloc, parts.path, _show_query(query, _SHOWN_QUERY_KEYS), ""))
+
+
+def _libpq_pairs(text: str) -> list[tuple[str, str]] | None:
+    reading = _libpq_reading(text)
+    if reading is not None:
+        return list(reading.items())
+    pairs, pos = [], 0
+    while pos < len(text.rstrip()):
+        m = _LIBPQ_PAIR_RE.match(text, pos)
+        if not m or m.group(1).lower() not in _LIBPQ_KEYWORDS:
+            return None  # not fully understood as libpq, so not shown as libpq
+        pairs.append((m.group(1), m.group(2)))
+        pos = m.end()
+    return pairs or None
+
+
+def _quote_libpq(value: str) -> str:
+    if value and not re.search(r"[\s'\\]", value):
+        return value
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _show_odbc(text: str) -> str:
+    pairs, pos, end = [], 0, len(text.rstrip())
+    while pos < end:
+        m = _ODBC_PAIR_RE.match(text, pos)
+        if not m or m.end() == pos:
+            return SECRET_MASK  # not fully understood, so not shown
+        pairs.append((m.group(1), m.group(2)))
+        pos = m.end()
+    if not pairs:
+        return SECRET_MASK
+    shown = []
+    for key, value in pairs:
+        inner = value[1:-1] if value.startswith("{") else value
+        if key.strip().lower() in _SHOWN_ODBC_KEYS and _value_shown(key, inner):
+            shown.append(f"{key}={value}")
+        else:
+            shown.append(f"{key}={SECRET_MASK}")
+    return ";".join(shown)
+
+
+def _show_plain(text: str) -> str:
+    """A string with no scheme or ``=``: a broker or host list, or a path, is shown."""
+    if _hosts_ok(text):
+        return text
+    if "@" in text or ":" in text:
+        return SECRET_MASK  # may be a mistyped ``user:password``
+    return text
+
+
+def redact_connection_string(url: str) -> str:
+    """A connection string as callers are shown it: rebuilt from host, port, database,
+    user and named non-secret parameters, every other value masked.
+
+    A URL keeps its scheme, user, hosts and path (a PostgreSQL URI as libpq reads it); a
+    libpq ``key=value`` or ODBC ``Key=Value;`` string keeps the keywords that identify a
+    source. A ``$VAR`` reference, a path or a broker list holds no credential and is shown
+    as written. A part holding characters it should not, or anything r2g cannot parse
+    completely, makes the whole string ``***``.
     """
 
     if not url:
         return ""
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return redact_for_display(url, keep=6)
-    if not parsed.scheme:
-        return redact_for_display(url, keep=6)
-    query = urlencode(
-        [
-            (
-                key,
-                "***"
-                if key.lower() in _SENSITIVE_DSN_QUERY_KEYS
-                else value,
+    text = url.strip()
+    if len(text) > MAX_PARSED_DSN:
+        return SECRET_MASK
+    if _ENV_REF_RE.fullmatch(text):
+        return text
+    if _SCHEME_RE.match(text) and ("//" in text or "?" in text or "@" in text):
+        return _show_url(text)
+    if "=" in text:
+        pairs = _libpq_pairs(text)
+        if pairs is not None:
+            return " ".join(
+                f"{k}={_quote_libpq(v) if k.lower() in _SHOWN_LIBPQ_KEYS and _value_shown(k, v) else SECRET_MASK}"
+                for k, v in pairs
             )
-            for key, value in parse_qsl(
-                parsed.query, keep_blank_values=True
-            )
-        ],
-        doseq=True,
-    )
-    new_netloc = parsed.netloc
-    if "@" in parsed.netloc:
-        user_info, _, host = parsed.netloc.rpartition("@")
-        if ":" in user_info:
-            username, _ = user_info.split(":", 1)
-            new_netloc = f"{username}:***@{host}"
-    elif not parsed.netloc:
-        return redact_for_display(url, keep=6)
-    return urlunparse(
-        parsed._replace(netloc=new_netloc, query=query)
-    )
+        return _show_odbc(text) if ";" in text else SECRET_MASK
+    return _show_plain(text)
 
 
 #: Bind addresses that listen only on this machine, where the Studio and the MCP server

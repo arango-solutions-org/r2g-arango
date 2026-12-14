@@ -211,6 +211,29 @@ def create_source_connector(
 
     A ``delta`` source raises :class:`SourceNotLoadable`: only change capture reads it.
     """
+    try:
+        return _create_source_connector(
+            source_type, connection_string, schema_name, source_params=source_params
+        )
+    except SourceNotLoadable:
+        raise
+    except ValueError as e:
+        # A connector parses its connection string as it is built (a URL's port, say), and
+        # Python's parser repeats what it cannot read: a mistyped password would reach the
+        # message, the log and the Studio's and MCP's error responses.
+        from r2g.security import redact, secrets_in
+
+        conn = connection_string or ""
+        raise ValueError(redact(str(e), secrets_in(conn, expand_env_vars(conn)))) from None
+
+
+def _create_source_connector(
+    source_type: str,
+    connection_string: str,
+    schema_name: str = "public",
+    *,
+    source_params: dict | None = None,
+) -> SourceConnector:
 
     key = normalize_source_type(source_type)
     params = source_params or {}

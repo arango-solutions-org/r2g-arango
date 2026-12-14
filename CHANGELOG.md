@@ -124,7 +124,33 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default renderer, locals included, and printed the target password from a failed ArangoDB
   request; it now configures logging itself unless the process already has. The JSON log was not
   affected.
-
+- **Masked connection strings no longer show any part of the password.** `GET /api/sources` and
+  the MCP `list_sources`/`get_source` tools masked a connection string without a `scheme://host`
+  part by keeping its last six characters, usually the end of the password and often all of it
+  (`host=... password=Tr0ub4` read `***Tr0ub4`). URLs were masked in place, so a password that
+  Python's URL parser reads differently from libpq (one holding `#`, `?` or `/`) was shown whole,
+  as were libpq's `sslpassword` and passwords with escaped quotes or spaces. A connection string is
+  now shown rebuilt from the parts that tell sources apart (scheme, user, hosts, database and named
+  non-secret parameters, with libpq's own parser where psycopg is installed), every other value
+  masked; one r2g cannot parse completely, with a part holding characters it should not (a user or
+  database with `:` or `@`, a path with a space), or longer than 4096 characters, is shown as `***`. A
+  `$VAR` reference, a path or a broker list is shown as written. Secret-named values and URL
+  credentials in a source's `source_params` (a schema-registry URL, for one) are masked too.
+- **A malformed connection string's password stays out of error messages.** Drivers repeat a
+  connection string they cannot parse, and r2g masked only the password it read itself and
+  `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
+  quote, a space or an unencoded `@`, or an unquoted libpq value split by a space reached the CLI's
+  error line, the log and Studio's and MCP's error responses. So did a password a connector's URL
+  parser could not read (`Port could not be cast to integer value as '<piece>'`, raised before any
+  masking), a piece of one echoed as a lowercased host name or split at a non-ASCII character, and
+  the Kafka schema-registry URL, which went into its error message as written. Connection errors
+  now mask the password however libpq or the driver reads it and, failing closed, every word of
+  the connection string that its masked display does not show, in any case; a string r2g cannot
+  parse has all its words masked. Errors raised while a connector reads its connection string are
+  masked the same way, the Kafka message shows the registry URL masked, and any `user:pass@`
+  starting a word or a quoted string is masked whatever it holds. The credential scrubber is now
+  linear in the length of its input: a long run of `a:` in a connection string took 18 seconds to
+  scrub at 128 KB, holding the Studio's event loop.
 
 ## [0.19.2] — 2026-12-07
 

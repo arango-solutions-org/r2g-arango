@@ -110,10 +110,13 @@ class KafkaConnector:
             registered = client.get_latest_version(self.subject)
             schema_str = registered.schema.schema_str
         except Exception as e:  # noqa: BLE001
+            from r2g.security import redact, redact_connection_string, secrets_in
+
             raise RuntimeError(
                 f"Failed to fetch schema for subject '{self.subject}' "
-                f"from {self.schema_registry_url}: {e}"
-            )
+                f"from {redact_connection_string(self.schema_registry_url)}: "
+                f"{redact(str(e), secrets_in(self.schema_registry_url))}"
+            ) from None
 
         columns = self._parse_schema(schema_str)
         table = Table(name=self.topic, columns=columns, primary_key=[], foreign_keys=[])

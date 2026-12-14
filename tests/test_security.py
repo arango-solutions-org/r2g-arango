@@ -289,9 +289,180 @@ class TestRedaction:
         out = redact_connection_string("postgresql://bob@pg:5432/app")
         assert out == "postgresql://bob@pg:5432/app"
 
-    def test_redact_connection_string_handles_no_at(self):
-        out = redact_connection_string("not-a-dsn")
-        assert out.startswith("***")
+    @pytest.mark.parametrize("text", ["not-a-dsn", "$PG_SALES_CONN", "/data/exports/sales",
+                                      "broker1:9092,broker2:9092"])
+    def test_redact_connection_string_shows_a_string_with_no_credential(self, text):
+        assert redact_connection_string(text) == text
+
+    # Every secret below is "Tr0ub4"; each string is one libpq, a driver or r2g accepts, or a
+    # mistyped one a driver echoes. Shown strings are rebuilt from parsed parts, so a
+    # password r2g reads differently from the driver is never written out.
+    @pytest.mark.parametrize("dsn, kept", [
+        ("host=db.internal dbname=sales user=etl password=Tr0ub4", "host=db.internal"),
+        ("host=db password='Tr0 ub4' user=etl", "user=etl"),
+        ("host=db password='Tr0\\'ub4' user=etl", "host=db"),     # escaped quote
+        ("host=db password=Tr0\\ ub4 user=etl", "host=db"),       # escaped space
+        ("host=db password=x1y2z3 sslpassword=Tr0ub4", "host=db"),  # client-key passphrase
+        ("postgresql://u:Tr0ub4@db/sales?sslpassword=Tr0ub4", "postgresql://u:***@db/sales"),
+        ("postgresql://u:Tr#0ub4@db/sales", "@db/sales|***"),     # libpq's reading, else masked
+        ("postgresql://u:Tr?0ub4@db/sales", "@db/sales|***"),
+        ("postgresql://db/sales?user=u&password=Tr#0ub4", "db/sales|***"),
+        ("clickhouse://u:Tr/0ub4@db:8123/sales", ""),
+        ("Server=h;Database=d;Uid=sa;Pwd=Tr0ub4", "Server=h;Database=d;Uid=sa;Pwd=***"),
+        ("Driver={ODBC 18};Server=h;Pwd={Tr;0ub4}}x};Uid=sa", "Server=h"),
+        ('Server=h;Pwd="Tr0;ub4"', ""),                           # quoting r2g does not parse
+        ("md:sales?motherduck_token=Tr0ub4", "md:sales?motherduck_token="),
+        ("postgres:/u:Tr0ub4@db/sales", ""),                       # mistyped
+    ])
+    def test_redact_connection_string_never_shows_the_password(self, dsn, kept):
+        out = redact_connection_string(dsn)
+        for piece in ("Tr0ub4", "Tr0", "0ub4", "ub4"):
+            assert piece not in out, out
+        if not kept:
+            assert out == "***"
+        else:
+            assert any(k in out for k in kept.split("|")), out
+
+    def test_redact_connection_string_masks_an_overlong_string_whole(self):
+        assert redact_connection_string("host=db " + "x" * 5000) == "***"
+
+    def test_redact_source_dump_masks_secrets_in_source_params(self):
+        from r2g.security import redact_source_dump
+
+        out = redact_source_dump({
+            "connection_string": "broker:9092",
+            "source_params": {"schema_registry_url": "https://sr:Tr0ub4@registry:8081",
+                              "sasl_plain_password": "Tr0ub4", "topic": "orders"},
+        })
+        assert "Tr0ub4" not in str(out)
+        assert out["source_params"]["topic"] == "orders"
+        assert "registry:8081" in out["source_params"]["schema_registry_url"]
+
+    @pytest.mark.parametrize("text", [
+        'missing "=" after "postgres:/u:Tr0ub4@h/db" in connection info string',
+        "invalid dsn: postgres:u:Tr0ub4@h/db",
+        'missing "=" after "postgres:/u:Tr/0ub4@h/db"',
+        "missing \"=\" after \"postgres:/u:Tr'0ub4@h/db\"",
+        'missing "=" after "postgres:/u:Tr@0ub4@h/db"',
+    ])
+    def test_scrub_dsn_credentials_masks_a_mistyped_dsn(self, text):
+        out = scrub_dsn_credentials(text)
+        assert "Tr" not in out and "0ub4" not in out and "***:***@h/db" in out
+
+    # Real driver errors: libpq parses these without a server (port 1 refuses at once).
+    @pytest.mark.parametrize("dsn", [
+        "postgres:/u:Tr0ub4@127.0.0.1:1/d",
+        "postgres:/u:Tr0ub4/x9z@127.0.0.1:1/d",
+        "postgres:/u:Tr0'ub4x@127.0.0.1:1/d",
+        "postgres:/u:Tr0ub4 x9z@127.0.0.1:1/d",
+        "postgres:/u:Tr0ub4@x9z@127.0.0.1:1/d",
+        "postgresql://u:Tr0ub4@x9z@127.0.0.1:1/d",
+        "host=127.0.0.1 port=1 dbname=d password=Tr0ub4 x9z",
+        "host=127.0.0.1 port=1 dbname=d password=Tr0ub4 x9z=1",
+    ])
+    def test_a_postgres_error_never_repeats_the_password(self, dsn):
+        pytest.importorskip("psycopg")
+        from r2g.connectors.postgres import PostgresConnector
+
+        with pytest.raises(Exception) as caught:
+            PostgresConnector(dsn).get_schema()
+        message = str(caught.value)
+        assert "Tr0ub4" not in message and "x9z" not in message, message
+
+    # Third review: a secret r2g could not read as the driver reads it. Every word of a
+    # connection string its display does not show is masked, case-insensitively.
+    @pytest.mark.parametrize("dsn, echoed", [
+        ("mysql://alice:Hq@Zr:KQXAsecret/JWVBpart@127.0.0.1:1/shop",
+         "Port could not be cast to integer value as 'KQXAsecret'"),
+        ("mysql://alice:Hq@KQXAsecret.invalid/JWVBpart@127.0.0.1:1/shop",
+         "Can't connect to MySQL server on 'kqxasecret.invalid'"),
+        ("postgresql://alice:Voil%C3%A0KQXAsecret@127.0.0.1:1/shop",
+         'missing "=" after "KQXAsecret" in connection info string'),
+        ("host=127.0.0.1 port=1 user=alice password:KQXAsecret",
+         'missing "=" after "password:KQXAsecret" in connection info string'),
+        ("host=127.0.0.1 port=1 password=KQXAsecret Jx", 'missing "=" after "Jx"'),
+        ("postgresql://alice@KQXAsecret@127.0.0.1:1/shop",
+         "failed to resolve host 'KQXAsecret@127.0.0.1'"),
+        ("postgresql://127.0.0.1:1/shop?password=KQXAsecret&JWVBpart",
+         'missing key/value separator "=" in URI query parameter: "JWVBpart"'),
+        ("postgresql://alice:Hq@KQXAsecret.invalid/JWVBpart@127.0.0.1:1/shop?application_name="
+         + "x" * 4100, "failed to resolve host 'KQXAsecret.invalid'"),
+    ])
+    def test_an_echoed_piece_of_the_secret_is_masked(self, dsn, echoed):
+        from r2g.security import redact, secrets_in
+
+        out = redact(echoed, secrets_in(dsn))
+        for piece in ("KQXAsecret", "kqxasecret", "JWVBpart", "Jx"):
+            assert piece not in out, out
+
+    def test_a_short_secret_masks_whole_words_only(self):
+        from r2g.security import redact
+
+        assert redact("Unsupported source type 'oracle'; p was refused", ["p"]) == (
+            "Unsupported source type 'oracle'; *** was refused"
+        )
+
+    @pytest.mark.parametrize("dsn", [
+        "user=alice password=KQXAsecret; host=127.0.0.1 port=1",
+        "port=1 host=127.0.0.1 user=alice password=KQXAsecret;",
+        "host=127.0.0.1 password='WGCZV;KQXAsecret' dbname=d",
+        "postgresql://alice:KQXAsecret/shop",
+        "postgresql://alice@KQXAsecret@127.0.0.1:1/shop",
+        "postgresql://alice@h/shop password=KQXAsecret",
+        "postgresql://alice@h/shop?sslmode=require password=KQXAsecret",
+        "postgresql://alice@h/shop?sslmode=require;password=KQXAsecret",
+        "postgresql://h/shop?password=KQXAsecret&JWVBpart",
+        "postgresql://alice;KQXAsecret@db/shop",
+        "mysql://alice:KQXAsecret/shop",
+        "postgres:/alice:KQXAsecret/shop",
+        "user=alice:KQXAsecret host=db",
+        "host=alice:KQXAsecret@db dbname=shop",
+        "dbname=postgresql://alice:KQXAsecret@db/shop",
+        "dbname='host=db password=KQXAsecret'",
+        "Server=tcp:db,1433;Uid=alice:KQXAsecret;Database=shop",
+    ])
+    def test_a_display_shows_no_part_of_a_mistyped_secret(self, dsn):
+        out = redact_connection_string(dsn)
+        assert "KQXAsecret" not in out and "JWVBpart" not in out, out
+
+    @pytest.mark.parametrize("source_type, dsn", [
+        ("mysql", "mysql://alice:Hq@Zr:KQXAsecret/JWVBpart@127.0.0.1:1/shop"),
+        ("sqlserver", "mssql://alice:Hq@Zr:KQXAsecret/JWVBpart@127.0.0.1:1/shop"),
+        ("snowflake", "snowflake://alice:Hq@Zr:KQXAsecret/JWVBpart@acct.invalid/DB"),
+    ])
+    def test_a_connector_refusing_its_connection_string_does_not_repeat_it(self, source_type, dsn):
+        from r2g.connectors.base import create_source_connector
+
+        try:
+            connector = create_source_connector(source_type, dsn)
+            connector.get_schema()
+        except ImportError:
+            pytest.skip(f"{source_type} driver not installed")
+        except Exception as e:  # noqa: BLE001 - any failure, so long as it is masked
+            assert "KQXAsecret" not in str(e) and "JWVBpart" not in str(e), str(e)
+
+    def test_the_kafka_registry_error_masks_the_registry_password(self, monkeypatch):
+        from r2g.connectors.kafka_source import KafkaConnector as KafkaSource
+
+        url = "http://alice:KQXA secret@127.0.0.1:1"
+        source = KafkaSource("broker:9092", schema_registry_url=url, topic="orders")
+
+        class Registry:
+            def get_latest_version(self, subject):
+                raise ConnectionError(f"{url}: Connection refused")
+
+        monkeypatch.setattr(source, "_registry_client", lambda: Registry())
+        with pytest.raises(RuntimeError) as caught:
+            source.get_schema()
+        assert "KQXA" not in str(caught.value) and "secret" not in str(caught.value)
+        assert caught.value.__cause__ is None
+
+    def test_scrub_dsn_credentials_is_linear(self):
+        import time
+
+        start = time.perf_counter()
+        scrub_dsn_credentials("host=127.0.0.1 " + "a:" * 100_000 + " x@y " + "a:" * 100_000)
+        assert time.perf_counter() - start < 1.0
 
     def test_redact_connection_string_empty(self):
         assert redact_connection_string("") == ""
