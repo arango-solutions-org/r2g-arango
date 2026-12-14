@@ -1131,6 +1131,33 @@ class TestMappingEndpoints:
         # tool, so the secret never reaches the process list.
         assert "@ARANGO_PASSWORD@" in body["script"]
 
+    @pytest.mark.parametrize("mode", ["jsonl", "csv"])
+    def test_arangoimport_preview_can_use_the_arangox_loader(
+        self, client, tmp_path, catalog_dir, mode
+    ):
+        self._setup_project(client, tmp_path, catalog_dir)
+        resp = client.post(
+            "/api/projects/proj/arangoimport-preview",
+            json={"mode": mode, "loader": "arangox"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        command = shlex.split(body["documents"][0]["command"].replace("\\\n", " "))
+        assert command[:4] == ["arangox", "--output-format", "json", "import"]
+        assert "@ARANGO_PASSWORD@" not in body["script"]
+        assert "arangosh" not in body["graph_script"]
+        assert any("truncates a collection" in w for w in body["warnings"])
+
+    def test_arangoimport_preview_rejects_an_unknown_loader(
+        self, client, tmp_path, catalog_dir
+    ):
+        self._setup_project(client, tmp_path, catalog_dir)
+        resp = client.post(
+            "/api/projects/proj/arangoimport-preview",
+            json={"loader": "arangoimportx"},
+        )
+        assert resp.status_code == 422
+
     def test_arangoimport_preview_accepts_shell_quoted_artifact_directory(
         self, client, tmp_path, catalog_dir
     ):

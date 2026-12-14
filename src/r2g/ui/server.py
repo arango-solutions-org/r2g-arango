@@ -1821,6 +1821,7 @@ def create_app(
                     username=username,
                     password="",
                     data_dir=body.artifact_dir or "./output",
+                    loader=body.loader,
                 )
             else:
                 generator = CsvImportGenerator(
@@ -1831,6 +1832,7 @@ def create_app(
                     username=username,
                     password="",
                     data_dir=body.artifact_dir or "./dumps",
+                    loader=body.loader,
                 )
             plan = generator.build_plan(
                 graph_name=name,
@@ -3004,6 +3006,7 @@ class ArangoImportPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["jsonl", "csv"] = "jsonl"
+    loader: Literal["arangoimport", "arangox"] = "arangoimport"
     scope: Literal["all", "collection", "edge"] = "all"
     mapping_id: str | None = None
     mapping: MappingConfig | None = None

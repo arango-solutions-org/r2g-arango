@@ -177,7 +177,7 @@ reports that export as malformed instead of merging the tables.
 
 - **Python 3.10+**
 - **PostgreSQL** with data you want to migrate (any version with `pg_catalog` support)
-- **ArangoDB** instance (tested with 3.11+) with `arangoimport` on your PATH
+- **ArangoDB** instance (tested with 3.11+) with `arangoimport` on your PATH (or `arangox`; see [4b](#4b-optional-the-arangox-loader))
 - **psql** or another tool to export CSV dumps from PostgreSQL
 
 ## Features
@@ -189,6 +189,7 @@ reports that export as malformed instead of merging the tables.
 - **Polars-powered file processing** -- CSV/TSV/GZ dump files processed via Polars for high throughput
 - **`arangoimport` script generation** -- produces executable bash scripts that load documents first, then edges, with configurable connection parameters
 - **Studio batch-script viewer** -- previews the current draft mapping as a secret-safe JSONL or CSV-direct `arangoimport` bundle, or as one focused vertex/edge command, with copy and client-side download; this is an alternative artifact, while Studio **Load** continues to stream directly over HTTP
+- **Opt-in arangox loader** -- `--loader arangox` on `generate-import` and `generate-csv-import` (and `loader` in Studio's preview) writes the same scripts for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs) v0.1.1 instead of `arangoimport`, with no ArangoDB client tools needed
 - **Named graph creation** -- generates arangosh JavaScript to create ArangoDB named graph definitions from edge mappings
 - **Structured logging** -- human-readable dev output or JSON for production via structlog
 - **CSV-direct import** -- generate `arangoimport --type csv` scripts that import PG CSV dumps directly with `--translate` for key remapping, `--datatype` for type coercion, and collection prefixes for edge `_from`/`_to` construction; no intermediate JSONL needed
@@ -508,6 +509,40 @@ r2g generate-import \
 
 This produces an executable `import.sh` (documents first, then edges) and an arangosh graph creation script.
 
+### 4b. Optional: the arangox loader
+
+Both generators can write their script for
+[arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs), a Rust
+import tool, instead of `arangoimport`: add `--loader arangox`. The script needs no
+ArangoDB client tools, so it also creates the named graph itself (`arangox graph
+create`), where `generate-import` would otherwise write an arangosh file. arangox is
+not on crates.io yet; build the release r2g's scripts are written against:
+
+```bash
+git clone --branch v0.1.1 https://github.com/arango-solutions-org/arangodb-data-tools-rs
+cd arangodb-data-tools-rs && cargo build --release -p arangodb-tools-cli
+# then put target/release/arangox on your PATH
+```
+
+What differs from an `arangoimport` script:
+
+- **It does not truncate.** arangox 0.1.1's `--overwrite` truncates the collection
+  before every batch, so a collection larger than one batch would keep only its last
+  batch while the import reports success. The script leaves it out and instead stops
+  before loading if any target collection already holds documents: empty them to load
+  again. (Loading on top would add every CSV-direct edge a second time, since those
+  edges have no key.)
+- **An empty field in a number or boolean column is stored as `null`**, so nullable
+  columns of those types are typed too; arangoimport would discard the row. A value the
+  type cannot hold fails the load and names the column. Its `boolean` accepts only
+  `true`, `false`, `1` and `0`, so a PostgreSQL dump's `t`/`f` fails a CSV-direct load:
+  use the JSONL path for those tables.
+- **An edge row whose foreign key is empty is skipped and counted.** The script accepts
+  that only where the schema says the foreign key is nullable, and fails otherwise, as
+  the `arangoimport` script does.
+- **A row with the wrong number of fields fails the load**, rather than loading with
+  attributes missing.
+
 The Studio exposes the same renderer under **Actions → View arangoimport script
 bundle** and on target collection/edge context menus. The preview defaults to
 `./output/*.jsonl` or `./dumps/*.csv`; the artifact directory is editable and
@@ -641,8 +676,8 @@ r2g stream --dry-run \
 | `transform-nodes` | Transform a single table dump into ArangoDB document JSONL |
 | `transform-edges` | Transform a single table dump into ArangoDB edge JSONL |
 | `transform-all` | Transform all tables and edges in one pass with progress bar |
-| `generate-import` | Generate arangoimport bash script and optional graph creation JS |
-| `generate-csv-import` | Generate arangoimport script for direct CSV import (no JSONL intermediate) |
+| `generate-import` | Generate arangoimport bash script and optional graph creation JS (`--loader arangox` for arangox) |
+| `generate-csv-import` | Generate arangoimport script for direct CSV import (no JSONL intermediate; `--loader arangox` for arangox) |
 | `visualize-mapping` | Generate interactive HTML visualization of the PG-to-graph mapping |
 | `dump-tables` | Connect to PostgreSQL and dump each table to a CSV file |
 | `validate-config` | Validate mapping config against schema (checks table references, column names, edge definitions) |
@@ -999,7 +1034,7 @@ r2g is a reference application (see the Status note near the top): well-tested, 
 - **Data validation is opt-in** -- orphaned foreign key references (FK values pointing to non-existent PKs) will produce edges to vertices that don't exist in ArangoDB. Use `validate-data` before import to catch these, but it is not enforced automatically.
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
 - **Self-referential FKs** -- these work but produce edges within the same collection (e.g., `orders.referrer_id -> customers.id` creates `orders_to_customers_referrer_id`). This is correct but may be unexpected.
-- **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport` installed separately.
+- **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport`, or `arangox` with `--loader arangox`, installed separately.
 - **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
 
 ## Testing

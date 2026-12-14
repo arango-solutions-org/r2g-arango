@@ -487,7 +487,18 @@ def generate_import(
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     on_duplicate: str = typer.Option("ignore", "--on-duplicate", help="arangoimport --on-duplicate value"),
-    graph_name: Optional[str] = typer.Option(None, "--graph-name", help="If set, also write a graph creation AQL file"),
+    graph_name: Optional[str] = typer.Option(
+        None,
+        "--graph-name",
+        help="If set, also write a graph creation script (with --loader arangox, "
+        "the graph step goes in the import script instead)",
+    ),
+    loader: str = typer.Option(
+        "arangoimport",
+        "--loader",
+        help="Tool the script calls: arangoimport (default) or arangox "
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.1)",
+    ),
 ) -> None:
     """Generate an arangoimport shell script (and optional arangosh graph creation script)."""
     try:
@@ -500,10 +511,18 @@ def generate_import(
             password,
             data_dir,
             on_duplicate,
+            loader=loader,
         )
-        gen.generate_script(output, overwrite_on_initial=True)
+        # arangox needs no ArangoDB client tools, so its script creates the
+        # graph itself rather than leaving an arangosh file to run.
+        script_graph = graph_name if loader == "arangox" else None
+        gen.generate_script(output, overwrite_on_initial=True, graph_name=script_graph)
         console.print(f"[green]Wrote import script:[/green] [bold]{output}[/bold]")
-        if graph_name:
+        for warning in gen.loader_warnings(overwrite=True):
+            console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
+        if script_graph:
+            console.print(f"  [dim]Named graph '{script_graph}' will be created after import[/dim]")
+        elif graph_name:
             graph_script = gen.generate_create_graph_aql(graph_name)
             out_p = Path(output)
             graph_path = out_p.with_name(f"{out_p.stem}_graph_{graph_name}.js")
@@ -533,6 +552,12 @@ def generate_csv_import(
     graph_name: Optional[str] = typer.Option(
         None, "--graph-name", help="Create a named graph after import via Gharial API"
     ),
+    loader: str = typer.Option(
+        "arangoimport",
+        "--loader",
+        help="Tool the script calls: arangoimport (default) or arangox "
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.1)",
+    ),
 ) -> None:
     """Generate an arangoimport script that imports PG CSV dumps directly.
 
@@ -554,10 +579,11 @@ def generate_csv_import(
             password,
             data_dir,
             on_duplicate,
+            loader=loader,
         )
         gen.generate_csv_script(output, overwrite_on_initial=True, graph_name=graph_name)
         console.print(f"[green]Wrote CSV import script:[/green] [bold]{output}[/bold]")
-        for warning in gen.text_conversion_warnings():
+        for warning in (*gen.text_conversion_warnings(), *gen.loader_warnings(overwrite=True)):
             console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
         console.print(
             f"  [dim]{len(mapping.collections)} document collections, "

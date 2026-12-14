@@ -9,6 +9,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **arangox as an opt-in loader for generated import scripts (PRD P1.12).** `r2g generate-import`
+  and `r2g generate-csv-import` take `--loader arangox`, and Studio's import-script preview takes
+  `loader`, to write the script for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs)
+  v0.1.1 instead of `arangoimport`, which stays the default and whose scripts are unchanged. The
+  password is read by arangox from `ARANGO_PASSWORD` (`--password-env`), never from the command
+  line. Each import runs through `run_arangox`, which fails the script when arangox fails, when its
+  JSON result is missing or not `ok`, or when it skipped edge rows whose foreign key the schema
+  declares NOT NULL; a nullable foreign key's skipped edges are reported. The named graph is created
+  with `arangox graph create`, so no ArangoDB client tools are needed (with `generate-import` the
+  graph step goes in the script rather than an arangosh file). In CSV-direct mode nullable number
+  and boolean columns are typed as well, since arangox stores an empty one as `null`. The script
+  never passes `--overwrite`, working around an arangox 0.1.1 defect that truncates the collection
+  before every batch: where an initial load asked for overwrite, it stops before loading if any
+  target collection already holds documents, says so, and the CLI and preview warn of it.
 - **A Delta Lake change-capture listener (#145, PRD P6.19).** `r2g.cdc.delta_listener.DeltaLakeListener`
   keeps an ArangoDB copy current from Delta tables under one root (mapped table `T` is read from
   `<root>/T`). Its first cycle takes a snapshot of each table at its latest version and removes
