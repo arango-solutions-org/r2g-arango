@@ -110,6 +110,21 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
   image or in-repo file link in `README.md`.
 
+### Security
+
+- **Logged errors no longer print the values of local variables.** With the default console log
+  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
+  frame's local variables, so a failing command printed its `password` argument, a source DSN or
+  a credential just decrypted from the catalog, and the log redaction never saw those values.
+  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
+  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
+  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
+  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
+  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
+  default renderer, locals included, and printed the target password from a failed ArangoDB
+  request; it now configures logging itself unless the process already has. The JSON log was not
+  affected.
+
 
 ## [0.19.2] — 2026-12-07
 

@@ -68,6 +68,104 @@ class TestLogRedactionProcessor:
         assert out["count"] == "5"
 
 
+class TestTracebacksHideLocals:
+    """A logged exception must not print frame locals: they hold passwords, DSNs and
+    secrets just decrypted from the catalog, which _redact_secrets cannot reach."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_structlog(self):
+        yield
+        import structlog
+
+        structlog.reset_defaults()
+
+    def test_console_log_of_an_exception_omits_locals(self, capsys):
+        from r2g.log import get_logger, setup_logging
+
+        setup_logging(json_output=False)
+        log = get_logger("test_tracebacks")
+
+        def connect(password):
+            raise RuntimeError("connection refused")
+
+        try:
+            # Built at run time: the traceback quotes source lines, so a literal
+            # here would appear in the output whatever happens to the locals.
+            connect("-".join(["sentinel", "pw", "91"]))
+        except RuntimeError:
+            log.exception("load_failed")
+        out = capsys.readouterr().out
+        assert "RuntimeError" in out and "connection refused" in out  # traceback still shown
+        assert "sentinel-pw-91" not in out
+
+    def test_json_log_of_an_exception_omits_locals(self, capsys):
+        from r2g.log import get_logger, setup_logging
+
+        setup_logging(json_output=True)
+        log = get_logger("test_tracebacks_json")
+
+        def connect(password):
+            raise RuntimeError("connection refused")
+
+        try:
+            # Built at run time: the traceback quotes source lines, so a literal
+            # here would appear in the output whatever happens to the locals.
+            connect("-".join(["sentinel", "pw", "91"]))
+        except RuntimeError:
+            log.exception("load_failed")
+        assert "sentinel-pw-91" not in capsys.readouterr().out
+
+    @pytest.fixture
+    def studio_key(self, monkeypatch):
+        """A key in the environment, so the catalog creates no key file and logs nothing
+        through a module logger cached on an earlier test's (closed) captured stdout."""
+        from cryptography.fernet import Fernet
+
+        monkeypatch.setenv(SECRET_ENV, Fernet.generate_key().decode("ascii"))
+
+    def test_typer_hides_locals_of_an_uncaught_exception(self):
+        """Older Typer releases, which r2g's dependency range allows, default to showing them."""
+        from r2g.main import app
+
+        assert app.pretty_exceptions_show_locals is False
+
+    def test_studio_factory_hides_locals_without_the_cli(self, capsys, tmp_path, studio_key):
+        """`uvicorn r2g.ui.server:create_app --factory` (the control-plane image) never
+        runs the CLI callback that configures logging."""
+        pytest.importorskip("fastapi")
+        import structlog
+
+        from r2g.log import get_logger
+        from r2g.ui.server import create_app
+
+        structlog.reset_defaults()
+        create_app(catalog_dir=str(tmp_path))
+        log = get_logger("test_tracebacks_factory")
+
+        def connect(password):
+            raise RuntimeError("connection refused")
+
+        try:
+            connect("-".join(["sentinel", "pw", "91"]))
+        except RuntimeError:
+            log.exception("load_failed")
+        out = capsys.readouterr().out
+        assert "connection refused" in out
+        assert "sentinel-pw-91" not in out
+
+    def test_studio_factory_keeps_an_existing_logging_configuration(self, tmp_path, studio_key):
+        pytest.importorskip("fastapi")
+        import structlog
+
+        from r2g.log import setup_logging
+        from r2g.ui.server import create_app
+
+        setup_logging(json_output=True)
+        create_app(catalog_dir=str(tmp_path))
+        renderer = structlog.get_config()["processors"][-1]
+        assert isinstance(renderer, structlog.processors.JSONRenderer)
+
+
 @pytest.fixture
 def tmp_catalog_dir(tmp_path, monkeypatch):
     monkeypatch.delenv(SECRET_ENV, raising=False)

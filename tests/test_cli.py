@@ -451,6 +451,24 @@ class TestGenerateImport:
         assert not output.exists()
 
 
+class TestFailureOutputHidesSecrets:
+    def test_a_failed_command_does_not_print_the_password(self, tmp_path, monkeypatch):
+        """The error path logs a traceback; its frame locals hold --password."""
+        import structlog
+
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        result = runner.invoke(app, [
+            "generate-import",
+            "--config", str(tmp_path / "missing.yaml"),
+            "--data-dir", str(tmp_path),
+            "--output", str(tmp_path / "import.sh"),
+            "--password", "sentinel-pw-91",
+        ])
+        assert result.exit_code == 1
+        assert "Traceback" in result.output  # the failure is still reported
+        assert "sentinel-pw-91" not in result.output
+
+
 class TestGenerateCsvImport:
     def test_generate_csv_script(self, schema_file, config_file, dumps_dir, tmp_path):
         output = str(tmp_path / "import_csv.sh")

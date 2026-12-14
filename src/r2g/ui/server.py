@@ -44,7 +44,7 @@ from r2g.generators.arangoimport import (
     CsvImportGenerator,
     ImportCommandSpec,
 )
-from r2g.log import get_logger
+from r2g.log import ensure_logging, get_logger
 from r2g.ontology_import import (
     MAX_ONTOLOGY_FILE_BYTES,
     OntologyImportError,
@@ -334,6 +334,7 @@ def create_app(
     token is required on all ``/api`` routes (except ``/api/health`` and the SSE
     ``/stream`` endpoints, which are gated by their unguessable load id).
     """
+    ensure_logging()
     app = FastAPI(title="Relational-to-Graph Studio", version="0.1.0")
 
     # ── CORS: same-origin only by default (the bundled UI is same-origin). ──

@@ -49,7 +49,13 @@ def setup_logging(level: str = "INFO", json_output: bool = False) -> None:
     if json_output:
         shared_processors.append(structlog.processors.JSONRenderer())
     else:
-        shared_processors.append(structlog.dev.ConsoleRenderer(colors=True))
+        # Tracebacks without local variables: structlog's default rich formatter
+        # prints every frame's locals, which include passwords, DSNs and secrets
+        # just decrypted from the catalog, and _redact_secrets cannot reach them.
+        shared_processors.append(structlog.dev.ConsoleRenderer(
+            colors=True,
+            exception_formatter=structlog.dev.RichTracebackFormatter(show_locals=False),
+        ))
     structlog.configure(
         processors=shared_processors,
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
@@ -57,6 +63,17 @@ def setup_logging(level: str = "INFO", json_output: bool = False) -> None:
         logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
         cache_logger_on_first_use=True,
     )
+
+
+def ensure_logging() -> None:
+    """Configure logging for an entry point the CLI does not start (``uvicorn --factory``).
+
+    Left unconfigured, structlog's default renderer prints every traceback with
+    its frames' locals. A process that has configured structlog itself keeps
+    its own configuration.
+    """
+    if not structlog.is_configured():
+        setup_logging()
 
 
 def get_logger(name: str) -> structlog.BoundLogger:

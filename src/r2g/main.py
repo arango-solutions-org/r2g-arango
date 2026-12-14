@@ -31,7 +31,7 @@ from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
 from r2g.types import EdgeDefinition, Schema
 
-app = typer.Typer(help="R2G-ETL: Relational to Graph Pipeline")
+app = typer.Typer(help="R2G-ETL: Relational to Graph Pipeline", pretty_exceptions_show_locals=False)
 source_app = typer.Typer(help="Manage data sources")
 project_app = typer.Typer(help="Manage projects")
 catalog_app = typer.Typer(help="Connect to external data catalogs (discovery)")
