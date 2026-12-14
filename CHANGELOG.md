@@ -102,6 +102,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CSV-direct no longer loads PostgreSQL's `false` as `true` (PRD P1.7).** With arangoimport, a
+  NOT NULL boolean column was typed `--datatype boolean`, which stores every value except `false`
+  and `0` as `true`. PostgreSQL's `COPY` writes `t`/`f` and r2g's Snowflake dump `True`/`False`, so
+  every false loaded as true, with no warning and exit 0. A nullable boolean column was left
+  untyped and loaded `t`/`f` as text, which AQL treats as true. arangoimport has no setting that
+  loads them correctly, so `generate-csv-import` and Studio's CSV-direct preview now refuse a
+  mapping with a boolean column (other than a primary key), naming each one and pointing to JSONL
+  mode or `--loader arangox`, which loads `true`/`false` or `1`/`0` and refuses `t`/`f` by name.
+  This refuses mappings that generated a script before; those scripts loaded wrong values.
 - **The README's Mapping Studio screenshot loads on PyPI (#195).** `README.md` is the package
   description; its image used a path inside the repo, which PyPI leaves as written, so the project
   page showed no picture. The image now uses an absolute `raw.githubusercontent.com` address on
