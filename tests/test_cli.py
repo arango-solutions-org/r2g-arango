@@ -413,6 +413,43 @@ class TestGenerateImport:
         assert result.exit_code == 0
         assert "graph creation" in result.output.lower()
 
+    def test_arangox_loader_puts_the_graph_step_in_the_script(
+        self, config_file, dumps_dir, tmp_path
+    ):
+        """arangox needs no ArangoDB client tools, so no arangosh file is left to run."""
+        output = tmp_path / "import.sh"
+        result = runner.invoke(app, [
+            "generate-import",
+            "--config", config_file,
+            "--data-dir", dumps_dir,
+            "--output", str(output),
+            "--graph-name", "test_graph",
+            "--loader", "arangox",
+        ])
+        assert result.exit_code == 0, result.output
+        script = output.read_text()
+        assert "arangox --output-format json import" in script.replace(" \\\n    ", " ")
+        assert "arangox graph create" in script.replace(" \\\n    ", " ")
+        assert not list(tmp_path.glob("*.js"))
+        said = " ".join(plain_output(result).split())
+        assert "Warning: arangox 0.1.1 truncates a collection" in said
+
+    def test_unknown_loader_exits_1(self, config_file, dumps_dir, tmp_path, monkeypatch):
+        import structlog
+
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        output = tmp_path / "import.sh"
+        result = runner.invoke(app, [
+            "generate-import",
+            "--config", config_file,
+            "--data-dir", dumps_dir,
+            "--output", str(output),
+            "--loader", "arangoimportx",
+        ])
+        assert result.exit_code == 1
+        assert "loader must be one of" in " ".join(plain_output(result).split())
+        assert not output.exists()
+
 
 class TestGenerateCsvImport:
     def test_generate_csv_script(self, schema_file, config_file, dumps_dir, tmp_path):
@@ -441,6 +478,24 @@ class TestGenerateCsvImport:
         said = " ".join(plain_output(result).split())  # Rich wraps long lines
         assert "Warning: arangoimport converts" in said
         assert "users.email" in said
+
+    def test_arangox_loader(self, schema_file, config_file, dumps_dir, tmp_path):
+        output = tmp_path / "import_csv.sh"
+        result = runner.invoke(app, [
+            "generate-csv-import",
+            "--schema", schema_file,
+            "--config", config_file,
+            "--data-dir", dumps_dir,
+            "--output", str(output),
+            "--loader", "arangox",
+        ])
+        assert result.exit_code == 0, result.output
+        script = output.read_text()
+        assert "run_arangox " in script
+        assert "arangoimport --" not in script
+        said = " ".join(plain_output(result).split())
+        assert "Warning: arangox converts" in said
+        assert "Warning: arangox 0.1.1 truncates a collection" in said
 
     def test_refuses_a_masked_column_and_writes_no_script(
         self, schema_file, config_file, dumps_dir, tmp_path, monkeypatch
