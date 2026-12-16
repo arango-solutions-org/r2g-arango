@@ -35,6 +35,7 @@ Paste relevant output if it helps reviewers.
 ## Checklist
 
 - [ ] I have read [CONTRIBUTING.md](../CONTRIBUTING.md).
+- [ ] I have signed Arango's [Contributor License Agreement](https://arango.ai/contributor-license) (or my employer has signed the [corporate one](https://arango.ai/corporate-cla)), or I work for Arango.
 - [ ] My change follows the coding conventions described there.
 - [ ] I have updated `README.md` / `docs/PRD.md` as needed.
 - [ ] I have added an entry under *Unreleased* in [CHANGELOG.md](../CHANGELOG.md).

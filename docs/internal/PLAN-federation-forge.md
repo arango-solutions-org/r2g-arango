@@ -249,13 +249,18 @@ drew every FK uniformly, so a hop had about one neighbour on average.
   rejection-inversion (Hörmann & Derflinger 1996) in O(1) memory; an
   inverse-CDF table would hold a float per parent, 800 MB at 10^8. On a
   self-link the ranks are the earlier rows, so skew makes the forest bushier
-  and shallower.
+  and shallower. Or `clustered` with `width` `w` in `(0, 1]` (#194): child `i`
+  of `C` picks uniformly among the `round(w * P)` parents (at least one) centred on parent
+  `ceil(i * P / C)`, the window shifted rather than clipped at either end, so
+  a range of child keys points at a narrow range of parents. Not on a
+  self-link.
 - `nullRate` — the share of children with a NULL FK. A positive rate makes the
   FK column nullable, so the scale is an input to `plan_schema`, not only to
   synthesis.
 
 **Refused by name, never ignored:** a knob naming no class or relationship of
-the ontology, `zipf` without an exponent, an exponent on `uniform`, a rate
+the ontology, `zipf` without an exponent, an exponent on `uniform`,
+`clustered` without a width in `(0, 1]`, a width on anything else, a rate
 outside `[0, 1)`, a row count below one. A knob that silently did nothing
 would make a benchmark measure a shape nobody asked for.
 

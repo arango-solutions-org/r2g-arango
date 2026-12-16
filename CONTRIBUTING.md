@@ -4,6 +4,18 @@ Thanks for your interest in improving `r2g`. This document covers how to set
 up a development environment, the conventions the project follows, and the
 workflow for landing changes.
 
+## Contributor License Agreement
+
+We welcome bug fixes and patches from contributors outside Arango. Before we can
+accept a pull request, you must have signed the applicable agreement:
+
+- [Individual Contributor License Agreement](https://arango.ai/contributor-license)
+- [Corporate Contributor License Agreement](https://arango.ai/corporate-cla), if you
+  contribute on behalf of your employer
+
+These are the same agreements as for ArangoDB itself. We cannot merge a pull request
+from a contributor who has not signed. Arango employees are covered already.
+
 ## Code of Conduct
 
 This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). By

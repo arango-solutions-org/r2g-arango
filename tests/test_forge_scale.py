@@ -210,6 +210,12 @@ class TestScaleDocument:
             ({"relationships": {"r": {"nullRate": 1.0}}}, r"\[0, 1\)"),
             ({"relationships": {"r": {"nullRate": -0.1}}}, r"\[0, 1\)"),
             ({"relationships": {"r": {"fanout": 3}}}, "malformed forge scale"),
+            ({"relationships": {"r": {"distribution": "clustered"}}}, "needs a width"),
+            ({"relationships": {"r": {"distribution": "clustered", "width": 0}}}, r"\(0, 1\]"),
+            ({"relationships": {"r": {"distribution": "clustered", "width": 1.5}}}, r"\(0, 1\]"),
+            ({"relationships": {"r": {"distribution": "clustered", "width": float("nan")}}}, r"\(0, 1\]"),
+            ({"relationships": {"r": {"distribution": "zipf", "exponent": 1, "width": 0.1}}}, "a width only"),
+            ({"relationships": {"r": {"distribution": "clustered", "width": 0.1, "exponent": 1}}}, "only applies"),
         ],
     )
     def test_malformed_knobs_are_refused_by_name(self, doc, match):
@@ -429,6 +435,79 @@ class TestDistributions:
         chi2 = sum((counts[k] - expected) ** 2 / expected for k in range(1, parents + 1))
         assert chi2 < _chi_square_bound(parents - 1), chi2
         assert max(counts.values()) < 2 * expected  # no hot parent
+
+    def test_clustered_round_trips_through_its_document(self):
+        doc = {"relationships": {"contactsToAccounts": {"distribution": "clustered", "width": 0.01}}}
+        assert ForgeScale.from_document(doc).document() == doc
+
+    @staticmethod
+    def _contacts(knobs, seed=8, parents=1_000, children=100_000):
+        scale = ForgeScale.from_document(
+            {
+                "rows": {"Account": parents, "Contact": children, "Ticket": 1},
+                "relationships": {"contactsToAccounts": knobs} if knobs else {},
+            }
+        )
+        return [r for t, r in stream_rows(skeleton_plan(), seed, 1, scale) if t == "contacts"]
+
+    @pytest.mark.parametrize("start", [0, 49_500, 99_000], ids=["first", "middle", "last"])
+    def test_clustered_slice_points_at_a_narrow_parent_range(self, start):
+        """A slice of 1% of the children points at about 1% of the parents
+        (#194); the same slice under uniform spreads over nearly all of them."""
+        clustered = self._contacts({"distribution": "clustered", "width": 0.01})
+        uniform = self._contacts({})
+
+        def spread(rows):
+            keys = [r["account_id"] for r in rows[start : start + 1_000]]
+            return max(keys) - min(keys)
+
+        assert spread(clustered) <= 30
+        assert spread(uniform) > 30
+
+    @pytest.mark.parametrize(
+        "width, expected",
+        [
+            (0.3, {1: {1, 2, 3}, 13: {5, 6, 7}, 25: {8, 9, 10}}),
+            (0.01, {1: {1}, 13: {6}, 25: {10}}),
+            (1.0, {1: set(range(1, 11)), 13: set(range(1, 11)), 25: set(range(1, 11))}),
+        ],
+        ids=["window-3", "window-at-least-1", "whole-range"],
+    )
+    def test_clustered_window_is_exact(self, width, expected):
+        """10 parents, 25 children: child i aims at parent ceil(i * 10 / 25), and
+        over many seeds it lands on every parent of its window and nowhere else.
+        The window shifts inward at either end rather than shrinking."""
+        scale = ForgeScale.from_document(
+            {
+                "rows": {"Account": 10, "Contact": 25, "Ticket": 1},
+                "relationships": {"contactsToAccounts": {"distribution": "clustered", "width": width}},
+            }
+        )
+        seen: Dict[int, set] = {i: set() for i in expected}
+        for seed in range(200):
+            for t, r in stream_rows(skeleton_plan(), seed, 1, scale):
+                if t == "contacts" and r["id"] in seen:
+                    seen[r["id"]].add(r["account_id"])
+        assert seen == expected
+
+    def test_clustered_keeps_row_counts_and_parents_in_range(self):
+        rows = self._contacts({"distribution": "clustered", "width": 0.01, "nullRate": 0.1})
+        assert len(rows) == 100_000
+        keys = [r["account_id"] for r in rows if r["account_id"] is not None]
+        assert min(keys) == 1 and max(keys) == 1_000
+        assert len(keys) < len(rows)  # the nullRate coin still applies
+
+    def test_clustered_same_seed_same_rows(self):
+        knobs = {"distribution": "clustered", "width": 0.05}
+        assert self._contacts(knobs, seed=3) == self._contacts(knobs, seed=3)
+        assert self._contacts(knobs, seed=3) != self._contacts(knobs, seed=4)
+
+    def test_clustered_on_a_self_link_is_refused(self):
+        scale = ForgeScale.from_document(
+            {"relationships": {"employeesToEmployees": {"distribution": "clustered", "width": 0.1}}}
+        )
+        with pytest.raises(ForgeError, match="self-link"):
+            stream_rows(org_plan(scale), 1, 10, scale)
 
     def test_null_rate(self):
         rate, children = 0.25, 40_000
