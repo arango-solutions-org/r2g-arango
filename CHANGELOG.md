@@ -9,6 +9,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A clustered fan-out for the Federation Forge (#194).** A relationship in `ForgeScale` may set
+  `{"distribution": "clustered", "width": w}`, with `w` in `(0, 1]` a share of the parent's rows.
+  Child `i` of `C` picks uniformly among the `round(w * P)` parents (at least one) centred on
+  parent `ceil(i * P / C)`, so a range of child keys points at a narrow range of parent keys and a
+  join's seeds are clustered by the data rather than by a filter. Row counts, `nullRate` and the
+  `uniform` and `zipf` draws are unchanged; a missing or out-of-range width, a width on another
+  distribution and `clustered` on a self-link are refused by name.
 - **arangox as an opt-in loader for generated import scripts (PRD P1.12).** `r2g generate-import`
   and `r2g generate-csv-import` take `--loader arangox`, and Studio's import-script preview takes
   `loader`, to write the script for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs)
