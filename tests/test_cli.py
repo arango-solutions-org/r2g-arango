@@ -482,6 +482,32 @@ class TestFailureOutputHidesSecrets:
         assert "Failed to dump tables" in result.output
         assert "sentinel-pw-92" not in result.output
 
+    def test_the_cli_masks_target_and_catalog_endpoints(self, tmp_path, monkeypatch):
+        import structlog
+        from cryptography.fernet import Fernet
+
+        from r2g.security import SECRET_ENV
+
+        # Module loggers are cached on first use: not on the runner's stream, which closes.
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        monkeypatch.setattr("r2g.catalog.logger", structlog.get_logger("test_cli"))
+        secret = "Sekr3tPa55w0rd"
+        monkeypatch.setenv(SECRET_ENV, Fernet.generate_key().decode("ascii"))
+        monkeypatch.setenv("R2G_CATALOG_DIR", str(tmp_path))
+        monkeypatch.setenv("COLUMNS", "200")
+        runner = CliRunner()
+        outputs = [
+            runner.invoke(app, ["target", "add", "--name", "t1", "--endpoint",
+                                f"http://root:{secret}@127.0.0.1:1", "--database", "db",
+                                "--username", "root", "--password", "pw"]).output,
+            runner.invoke(app, ["target", "list"]).output,
+            runner.invoke(app, ["catalog", "add", "--name", "om1", "--endpoint",
+                                f"https://alice:{secret}@om.invalid"]).output,
+            runner.invoke(app, ["catalog", "list"]).output,
+        ]
+        assert "t1" in outputs[1] and "om1" in outputs[3]
+        assert secret not in "".join(outputs)
+
 
 class TestGenerateCsvImport:
     def test_generate_csv_script(self, schema_file, config_file, dumps_dir, tmp_path):

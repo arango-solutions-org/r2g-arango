@@ -27,6 +27,7 @@ from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger, setup_logging
+from r2g.security import redact_connection_string
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
 from r2g.types import EdgeDefinition, Schema
@@ -1843,7 +1844,15 @@ def dump_tables(
 
         console.print(f"[green]Dumping {len(table_names)} tables from PostgreSQL to {output_dir}/[/green]")
 
-        with psycopg.connect(connection_string) as conn:
+        try:
+            conn = psycopg.connect(connection_string)
+        except psycopg.Error as err:
+            from r2g.security import connection_error, secrets_in
+
+            raise connection_error(
+                "Failed to connect to PostgreSQL", err, secrets_in(connection_string)
+            ) from None
+        with conn:
             for tbl in table_names:
                 csv_path = table_output_file(out, tbl)
                 copy_sql = pg_sql.SQL("COPY {} TO STDOUT WITH CSV HEADER").format(
@@ -2754,7 +2763,7 @@ def kafka_start(
 
         console.print(
             f"[green]Kafka consumer starting[/green] -- "
-            f"brokers={brokers}, topics={topic_list}, "
+            f"brokers={redact_connection_string(brokers)}, topics={topic_list}, "
             f"group={group_id}, format={message_format}"
         )
         consumer.run()
@@ -3415,7 +3424,9 @@ def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> An
 
     url = expand_env_vars(connection_string)
     if kind == "snowflake":
-        from relational_schema_analyzer.fk_inference import SnowflakeValueSampler
+        # From r2g's module, which installs r2g's masking of sampler warnings: not
+        # relying on some other module having imported it first.
+        from r2g.fk_inference import SnowflakeValueSampler
 
         return SnowflakeValueSampler(url, **governed)
     from r2g.fk_inference import PostgresValueSampler
@@ -4143,7 +4154,8 @@ def catalog_list() -> None:
     table.add_column("Endpoint")
     table.add_column("Description")
     for c in catalogs:
-        table.add_row(c.name, c.provider_type, c.endpoint, c.description)
+        table.add_row(c.name, c.provider_type, redact_connection_string(c.endpoint),
+                      c.description)
     console.print(table)
 
 
@@ -4241,7 +4253,7 @@ def catalog_import_source(
         f"[green]Source '{source_name}' imported[/green] "
         f"({resolved.source_type}) from catalog '{name}'."
     )
-    console.print(f"  Connection: [dim]{resolved.connection_string}[/dim]")
+    console.print(f"  Connection: [dim]{redact_connection_string(resolved.connection_string)}[/dim]")
     classified_cols = sum(len(cols) for cols in resolved.column_classifications.values())
     if classified_cols:
         console.print(
@@ -4421,7 +4433,8 @@ def project_list() -> None:
     table.add_column("ArangoDB Endpoint")
     table.add_column("Database")
     for p in projects:
-        table.add_row(p.name, p.source_name, p.mapping_config_path, p.arango_endpoint, p.arango_database)
+        table.add_row(p.name, p.source_name, p.mapping_config_path,
+                      redact_connection_string(p.arango_endpoint), p.arango_database)
     console.print(table)
 
 
@@ -4441,7 +4454,7 @@ def project_status(
     table.add_column("Value")
     table.add_row("Source", project.source_name)
     table.add_row("Mapping Config", project.mapping_config_path)
-    table.add_row("ArangoDB Endpoint", project.arango_endpoint)
+    table.add_row("ArangoDB Endpoint", redact_connection_string(project.arango_endpoint))
     table.add_row("ArangoDB Database", project.arango_database)
     table.add_row("Schema Snapshot ID", project.schema_snapshot_id or "[dim]none[/dim]")
 
@@ -5066,7 +5079,8 @@ def target_add(
     except ValueError as err:
         console.print(f"[red]{err}[/red]")
         raise typer.Exit(code=1)
-    console.print(f"[green]Target '{name}' registered ({endpoint}, database {database}).[/green]")
+    console.print(f"[green]Target '{name}' registered ({redact_connection_string(endpoint)}, "
+                  f"database {database}).[/green]")
 
 
 @target_app.command("list")
@@ -5080,7 +5094,8 @@ def target_list() -> None:
     for col in ("Name", "Endpoint", "Database", "Username", "Project", "Description"):
         table.add_column(col)
     for t in targets:
-        table.add_row(t.name, t.endpoint, t.database, t.username, t.project or "",
+        table.add_row(t.name, redact_connection_string(t.endpoint), t.database, t.username,
+                      t.project or "",
                       t.description)
     console.print(table)
 

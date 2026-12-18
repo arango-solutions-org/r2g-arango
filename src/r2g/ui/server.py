@@ -23,6 +23,8 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,7 +56,7 @@ from r2g.ontology_import import (
     load_normalized_ontology,
     remove_ontology_bundle,
 )
-from r2g.security import LOOPBACK_HOSTS, resolve_env_ref
+from r2g.security import LOOPBACK_HOSTS, redact_project_dump, resolve_env_ref
 from r2g.security import redact_source_dump as _redact_source
 from r2g.security import redact_target_dump as _redact_target
 from r2g.streaming.pipeline import StreamingPipeline
@@ -336,6 +338,13 @@ def create_app(
     """
     ensure_logging()
     app = FastAPI(title="Relational-to-Graph Studio", version="0.1.0")
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI's own handler repeats the request body it refused (``"input"``),
+        # connection strings and passwords included.
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
     # ── CORS: same-origin only by default (the bundled UI is same-origin). ──
     cors_origins = [o.strip() for o in os.environ.get("R2G_CORS_ORIGINS", "").split(",") if o.strip()]
@@ -1413,14 +1422,14 @@ def create_app(
         if governed:  # only the one the control-plane project opens here
             opens = request.state.cp_project.opens
             projects = [p for p in projects if p.name == opens]
-        return [p.model_dump() for p in projects]
+        return [redact_project_dump(p.model_dump()) for p in projects]
 
     @app.get("/api/projects/{name}")
     async def get_project(name: str):
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        return project.model_dump()
+        return redact_project_dump(project.model_dump())
 
     @app.post("/api/projects/{name}/rebase-snapshot")
     async def rebase_project_snapshot(
@@ -1644,7 +1653,7 @@ def create_app(
                                            safe_path.read_text(encoding="utf-8"))
             for item in seed_items:
                 seeded.record(item, after=after, background=background)
-        return project.model_dump()
+        return redact_project_dump(project.model_dump())
 
     @app.patch("/api/projects/{name}")
     async def update_project_metadata(name: str, body: ProjectUpdateRequest, request: Request,
@@ -1685,7 +1694,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(e))
         if g is not None:
             g.record(details, background=background)
-        return project.model_dump()
+        return redact_project_dump(project.model_dump())
 
     @app.delete("/api/projects/{name}")
     async def delete_project(name: str):
@@ -2850,11 +2859,9 @@ def create_app(
     # ── External data catalogs (Phase 8b) ──────────────────────────────
 
     def _redact_catalog(dump: dict) -> dict:
-        from r2g.security import redact_for_display
+        from r2g.security import redact_catalog_dump
 
-        out = dict(dump)
-        out["token"] = redact_for_display(out.get("token") or "")
-        return out
+        return redact_catalog_dump(dump)
 
     def _build_catalog_provider(name: str):
         from r2g.catalogs.base import create_catalog_provider

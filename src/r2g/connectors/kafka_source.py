@@ -105,10 +105,14 @@ class KafkaConnector:
         return SchemaRegistryClient({"url": self.schema_registry_url})
 
     def get_schema(self) -> Schema:
-        client = self._registry_client()
         try:
+            # Built inside the guard: the client parses the URL as it is built, and repeats
+            # one it cannot read, token and all.
+            client = self._registry_client()
             registered = client.get_latest_version(self.subject)
             schema_str = registered.schema.schema_str
+        except ImportError:
+            raise
         except Exception as e:  # noqa: BLE001
             from r2g.security import redact, redact_connection_string, secrets_in
 

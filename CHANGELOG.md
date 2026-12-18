@@ -138,7 +138,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only the CSV, Kafka topic and subject, and Snowflake view settings, with a schema-registry URL
   masked like a connection string; any other parameter's value is masked, since a name such as
   `basic.auth.user.info` does not say it holds a secret. A target's endpoint is masked as well
-  (`GET /api/targets` showed `https://root:pass@host` as written).
+  (`GET /api/targets` showed `https://root:pass@host` as written), and so is the copy a project
+  takes from its target (`GET /api/projects`, MCP `get_project`, `list_projects` and
+  `r2g://projects`, `r2g project list` and `status`), a data catalog's endpoint (Studio, MCP,
+  `r2g catalog list`), the endpoint `r2g target add` and `target list` print, the connection
+  `r2g catalog import-source` prints and the brokers `r2g kafka-start` prints.
 - **A malformed connection string's password stays out of error messages.** Drivers repeat a
   connection string they cannot parse, and r2g masked only the password it read itself and
   `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
@@ -146,7 +150,12 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error line, the log and Studio's and MCP's error responses. So did a password a connector's URL
   parser could not read (`Port could not be cast to integer value as '<piece>'`, raised before any
   masking), a piece of one echoed as a lowercased host name or split at a non-ASCII character, and
-  the Kafka schema-registry URL, which went into its error message as written. Connection errors
+  the Kafka schema-registry URL, which went into its error message as written (and into the
+  client's own `Invalid url` error, raised before r2g's handling). A password split by a tab or a
+  line break reached the error whole, since Python's URL parser deletes them before it quotes the
+  rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
+  `name`, say), connection string and password included; they now report only what was wrong.
+  `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
   now mask the password however libpq or the driver reads it and, failing closed, every word of
   the connection string that its masked display does not show, in any case; a string r2g cannot
   parse has all its words masked. Errors raised while a connector reads its connection string are

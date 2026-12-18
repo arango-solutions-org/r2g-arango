@@ -81,9 +81,9 @@ def _jailed_save_path(catalog_root: Path, save_path: str) -> Path:
     return target
 
 
+from r2g.security import redact_project_dump, resolve_env_ref  # noqa: E402
 from r2g.security import redact_source_dump as _redact_source  # noqa: E402
 from r2g.security import redact_target_dump as _redact_target  # noqa: E402
-from r2g.security import resolve_env_ref  # noqa: E402
 
 # ── Catalog: Sources ─────────────────────────────────────────────────
 
@@ -152,7 +152,7 @@ def remove_source(name: str, cascade: bool = False) -> dict[str, Any]:
 def list_projects() -> list[dict[str, Any]]:
     """List all R2G projects in the catalog."""
     mgr = _get_catalog()
-    return [p.model_dump(mode="json") for p in mgr.list_projects()]
+    return [redact_project_dump(p.model_dump(mode="json")) for p in mgr.list_projects()]
 
 
 @mcp.tool()
@@ -162,7 +162,7 @@ def get_project(name: str) -> dict[str, Any]:
     project = mgr.get_project(name)
     if project is None:
         return {"error": f"Project '{name}' not found"}
-    return project.model_dump(mode="json")
+    return redact_project_dump(project.model_dump(mode="json"))
 
 
 @mcp.tool()
@@ -188,7 +188,7 @@ def create_project(
             name, source_name, mapping_config_path,
             arango_endpoint=arango_endpoint, arango_database=arango_database,
         )
-        return {"status": "created", "project": project.model_dump(mode="json")}
+        return {"status": "created", "project": redact_project_dump(project.model_dump(mode="json"))}
     except ValueError as e:
         return {"error": _safe_error(e)}
 
@@ -234,12 +234,10 @@ def add_target(
 
 
 def _redact_catalog(dump: dict[str, Any]) -> dict[str, Any]:
-    """Redact the stored token before returning a catalog config to an agent."""
-    from r2g.security import redact_for_display
+    """Redact the stored token and endpoint before returning a catalog config to an agent."""
+    from r2g.security import redact_catalog_dump
 
-    out = dict(dump)
-    out["token"] = redact_for_display(out.get("token") or "")
-    return out
+    return redact_catalog_dump(dump)
 
 
 def _build_catalog_provider(mgr: Any, name: str) -> Any:
@@ -817,7 +815,9 @@ def resource_projects() -> str:
     """All registered projects."""
     mgr = _get_catalog()
     projects = mgr.list_projects()
-    return json.dumps([p.model_dump(mode="json") for p in projects], indent=2, default=str)
+    return json.dumps(
+        [redact_project_dump(p.model_dump(mode="json")) for p in projects], indent=2, default=str
+    )
 
 
 @mcp.resource("r2g://targets")
@@ -892,3 +892,18 @@ def _schema_summary(schema) -> dict[str, Any]:
         }
     return {"tables": tables_summary, "table_count": len(tables_summary)}
 
+
+
+def _hide_inputs_in_errors() -> None:
+    """Keep a tool's arguments out of its validation errors.
+
+    pydantic repeats the arguments a call failed on (``input_value={...}``), connection
+    strings and passwords included, and the error goes back to the agent and its transcript.
+    """
+    for tool in mcp._tool_manager.list_tools():
+        model = tool.fn_metadata.arg_model
+        model.model_config["hide_input_in_errors"] = True
+        model.model_rebuild(force=True)
+
+
+_hide_inputs_in_errors()  # last: after every tool above is registered

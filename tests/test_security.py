@@ -559,6 +559,136 @@ class TestRedaction:
         assert redact_connection_string("") == ""
 
 
+
+class TestSurfacesHideSecrets:
+    """Every way a connection string, endpoint or request body comes back out."""
+
+    SECRET = "Sekr3tPa55w0rd"
+
+    @pytest.fixture
+    def studio(self, tmp_path, monkeypatch):
+        pytest.importorskip("fastapi")
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+
+        from r2g.catalog import CatalogManager
+        from r2g.ui.server import create_app
+
+        monkeypatch.setenv(SECRET_ENV, Fernet.generate_key().decode("ascii"))
+        monkeypatch.setenv("R2G_CATALOG_DIR", str(tmp_path))
+        client = TestClient(create_app(catalog_dir=str(tmp_path)), base_url="http://localhost")
+        return client, CatalogManager(str(tmp_path))
+
+    def test_a_long_malformed_connection_string_is_masked_fast(self):
+        """relational-schema-analyzer's reading is quadratic in a run of word characters."""
+        import time
+
+        from r2g.connectors.base import create_source_connector
+
+        start = time.perf_counter()
+        with pytest.raises(ValueError) as err:
+            create_source_connector("mysql", "mysql://" + "a" * 80_000)
+        assert time.perf_counter() - start < 2.0
+        assert "aaaa" not in str(err.value)
+
+    @pytest.mark.parametrize("conn", [
+        "mysql://alice@db:Sekr3t\rPa55w0rd/sales",
+        "mysql://alice@db:Sekr3t\tPa55w0rd/sales",
+        "clickhouse://alice:Sekr3t\nPa55w0rd/default",
+    ])
+    def test_a_line_break_in_a_mistyped_password_is_masked(self, conn):
+        """Python's URL parser deletes tabs and line breaks, so the error quotes the
+        password's halves joined."""
+        from r2g.security import redact, secrets_in
+
+        out = redact(f"Port could not be cast to integer value as '{self.SECRET}'",
+                     secrets_in(conn))
+        assert "sekr3t" not in out.lower() and "pa55w0rd" not in out.lower()
+
+    def test_a_line_break_in_a_mistyped_mysql_password_stays_out_of_the_error(self):
+        from r2g.connectors.base import create_source_connector
+
+        with pytest.raises(ValueError) as err:
+            create_source_connector("mysql", "mysql://alice@db:Sekr3t\rPa55w0rd/sales")
+        assert "sekr3t" not in str(err.value).lower()
+
+    def test_a_kafka_registry_url_token_stays_out_of_the_schema_error(self):
+        pytest.importorskip("confluent_kafka.schema_registry")
+        from r2g.connectors.kafka_source import KafkaConnector
+
+        connector = KafkaConnector(
+            "127.0.0.1:1", schema_registry_url="registry.invalid:8081/?token=T0k3nV4lu3",
+            topic="t",
+        )
+        with pytest.raises(RuntimeError) as err:
+            connector.get_schema()
+        assert "T0k3nV4lu3" not in str(err.value)
+
+    def test_project_and_catalog_endpoints_are_masked_in_the_studio(self, studio):
+        client, catalog = studio
+        endpoint = f"http://root:{self.SECRET}@127.0.0.1:1"
+        assert client.post("/api/targets", json={
+            "name": "tp", "endpoint": endpoint, "database": "graphdb", "username": "root",
+            "password": "pw",
+        }).status_code == 201
+        catalog.add_source("s1", "csv", "/nonexistent/a.csv")
+        catalog.create_project("p1", "s1", "/nonexistent/m.yaml", target_name="tp")
+        assert client.post("/api/catalogs", json={
+            "name": "om1", "provider_type": "openmetadata",
+            "endpoint": f"https://alice:{self.SECRET}@om.invalid/api",
+        }).status_code == 201
+        for path in ("/api/projects", "/api/projects/p1", "/api/catalogs"):
+            body = client.get(path).text
+            assert self.SECRET not in body, path
+        assert client.get("/api/projects/p1").json()["arango_endpoint"] == (
+            "http://root:***@127.0.0.1:1"
+        )
+
+    def test_project_endpoints_are_masked_over_mcp(self, studio):
+        pytest.importorskip("mcp")
+        from unittest.mock import patch
+
+        from r2g import mcp_server
+
+        _, catalog = studio
+        catalog.add_target("tp", f"http://root:{self.SECRET}@127.0.0.1:1", "graphdb", "root",
+                           "pw")
+        catalog.add_source("s1", "csv", "/nonexistent/a.csv")
+        catalog.create_project("p1", "s1", "/nonexistent/m.yaml", target_name="tp")
+        with patch("r2g.mcp_server._get_catalog", return_value=catalog):
+            out = [mcp_server.get_project("p1"), mcp_server.list_projects(),
+                   mcp_server.resource_projects()]
+        assert self.SECRET not in str(out)
+
+    def test_the_studio_does_not_repeat_a_refused_request_body(self, studio):
+        client, _ = studio
+        r = client.post("/api/sources", json={
+            "source_type": "postgresql",
+            "connection_string": f"postgresql://alice:{self.SECRET}@db.invalid/sales",
+        })
+        assert r.status_code == 422
+        assert r.json()["detail"][0]["loc"] == ["body", "name"]
+        assert self.SECRET not in r.text
+
+    def test_mcp_does_not_repeat_refused_tool_arguments(self):
+        pytest.importorskip("mcp")
+        import asyncio
+
+        from r2g import mcp_server
+
+        async def call():
+            await mcp_server.mcp.call_tool("add_source", {
+                "source_type": "postgresql",
+                "connection_string": f"postgresql://alice:{self.SECRET}@db.invalid/sales",
+            })
+
+        with pytest.raises(Exception) as err:
+            asyncio.run(call())
+        assert "Field required" in str(err.value)
+        assert "input_value" not in str(err.value)
+        assert "ekr3tPa55w0rd" not in str(err.value)
+
+
 class TestCatalogEncryption:
     def test_source_connection_string_is_encrypted_at_rest(self, tmp_catalog_dir, monkeypatch):
         monkeypatch.delenv(SECRET_ENV, raising=False)

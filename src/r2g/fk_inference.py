@@ -55,6 +55,9 @@ from relational_schema_analyzer.fk_inference import MySQLValueSampler as _RsaMyS
 from relational_schema_analyzer.fk_inference import PostgresValueSampler as _RsaPostgresValueSampler
 from relational_schema_analyzer.fk_inference import Sampler as Sampler  # noqa: F401
 from relational_schema_analyzer.fk_inference import SamplerResult as SamplerResult  # noqa: F401
+from relational_schema_analyzer.fk_inference import (  # noqa: F401
+    SnowflakeValueSampler as SnowflakeValueSampler,
+)
 from relational_schema_analyzer.fk_inference import SQLServerValueSampler as _RsaSQLServerValueSampler
 from relational_schema_analyzer.fk_inference import infer_foreign_keys as _rsa_infer_foreign_keys
 from relational_schema_analyzer.overlay import OVERLAY_CONSTRAINT_PREFIX as OVERLAY_CONSTRAINT_PREFIX

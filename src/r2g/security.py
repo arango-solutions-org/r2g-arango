@@ -306,6 +306,10 @@ MAX_MASKED_TEXT = 8192
 _MAX_WORD_SEARCH = 65536
 
 
+#: What ``urllib.parse`` deletes from a URL before parsing it.
+_URL_DELETED = str.maketrans("", "", "\t\r\n")
+
+
 def _words(text: str) -> list[str]:
     return [w.casefold() for w in _WORD_RE.findall(text)]
 
@@ -326,7 +330,11 @@ def secrets_in(*sources: Any) -> list[str]:
     """
     from relational_schema_analyzer.redact import secrets_in as rsa_secrets_in
 
-    found: set[str] = set(rsa_secrets_in(*sources))
+    # relational-schema-analyzer's reading is quadratic in a long run of word characters;
+    # a string past the cap is displayed as ``***``, so every word of it is masked below.
+    found: set[str] = set(rsa_secrets_in(
+        *(s for s in sources if not (isinstance(s, str) and len(s) > MAX_PARSED_DSN))
+    ))
     for source in sources:
         if isinstance(source, str) and source:
             if len(source) <= MAX_PARSED_DSN:
@@ -335,7 +343,10 @@ def secrets_in(*sources: Any) -> list[str]:
             scheme = _SCHEME_RE.match(source.strip())
             if scheme:  # an engine's name is never a secret
                 shown |= set(_words(scheme.group(0)))
-            found |= {_Word(w) for w in _words(source) if w not in shown}
+            # Python's URL parser deletes tabs and line breaks before it reads a URL, so the
+            # parts of a password they split reach its error messages joined.
+            joined = source.translate(_URL_DELETED)
+            found |= {_Word(w) for w in _words(source) + _words(joined) if w not in shown}
     # As a driver or Python may print a secret: escaped (repr) and as UTF-8 bytes.
     found |= {
         form
@@ -440,6 +451,24 @@ def redact_target_dump(dump: dict) -> dict:
     """Return a copy of a serialized ``TargetConfig`` with its password masked."""
     out = dict(dump)
     out["password"] = redact_for_display(out.get("password") or "")
+    if out.get("endpoint"):
+        out["endpoint"] = redact_connection_string(str(out["endpoint"]))
+    return out
+
+
+def redact_project_dump(dump: dict) -> dict:
+    """Return a copy of a serialized ``ProjectConfig`` with its ArangoDB endpoint shown as
+    a target's is: a project takes its target's endpoint, ``user:pass@`` included."""
+    out = dict(dump)
+    if out.get("arango_endpoint"):
+        out["arango_endpoint"] = redact_connection_string(str(out["arango_endpoint"]))
+    return out
+
+
+def redact_catalog_dump(dump: dict) -> dict:
+    """Return a copy of a serialized ``CatalogConfig`` with its token and endpoint masked."""
+    out = dict(dump)
+    out["token"] = redact_for_display(out.get("token") or "")
     if out.get("endpoint"):
         out["endpoint"] = redact_connection_string(str(out["endpoint"]))
     return out
