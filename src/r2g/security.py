@@ -11,7 +11,7 @@ Implements an opinionated, minimal envelope:
   decrypted lazily when the catalog is read. Plaintext values are still
   accepted on read for backwards compatibility, but any catalog write
   re-emits them encrypted.
-- ``redact_for_display`` masks everything but a trailing hint for API
+- ``redact_for_display`` masks a secret entirely (``***``) for API
   responses and logs.
 
 The encryption is strictly at-rest protection against someone who gets
@@ -127,21 +127,15 @@ class CredentialCipher:
         return isinstance(value, str) and value.startswith(ENC_PREFIX)
 
 
-def redact_for_display(value: str, keep: int = 3) -> str:
-    """Return a short hint-only form of a secret suitable for UI display.
+def redact_for_display(value: str) -> str:
+    """Return the display form of a secret: ``"***"``, or ``""`` when unset.
 
-    Produces an empty string for empty input, the placeholder ``"***"``
-    for very short values, and ``"***" + last ``keep`` characters`` for
-    anything longer. This is intentionally one-way.
+    No part of the value is shown. An earlier version kept the last three
+    characters as a hint, which told anyone reading the Studio, MCP or logs
+    part of a password or token.
     """
 
-    if not value:
-        return ""
-    if value.startswith(ENC_PREFIX):
-        return "***"
-    if len(value) <= keep:
-        return "***"
-    return "***" + value[-keep:]
+    return "***" if value else ""
 
 
 # Credentials embedded in a DSN anywhere within a larger string, e.g.

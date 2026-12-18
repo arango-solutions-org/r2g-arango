@@ -1491,11 +1491,11 @@ class TestSecretRedaction:
         })
         assert resp.status_code == 201
         body = resp.json()
-        assert "VERY-SECRET-VALUE" not in body["password"]
-        assert body["password"].startswith("***")
+        # No part of the password is shown, not even its last characters.
+        assert body["password"] == "***"
 
         lst = client.get("/api/targets").json()
-        assert "VERY-SECRET-VALUE" not in lst[0]["password"]
+        assert lst[0]["password"] == "***"
 
 
 class TestExpressionEndpoints:
@@ -1863,7 +1863,7 @@ class TestCatalogEndpoints:
         assert resp.status_code == 201
         listing = client.get("/api/catalogs").json()
         assert listing[0]["name"] == "corp"
-        assert "supersecret" not in listing[0]["token"]  # redacted
+        assert listing[0]["token"] == "***"  # no part of the token is shown
 
     def test_add_unsupported_type_409(self, client):
         resp = client.post("/api/catalogs", json={

@@ -244,8 +244,8 @@ class TestRedaction:
     def test_redact_for_display_short_value(self):
         assert redact_for_display("ab") == "***"
 
-    def test_redact_for_display_keeps_tail(self):
-        assert redact_for_display("supersecret") == "***ret"
+    def test_redact_for_display_shows_no_part_of_the_secret(self):
+        assert redact_for_display("supersecret") == "***"
 
     def test_redact_for_display_empty(self):
         assert redact_for_display("") == ""

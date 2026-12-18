@@ -143,6 +143,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `r2g://projects`, `r2g project list` and `status`), a data catalog's endpoint (Studio, MCP,
   `r2g catalog list`), the endpoint `r2g target add` and `target list` print, the connection
   `r2g catalog import-source` prints and the brokers `r2g kafka-start` prints.
+- **Target passwords and catalog tokens are shown as `***`.** They were masked by keeping their
+  last three characters (`***0rd`) in `GET /api/targets`, `GET /api/catalogs`, the MCP
+  `list_targets`, `add_target` and `list_catalogs` tools, `r2g://targets`, and any log field
+  named like a secret (`password`, `token`, `api_key`). No part of the value is shown now.
 - **A malformed connection string's password stays out of error messages.** Drivers repeat a
   connection string they cannot parse, and r2g masked only the password it read itself and
   `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
