@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -45,6 +46,47 @@ def _control_plane_sdk_policy(monkeypatch):
         policy = types.ModuleType("control_plane_sdk.policy")
         policy.TARGET_KINDS = ("ontology-term", "optional-ontology-term")  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "control_plane_sdk.policy", policy)
+
+
+#: The developer's own ``.env``. CI has none, so no unit test may depend on it.
+REPO_DOTENV = Path(__file__).resolve().parents[1] / ".env"
+
+
+@pytest.fixture(autouse=True)
+def _no_developer_dotenv(request, monkeypatch):
+    """Give each unit test the environment CI gives it: none of the repo's ``.env``.
+
+    The ``.env`` reaches a test two ways, and both are closed here:
+
+    * ``tests/integration/conftest.py`` loads it into the process when the
+      suite is collected, so every later test inherits its values. A variable
+      whose value is the one ``.env`` holds is removed for the test.
+    * The CLI's app callback calls ``load_dotenv(".env")``, which puts a value
+      back after a test removed it (a ``monkeypatch.delenv("PG_CONN")`` was
+      undone this way). Loading the default ``.env`` is made a no-op; an
+      explicit ``--env-file`` elsewhere still loads.
+
+    Integration tests keep the ``.env``: their credentials come from it.
+    """
+    if "integration" in request.node.path.parts:
+        return
+    import dotenv
+
+    if REPO_DOTENV.is_file():
+        for key, value in dotenv.dotenv_values(REPO_DOTENV).items():
+            if value is not None and os.environ.get(key) == value:
+                monkeypatch.delenv(key)
+
+    real_load = dotenv.load_dotenv
+    defaults = {REPO_DOTENV, (Path.cwd() / ".env").resolve()}
+
+    def load_dotenv(dotenv_path=None, *args, **kwargs):
+        if dotenv_path is None or Path(dotenv_path).resolve() in defaults:
+            return False
+        return real_load(dotenv_path, *args, **kwargs)
+
+    monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
+
 
 SAMPLE_ROWS = [
     ("1", "Alice", "alice@example.com", "30", "true"),
