@@ -7,6 +7,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A CSV header with a doubled quote names the column as the file means it (PRD P6.4, #216).** A
+  quoted header field writes a `"` as `""`. Polars undoes that in values but not in column names, so
+  r2g read the column `odd "name"` as `odd ""name""`: in the CSV source's schema and rows, in the
+  reader a database export's dump goes through, and in the value sampler. For a database dump the
+  column's declared text type then did not apply, so `007` loaded as `7`, and the document field
+  did not match the schema. A CSV-direct `--translate` or `--datatype` naming the column matched
+  nothing and was ignored without a warning, because arangoimport reads the header correctly; and a
+  rewritten dump (`r2g source dump` with null markers) doubled the quotes again. Every read now
+  reads under Polars's names, so `schema_overrides` keeps working, and renames to the header's. The
+  value sampler asks RSA for Polars's names, so it works with RSA releases before and after
+  relational-schema-analyzer#133. An unquoted `a""b` keeps both quotes, as CSV says.
+
 ## [0.20.1] — 2026-12-18
 
 ### Fixed
