@@ -7,8 +7,46 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Logged errors no longer print the values of local variables.** With the default console log
+  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
+  frame's local variables, so a failing command printed its `password` argument, a source DSN or
+  a credential just decrypted from the catalog, and the log redaction never saw those values.
+  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
+  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
+  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
+  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
+  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
+  default renderer, locals included, and printed the target password from a failed ArangoDB
+  request; it now configures logging itself unless the process already has. The JSON log was not
+  affected.
+
+## [0.20.1] — 2026-12-18
+
+### Fixed
+
+- **CSV-direct no longer loads PostgreSQL's `false` as `true` (PRD P1.7).** With arangoimport, a
+  NOT NULL boolean column was typed `--datatype boolean`, which stores every value except `false`
+  and `0` as `true`. PostgreSQL's `COPY` writes `t`/`f` and r2g's Snowflake dump `True`/`False`, so
+  every false loaded as true, with no warning and exit 0. A nullable boolean column was left
+  untyped and loaded `t`/`f` as text, which AQL treats as true. arangoimport has no setting that
+  loads them correctly, so `generate-csv-import` and Studio's CSV-direct preview now refuse a
+  mapping with a boolean column (other than a primary key), naming each one and pointing to JSONL
+  mode or `--loader arangox`, which loads `true`/`false` or `1`/`0` and refuses `t`/`f` by name.
+  This refuses mappings that generated a script before; those scripts loaded wrong values.
+
+## [0.20.0] — 2026-12-16
+
 ### Added
 
+- **A clustered fan-out for the Federation Forge (#194).** A relationship in `ForgeScale` may set
+  `{"distribution": "clustered", "width": w}`, with `w` in `(0, 1]` a share of the parent's rows.
+  Child `i` of `C` picks uniformly among the `round(w * P)` parents (at least one) centred on
+  parent `ceil(i * P / C)`, so a range of child keys points at a narrow range of parent keys and a
+  join's seeds are clustered by the data rather than by a filter. Row counts, `nullRate` and the
+  `uniform` and `zipf` draws are unchanged; a missing or out-of-range width, a width on another
+  distribution and `clustered` on a self-link are refused by name.
 - **arangox as an opt-in loader for generated import scripts (PRD P1.12).** `r2g generate-import`
   and `r2g generate-csv-import` take `--loader arangox`, and Studio's import-script preview takes
   `loader`, to write the script for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs)
@@ -109,21 +147,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the package's Homepage/Repository/Issues/Changelog/Documentation URLs name
   `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
   image or in-repo file link in `README.md`.
-
-### Security
-
-- **Logged errors no longer print the values of local variables.** With the default console log
-  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
-  frame's local variables, so a failing command printed its `password` argument, a source DSN or
-  a credential just decrypted from the catalog, and the log redaction never saw those values.
-  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
-  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
-  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
-  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
-  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
-  default renderer, locals included, and printed the target password from a failed ArangoDB
-  request; it now configures logging itself unless the process already has. The JSON log was not
-  affected.
 
 
 ## [0.19.2] — 2026-12-07
@@ -2063,7 +2086,9 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.0...v0.20.1
+[0.20.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...v0.20.0
 [0.19.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.18.0...v0.19.0

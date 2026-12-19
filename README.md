@@ -464,6 +464,11 @@ filters them with `include_fields`, computes fields with expressions, or sets ty
 overrides, `generate-csv-import` refuses it and names what it cannot reproduce; use the
 JSONL path (4a) instead. Renames in `field_mappings` work on both paths.
 
+It also refuses a table with a boolean column. arangoimport stores every boolean except
+`false` and `0` as `true`, so PostgreSQL's `f` (and Snowflake's `False`) would load as
+`true`. Use the JSONL path, or `--loader arangox` (4b) for a dump that writes
+`true`/`false` or `1`/`0`.
+
 ```bash
 r2g generate-csv-import \
   --schema schema.json \
