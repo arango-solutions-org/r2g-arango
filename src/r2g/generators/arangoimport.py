@@ -1092,6 +1092,15 @@ _NEVER_CONVERTED_TYPES = frozenset({
 })
 
 
+#: Appended to the refusal when a boolean column is among its reasons.
+_BOOLEAN_REFUSAL_NOTE = (
+    " arangoimport stores every boolean except false and 0 as true, PostgreSQL's f "
+    "and Snowflake's False included, and loads an untyped t or f as text, which AQL "
+    "treats as true. --loader arangox loads a dump that writes true/false or 1/0, and "
+    "refuses t/f by name."
+)
+
+
 class CsvDirectUnsupportedError(ValueError):
     """A mapping uses a feature the CSV-direct import cannot reproduce."""
 
@@ -1531,6 +1540,7 @@ class CsvImportGenerator:
         is changes nothing, so neither is refused.
         """
         problems: list[str] = []
+        any_boolean = False
         for key, mapping in self.config.collections.items():
             features: list[str] = []
             changed = sorted(
@@ -1552,6 +1562,10 @@ class CsvImportGenerator:
                 features.append(
                     f"a selected identity ({', '.join(mapping.key_fields)}), not the primary key"
                 )
+            booleans = self._unloadable_boolean_columns(mapping)
+            if booleans:
+                features.append(f"boolean columns ({', '.join(booleans)})")
+                any_boolean = True
             if features:
                 problems.append(f"{key}: {'; '.join(features)}")
         if self.config.type_overrides:
@@ -1566,7 +1580,32 @@ class CsvImportGenerator:
                 "these columns as they stand in the CSV: "
                 + " | ".join(problems)
                 + ". Use JSONL mode instead (transform-all, then generate-import)."
+                + (_BOOLEAN_REFUSAL_NOTE if any_boolean else "")
             )
+
+    def _unloadable_boolean_columns(self, mapping: CollectionMapping) -> list[str]:
+        """A document mapping's boolean columns, which arangoimport cannot load faithfully.
+
+        Typed ``boolean``, arangoimport stores every value except ``false`` and
+        ``0`` as ``true``: PostgreSQL's ``COPY`` writes ``t``/``f`` and r2g's
+        Snowflake dump ``True``/``False``, so every false loads as true, with no
+        error and exit 0. Untyped (a nullable column), ``t``/``f`` load as text,
+        which AQL treats as true. Measured on 3.12.12. arangox types them and
+        refuses a value it cannot read, naming the column, so only the
+        arangoimport loader refuses here. A primary-key column becomes ``_key``
+        text, so it is not refused.
+        """
+        if self.loader != "arangoimport" or mapping.collection_type != "document":
+            return []
+        table = self.schema.tables.get(mapping.source_table)
+        if table is None:
+            return []
+        return [
+            col.name
+            for col in table.columns
+            if col.name not in table.primary_key
+            and pg_type_to_json_type(col.data_type) == "boolean"
+        ]
 
     def _build_graph_creation_arangosh(self, graph_name: str) -> list[str]:
         """Build arangosh command to create a named graph."""

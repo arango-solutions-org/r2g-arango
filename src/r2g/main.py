@@ -5215,7 +5215,7 @@ def forge_generate(
         None,
         "--scale",
         help="Volume knobs as JSON: {\"rows\": {Entity: n}, \"relationships\": "
-        "{type: {\"distribution\": \"uniform\"|\"zipf\", \"exponent\": s, "
+        "{type: {\"distribution\": \"uniform\"|\"zipf\"|\"clustered\", \"exponent\": s, \"width\": w, "
         "\"nullRate\": p}}} (PLAN F-10)",
     ),
     bulk: bool = typer.Option(

@@ -36,7 +36,9 @@ def ecommerce_schema() -> Schema:
             Column(name="id", data_type="integer", is_nullable=False, is_primary_key=True),
             Column(name="name", data_type="text", is_nullable=False),
             Column(name="email", data_type="text", is_nullable=True),
-            Column(name="is_premium", data_type="boolean", is_nullable=False),
+            # A 0/1 flag, as MySQL writes one. A boolean column is refused under
+            # arangoimport; see TestCsvDirectRefusesUnfaithfulMappings.
+            Column(name="is_premium", data_type="smallint", is_nullable=False),
             Column(name="balance", data_type="numeric", is_nullable=True),
         ],
         primary_key=["id"],
@@ -146,10 +148,10 @@ class TestDatatypeFlags:
         joined = " ".join(flags)
         assert "id=" not in joined
 
-    def test_includes_boolean_for_non_nullable(self, generator):
+    def test_includes_number_for_a_non_nullable_flag(self, generator):
         flags = generator._datatype_flags("customers", exclude_cols={"id"})
         joined = " ".join(flags)
-        assert "is_premium=boolean" in joined
+        assert "is_premium=number" in joined
 
     def test_skips_nullable_number(self, generator):
         flags = generator._datatype_flags("customers", exclude_cols={"id"})
@@ -756,8 +758,8 @@ class TestCsvDirectRefusesUnfaithfulMappings:
     """CSV-direct loads every CSV column as it stands, so a mapping feature it
     cannot reproduce must refuse, never load the column unmasked or unfiltered."""
 
-    def _refusal(self, config, schema) -> str:
-        gen = CsvImportGenerator(config, schema)
+    def _refusal(self, config, schema, **kwargs) -> str:
+        gen = CsvImportGenerator(config, schema, **kwargs)
         with pytest.raises(CsvDirectUnsupportedError) as plan_err:
             gen.build_plan()
         with pytest.raises(CsvDirectUnsupportedError) as script_err:
@@ -954,3 +956,65 @@ def test_a_separator_with_a_bracket_is_refused(ecommerce_config, ecommerce_schem
     gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps")
     with pytest.raises(ValueError, match="bracket"):
         gen._build_doc_command("order_items", "order_items")
+
+
+def _with_booleans(schema: Schema) -> Schema:
+    """``schema`` plus a NOT NULL and a nullable boolean column on customers."""
+    data = schema.model_copy(deep=True)
+    data.tables["customers"].columns.extend([
+        Column(name="active", data_type="boolean", is_nullable=False),
+        Column(name="vip", data_type="bool", is_nullable=True),
+    ])
+    return data
+
+
+class TestBooleanColumns:
+    """arangoimport cannot load PostgreSQL's t/f or Snowflake's True/False faithfully.
+
+    Measured on 3.12.12: typed ``boolean``, every value except ``false`` and
+    ``0`` is stored as ``true`` (``f`` and ``False`` included), with
+    ``warnings/errors: 0`` and exit 0. Untyped, ``t``/``f`` load as text, which
+    AQL treats as true. So CSV-direct refuses them under arangoimport.
+    """
+
+    def test_arangoimport_refuses_boolean_columns_by_name(
+        self, ecommerce_config, ecommerce_schema
+    ):
+        gen = CsvImportGenerator(ecommerce_config, _with_booleans(ecommerce_schema))
+        for render in (gen.build_plan, gen.render_script):
+            with pytest.raises(CsvDirectUnsupportedError) as err:
+                render()
+            message = str(err.value)
+            assert "customers: boolean columns (active, vip)" in message
+            assert "Use JSONL mode instead" in message
+            assert "PostgreSQL's f" in message and "--loader arangox" in message
+
+    def test_the_cli_writes_no_script(self, ecommerce_config, ecommerce_schema, tmp_path):
+        gen = CsvImportGenerator(ecommerce_config, _with_booleans(ecommerce_schema))
+        out = tmp_path / "import.sh"
+        with pytest.raises(CsvDirectUnsupportedError):
+            gen.generate_csv_script(str(out))
+        assert not out.exists()
+
+    def test_a_boolean_primary_key_is_not_refused(self, ecommerce_config, ecommerce_schema):
+        """A key column becomes ``_key`` text, so it loads as its dump spells it."""
+        schema = ecommerce_schema.model_copy(deep=True)
+        schema.tables["products"].columns[0].data_type = "boolean"
+        CsvImportGenerator(ecommerce_config, schema).render_script()
+
+    def test_a_table_the_mapping_does_not_load_as_documents_is_not_refused(
+        self, ecommerce_config, ecommerce_schema
+    ):
+        config = ecommerce_config.model_copy(deep=True)
+        del config.collections["customers"]
+        config.edges = [e for e in config.edges if e.to_collection != "customers"]
+        CsvImportGenerator(config, _with_booleans(ecommerce_schema)).render_script()
+
+    def test_arangox_types_them_instead(self, ecommerce_config, ecommerce_schema):
+        """arangox refuses a value it cannot read, naming the column, so it is not refused."""
+        gen = CsvImportGenerator(
+            ecommerce_config, _with_booleans(ecommerce_schema), loader="arangox"
+        )
+        script = gen.render_script()
+        assert "active=boolean" in script and "vip=boolean" in script
+

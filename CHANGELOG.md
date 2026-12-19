@@ -7,8 +7,95 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Logged errors no longer print the values of local variables.** With the default console log
+  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
+  frame's local variables, so a failing command printed its `password` argument, a source DSN or
+  a credential just decrypted from the catalog, and the log redaction never saw those values.
+  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
+  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
+  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
+  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
+  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
+  default renderer, locals included, and printed the target password from a failed ArangoDB
+  request; it now configures logging itself unless the process already has. The JSON log was not
+  affected.
+- **Masked connection strings no longer show any part of the password.** `GET /api/sources` and
+  the MCP `list_sources`/`get_source` tools masked a connection string without a `scheme://host`
+  part by keeping its last six characters, usually the end of the password and often all of it
+  (`host=... password=Tr0ub4` read `***Tr0ub4`). URLs were masked in place, so a password that
+  Python's URL parser reads differently from libpq (one holding `#`, `?` or `/`) was shown whole,
+  as were libpq's `sslpassword` and passwords with escaped quotes or spaces. A connection string is
+  now shown rebuilt from the parts that tell sources apart (scheme, user, hosts, database and named
+  non-secret parameters, with libpq's own parser where psycopg is installed), every other value
+  masked; one r2g cannot parse completely, with a part holding characters it should not (a user or
+  database with `:` or `@`, a path with a space), or longer than 4096 characters, is shown as `***`. A
+  `$VAR` reference, a path or a broker list is shown as written. A source's `source_params` show
+  only the CSV, Kafka topic and subject, and Snowflake view settings, with a schema-registry URL
+  masked like a connection string; any other parameter's value is masked, since a name such as
+  `basic.auth.user.info` does not say it holds a secret. A target's endpoint is masked as well
+  (`GET /api/targets` showed `https://root:pass@host` as written), and so is the copy a project
+  takes from its target (`GET /api/projects`, MCP `get_project`, `list_projects` and
+  `r2g://projects`, `r2g project list` and `status`), a data catalog's endpoint (Studio, MCP,
+  `r2g catalog list`), the endpoint `r2g target add` and `target list` print, the connection
+  `r2g catalog import-source` prints and the brokers `r2g kafka-start` prints.
+- **Target passwords and catalog tokens are shown as `***`.** They were masked by keeping their
+  last three characters (`***0rd`) in `GET /api/targets`, `GET /api/catalogs`, the MCP
+  `list_targets`, `add_target` and `list_catalogs` tools, `r2g://targets`, and any log field
+  named like a secret (`password`, `token`, `api_key`). No part of the value is shown now.
+- **A malformed connection string's password stays out of error messages.** Drivers repeat a
+  connection string they cannot parse, and r2g masked only the password it read itself and
+  `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
+  quote, a space or an unencoded `@`, or an unquoted libpq value split by a space reached the CLI's
+  error line, the log and Studio's and MCP's error responses. So did a password a connector's URL
+  parser could not read (`Port could not be cast to integer value as '<piece>'`, raised before any
+  masking), a piece of one echoed as a lowercased host name or split at a non-ASCII character, and
+  the Kafka schema-registry URL, which went into its error message as written (and into the
+  client's own `Invalid url` error, raised before r2g's handling). A password split by a tab or a
+  line break reached the error whole, since Python's URL parser deletes them before it quotes the
+  rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
+  `name`, say), connection string and password included; they now report only what was wrong.
+  `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
+  now mask the password however libpq or the driver reads it and, failing closed, every word of
+  the connection string that its masked display does not show, in any case; a string r2g cannot
+  parse has all its words masked. Errors raised while a connector reads its connection string are
+  masked the same way, as are the warnings of the value samplers behind `infer-fks --sample` and
+  `analyze-denorm --sample` (relational-schema-analyzer's own masking is replaced with r2g's) and
+  Snowflake change capture's; the MySQL, SQL Server and Snowflake connectors log the masked
+  source instead of the host and database they parsed from it; the Kafka message shows the
+  registry URL masked; and any `user:pass@` starting a word or a quoted string is masked
+  whatever it holds. Masking reads a piece of a secret Python printed escaped (`\xad`,
+  `\xc3\xa9`) and keeps the engine's name. The credential scrubber is now linear in the length
+  of its input and masking is bounded (error text past 8192 characters is cut): a connection
+  string built to backtrack took 18 to 42 seconds to mask at 128 KB, holding the Studio's event
+  loop.
+
+## [0.20.1] — 2026-12-18
+
+### Fixed
+
+- **CSV-direct no longer loads PostgreSQL's `false` as `true` (PRD P1.7).** With arangoimport, a
+  NOT NULL boolean column was typed `--datatype boolean`, which stores every value except `false`
+  and `0` as `true`. PostgreSQL's `COPY` writes `t`/`f` and r2g's Snowflake dump `True`/`False`, so
+  every false loaded as true, with no warning and exit 0. A nullable boolean column was left
+  untyped and loaded `t`/`f` as text, which AQL treats as true. arangoimport has no setting that
+  loads them correctly, so `generate-csv-import` and Studio's CSV-direct preview now refuse a
+  mapping with a boolean column (other than a primary key), naming each one and pointing to JSONL
+  mode or `--loader arangox`, which loads `true`/`false` or `1`/`0` and refuses `t`/`f` by name.
+  This refuses mappings that generated a script before; those scripts loaded wrong values.
+
+## [0.20.0] — 2026-12-16
+
 ### Added
 
+- **A clustered fan-out for the Federation Forge (#194).** A relationship in `ForgeScale` may set
+  `{"distribution": "clustered", "width": w}`, with `w` in `(0, 1]` a share of the parent's rows.
+  Child `i` of `C` picks uniformly among the `round(w * P)` parents (at least one) centred on
+  parent `ceil(i * P / C)`, so a range of child keys points at a narrow range of parent keys and a
+  join's seeds are clustered by the data rather than by a filter. Row counts, `nullRate` and the
+  `uniform` and `zipf` draws are unchanged; a missing or out-of-range width, a width on another
+  distribution and `clustered` on a self-link are refused by name.
 - **arangox as an opt-in loader for generated import scripts (PRD P1.12).** `r2g generate-import`
   and `r2g generate-csv-import` take `--loader arangox`, and Studio's import-script preview takes
   `loader`, to write the script for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs)
@@ -110,69 +197,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
   image or in-repo file link in `README.md`.
 
-### Security
-
-- **Logged errors no longer print the values of local variables.** With the default console log
-  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
-  frame's local variables, so a failing command printed its `password` argument, a source DSN or
-  a credential just decrypted from the catalog, and the log redaction never saw those values.
-  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
-  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
-  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
-  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
-  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
-  default renderer, locals included, and printed the target password from a failed ArangoDB
-  request; it now configures logging itself unless the process already has. The JSON log was not
-  affected.
-- **Masked connection strings no longer show any part of the password.** `GET /api/sources` and
-  the MCP `list_sources`/`get_source` tools masked a connection string without a `scheme://host`
-  part by keeping its last six characters, usually the end of the password and often all of it
-  (`host=... password=Tr0ub4` read `***Tr0ub4`). URLs were masked in place, so a password that
-  Python's URL parser reads differently from libpq (one holding `#`, `?` or `/`) was shown whole,
-  as were libpq's `sslpassword` and passwords with escaped quotes or spaces. A connection string is
-  now shown rebuilt from the parts that tell sources apart (scheme, user, hosts, database and named
-  non-secret parameters, with libpq's own parser where psycopg is installed), every other value
-  masked; one r2g cannot parse completely, with a part holding characters it should not (a user or
-  database with `:` or `@`, a path with a space), or longer than 4096 characters, is shown as `***`. A
-  `$VAR` reference, a path or a broker list is shown as written. A source's `source_params` show
-  only the CSV, Kafka topic and subject, and Snowflake view settings, with a schema-registry URL
-  masked like a connection string; any other parameter's value is masked, since a name such as
-  `basic.auth.user.info` does not say it holds a secret. A target's endpoint is masked as well
-  (`GET /api/targets` showed `https://root:pass@host` as written), and so is the copy a project
-  takes from its target (`GET /api/projects`, MCP `get_project`, `list_projects` and
-  `r2g://projects`, `r2g project list` and `status`), a data catalog's endpoint (Studio, MCP,
-  `r2g catalog list`), the endpoint `r2g target add` and `target list` print, the connection
-  `r2g catalog import-source` prints and the brokers `r2g kafka-start` prints.
-- **Target passwords and catalog tokens are shown as `***`.** They were masked by keeping their
-  last three characters (`***0rd`) in `GET /api/targets`, `GET /api/catalogs`, the MCP
-  `list_targets`, `add_target` and `list_catalogs` tools, `r2g://targets`, and any log field
-  named like a secret (`password`, `token`, `api_key`). No part of the value is shown now.
-- **A malformed connection string's password stays out of error messages.** Drivers repeat a
-  connection string they cannot parse, and r2g masked only the password it read itself and
-  `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
-  quote, a space or an unencoded `@`, or an unquoted libpq value split by a space reached the CLI's
-  error line, the log and Studio's and MCP's error responses. So did a password a connector's URL
-  parser could not read (`Port could not be cast to integer value as '<piece>'`, raised before any
-  masking), a piece of one echoed as a lowercased host name or split at a non-ASCII character, and
-  the Kafka schema-registry URL, which went into its error message as written (and into the
-  client's own `Invalid url` error, raised before r2g's handling). A password split by a tab or a
-  line break reached the error whole, since Python's URL parser deletes them before it quotes the
-  rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
-  `name`, say), connection string and password included; they now report only what was wrong.
-  `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
-  now mask the password however libpq or the driver reads it and, failing closed, every word of
-  the connection string that its masked display does not show, in any case; a string r2g cannot
-  parse has all its words masked. Errors raised while a connector reads its connection string are
-  masked the same way, as are the warnings of the value samplers behind `infer-fks --sample` and
-  `analyze-denorm --sample` (relational-schema-analyzer's own masking is replaced with r2g's) and
-  Snowflake change capture's; the MySQL, SQL Server and Snowflake connectors log the masked
-  source instead of the host and database they parsed from it; the Kafka message shows the
-  registry URL masked; and any `user:pass@` starting a word or a quoted string is masked
-  whatever it holds. Masking reads a piece of a secret Python printed escaped (`\xad`,
-  `\xc3\xa9`) and keeps the engine's name. The credential scrubber is now linear in the length
-  of its input and masking is bounded (error text past 8192 characters is cut): a connection
-  string built to backtrack took 18 to 42 seconds to mask at 128 KB, holding the Studio's event
-  loop.
 
 ## [0.19.2] — 2026-12-07
 
@@ -2111,7 +2135,9 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.0...v0.20.1
+[0.20.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...v0.20.0
 [0.19.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.18.0...v0.19.0
