@@ -537,7 +537,7 @@ class DeltaLakeListener:
 
         failed_before = self.handler.stats.deltas_failed
         try:
-            rows_read, written = apply_rows_as_inserts(
+            read = apply_rows_as_inserts(
                 self.handler, obj, EVENT_SCHEMA, self._snapshot_rows(target, info.version),
             )
         except DeltaReadError as err:
@@ -551,8 +551,10 @@ class DeltaLakeListener:
                 f"{failed} write(s) failed resyncing {obj} from version {info.version}; the "
                 "resync stays pending and runs again next cycle."
             )
+        rows_read = read.rows_read
         swept, not_swept = sweep_owned(
-            self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
+            self.handler, obj, read.written, read.rows_to_write,
+            not_swept_event=NOT_SWEPT_EVENT,
         )
         self._save_cursor(target, info.version, info)
         logger.info(

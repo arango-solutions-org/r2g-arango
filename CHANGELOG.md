@@ -7,6 +7,21 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Soft deletes from a source flag column (PRD P6.20, issue #65).** A collection's mapping can
+  name a boolean column that marks a row deleted at the source (`soft_delete: {column, action}`).
+  With `action: delete` (the default), a flagged row has no document and no edges in the copy:
+  `r2g stream`, Studio Load, MCP loads and selective reloads leave it out and remove what an
+  earlier load wrote for it, so an incremental load ends as a fresh one would; change capture from
+  every source deletes the document and its edges when the flag is set and writes them again when
+  it is cleared, and a resync does the same; the `transform-*` commands leave flagged rows out of
+  their files. With `action: keep` the document stays and carries the flag. `generate-csv-import`
+  refuses a table set to `delete`, since its loaders load every row. A mapping whose flag is
+  missing or not boolean, whose collections of one table disagree, or that keeps the flag without
+  writing it, is refused by every load, `cdc-start` and `kafka-start`. The Studio keeps the setting when it
+  saves a mapping, but does not edit it yet.
+
 ## [0.20.1] — 2026-12-18
 
 ### Fixed

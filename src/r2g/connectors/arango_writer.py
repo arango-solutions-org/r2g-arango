@@ -250,6 +250,37 @@ class ArangoWriter:
                     raise
         raise last_exc  # type: ignore[misc]
 
+    def delete_keys(self, collection_name: str, keys: Sequence[str]) -> int:
+        """Delete the documents with these keys, ignoring any that are missing.
+
+        Returns how many were deleted. Retries on transient errors; deleting is
+        idempotent, so a retry after a partial success is harmless.
+        """
+        if not keys:
+            return 0
+        query = ("FOR k IN @keys REMOVE k IN @@c OPTIONS { ignoreErrors: true } "
+                 "RETURN OLD._key")
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                cursor = self.db.aql.execute(
+                    query, bind_vars={"@c": collection_name, "keys": list(keys)},
+                )
+                deleted = sum(1 for k in cast("Cursor", cursor) if k is not None)
+                logger.debug("arango_keys_deleted", collection=collection_name,
+                             requested=len(keys), deleted=deleted)
+                return deleted
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.max_retries and self._is_retryable(exc):
+                    wait = 2**attempt
+                    logger.warning("arango_delete_keys_retry", collection=collection_name,
+                                   attempt=attempt + 1, wait_seconds=wait)
+                    time.sleep(wait)
+                else:
+                    raise
+        raise last_exc  # type: ignore[misc]
+
     def _single_doc_op(
         self,
         collection_name: str,

@@ -215,6 +215,9 @@ class MappingVisualizer:
                 # The identity the ontology import selected (#157); not editable here,
                 # but carried so a save keeps the documents' keys.
                 "keyFields": list(cm.key_fields),
+                # How the source marks a deleted row (P6.20); not editable here, but
+                # carried so a save keeps it.
+                "softDelete": cm.soft_delete.model_dump() if cm.soft_delete else None,
             }
         edges = [
             {

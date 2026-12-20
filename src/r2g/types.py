@@ -327,6 +327,21 @@ class FieldExpression(BaseModel):
         return self.expression.strip() == "" and len(self.sources) <= 1
 
 
+class SoftDelete(BaseModel):
+    """A source table that marks deleted rows with a boolean flag column (PRD P6.20).
+
+    ``column`` is the flag; a row whose flag is true is deleted at the source. With
+    ``action`` ``delete`` (the default) such a row has no document in the copy: a load
+    leaves it out, removing a document an earlier load wrote for it, and change capture
+    deletes the document when the flag is set and writes it again when the flag is
+    cleared. With ``keep`` the document stays and carries the flag, for a consumer to
+    filter on.
+    """
+
+    column: str
+    action: Literal["delete", "keep"] = "delete"
+
+
 class CollectionMapping(BaseModel):
     """Maps a PostgreSQL table to an ArangoDB collection."""
     source_table: str
@@ -359,6 +374,10 @@ class CollectionMapping(BaseModel):
     #: table without one. Declared last and omitted while empty, so mappings written
     #: before it serialize byte-identically.
     key_fields: List[str] = Field(default_factory=list)
+    #: How the source marks a deleted row, when it keeps the row and sets a flag rather
+    #: than deleting it (P6.20). Every mapping of one table must agree. Declared last
+    #: and omitted while unset, so mappings written before it serialize byte-identically.
+    soft_delete: Optional[SoftDelete] = None
 
     @field_validator("term")
     @classmethod
@@ -386,6 +405,8 @@ class CollectionMapping(BaseModel):
             full.pop("field_terms", None)
         if not full.get("key_fields"):
             full.pop("key_fields", None)
+        if full.get("soft_delete") is None:
+            full.pop("soft_delete", None)
         return full
 
     @property

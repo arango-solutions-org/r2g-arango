@@ -774,6 +774,43 @@ Key sections:
 - **`type_overrides`** -- force a specific JSON type for a column when auto-detection is wrong
 - **`key_separator`** -- character used to join composite primary key values (default: `_`)
 
+### Soft deletes
+
+Some sources never delete a row: they set a flag such as `IS_DELETED` and keep it. Say so on the
+table's collection, and r2g treats a flagged row as deleted:
+
+```yaml
+collections:
+  Account:
+    source_table: ACCOUNT
+    target_collection: Account
+    soft_delete:
+      column: IS_DELETED   # a boolean column of the table
+      action: delete       # or keep
+```
+
+- **`delete`** (the default): a flagged row has no document and no edges in the copy.
+  - `r2g stream` and Studio **Load** leave it out, and remove a document or edge an earlier load
+    wrote for it. An incremental load (`--since`), or a load onto an existing copy, therefore
+    ends as a fresh one would. The summary counts the rows left out per collection.
+  - Change capture (every source) deletes the document and its edges when the flag is set, and
+    writes them again when it is cleared. A resync after a lost history does the same.
+  - `transform-all`, `transform-nodes` and `transform-edges` leave flagged rows out of their files
+    and say how many. Files cannot remove anything, so importing them onto an existing copy keeps
+    documents loaded for those rows earlier.
+  - `generate-csv-import` refuses the table, because arangoimport and arangox load every row of a
+    CSV file.
+- **`keep`**: the document stays and carries the flag, for a consumer to filter on. The mapping
+  must write the column (not excluded, not replaced by an expression).
+
+The column must be boolean (or overridden to boolean in `type_overrides`). True means deleted,
+read as a boolean column is read: `true`, `t`, `1` and `yes` are true; null is not. Every
+collection one table is mapped to must use the same setting, because a row's edges belong to the
+table. A load refuses a mapping that breaks any of these rules, naming the collection.
+
+Edges from *other* tables that point at a soft-deleted row stay, as they do for a row deleted
+outright.
+
 ## CDC (Change Data Capture)
 
 After an initial full load, use CDC to keep ArangoDB in sync with PostgreSQL changes in near real-time:
