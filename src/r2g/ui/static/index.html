@@ -4854,6 +4854,8 @@ function buildMappingPayload() {
     if (c.fieldTerms && Object.keys(c.fieldTerms).length) entry.field_terms = c.fieldTerms;
     // The selected identity (#157) keys the documents: dropping it would re-key them.
     if (c.keyFields && c.keyFields.length) entry.key_fields = c.keyFields;
+    // How the source marks a deleted row (P6.20): dropping it would load flagged rows.
+    if (c.softDelete) entry.soft_delete = c.softDelete;
     if (c.fieldMappings && Object.keys(c.fieldMappings).length) entry.field_mappings = c.fieldMappings;
     if (c.excludeFields && c.excludeFields.length) entry.exclude_fields = c.excludeFields;
     if (c.includeFields) entry.include_fields = c.includeFields;
@@ -5235,6 +5237,7 @@ function applyConfigToEditState(config) {
       term: c.term || null,
       fieldTerms: c.field_terms || c.fieldTerms || {},
       keyFields: c.key_fields || c.keyFields || [],
+      softDelete: c.soft_delete || c.softDelete || null,
       fieldExpressions: rawFx.map(fx => ({
         target: fx.target,
         sources: fx.sources || [],

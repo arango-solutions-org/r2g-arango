@@ -97,6 +97,7 @@ from r2g.cdc.polled_capture import (
     CycleLoop,
     CycleResult,
     FreshnessRecorder,
+    ResyncRows,
     StreamWatermark,
     apply_rows_as_inserts,
     iso_utc,
@@ -689,8 +690,9 @@ class SnowflakeStreamListener:
         self.targets = [fresh if t.stream_name == fresh.stream_name else t for t in self.targets]
 
         through, basis = self._lower_bound(fresh)
-        rows_read, written = self._resync(fresh)
-        swept, not_swept = self._sweep(fresh.source_object, written, rows_read)
+        read = self._resync(fresh)
+        rows_read = read.rows_read
+        swept, not_swept = self._sweep(fresh.source_object, read.written, read.rows_to_write)
 
         self._pending.discard(fresh.stream_name)
         logger.info(
@@ -708,10 +710,11 @@ class SnowflakeStreamListener:
         would); see :func:`~r2g.cdc.polled_capture.why_not_resyncable`."""
         return why_not_resyncable(self.handler, self.schema, target.source_object)
 
-    def _resync(self, target: StreamTarget) -> tuple[int, dict[str, set[str]]]:
+    def _resync(self, target: StreamTarget) -> ResyncRows:
         """Apply every current row of *target* as an insert.
 
-        Returns the rows read and, per collection, the keys written.
+        Returns the rows read, those the mapping soft-deletes and, per collection,
+        the keys written.
         """
         obj = target.source_object
         failed_before = self.handler.stats.deltas_failed
@@ -728,7 +731,7 @@ class SnowflakeStreamListener:
                     for values in chunk:
                         yield dict(zip(cols, values))
 
-            rows_read, written = apply_rows_as_inserts(
+            read = apply_rows_as_inserts(
                 self.handler, obj, self.source_schema, rows(),
             )
         finally:
@@ -739,10 +742,10 @@ class SnowflakeStreamListener:
                 f"{failed} write(s) failed resyncing {obj} after recreating "
                 f"{target.stream_name}; the resync stays pending and runs again next cycle."
             )
-        return rows_read, written
+        return read
 
     def _sweep(
-        self, obj: str, written: dict[str, set[str]], rows_read: int,
+        self, obj: str, written: dict[str, set[str]], rows_to_write: int,
     ) -> tuple[int, list[str]]:
         """Delete what *obj* owns but its current rows no longer produce
         (:func:`~r2g.cdc.polled_capture.sweep_owned`), raising this module's errors.
@@ -752,7 +755,7 @@ class SnowflakeStreamListener:
         """
         try:
             return sweep_owned(
-                self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
+                self.handler, obj, written, rows_to_write, not_swept_event=NOT_SWEPT_EVENT,
             )
         except polled_capture.BatchNotAppliedError as err:
             raise BatchNotAppliedError(str(err)) from None

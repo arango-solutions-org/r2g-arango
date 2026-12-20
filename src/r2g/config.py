@@ -507,8 +507,15 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     mapped as an edge collection builds ``_from`` and ``_to`` from its two foreign keys
     the same way, so each must reference its parent's loader key. No edge is resolved
     any other way yet, so such a mapping is refused rather than loaded.
+
+    It also carries the other mapping faults every load must refuse: selected identities
+    a load could not honour (:func:`key_field_issues`) and soft-delete settings it could
+    not honour (:func:`r2g.soft_delete.soft_delete_issues`, P6.20).
     """
-    out: list[str] = key_field_issues(schema, config) + edge_end_problems(config)
+    from r2g.soft_delete import soft_delete_issues
+
+    out: list[str] = (key_field_issues(schema, config) + edge_end_problems(config)
+                      + soft_delete_issues(schema, config))
     selected = selected_keys(config)
     for edge in config.edges:
         target = schema.tables.get(edge.to_collection)
@@ -544,7 +551,8 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
 
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
-    document, and every selected identity a load could not honour (:func:`key_field_issues`).
+    document, every selected identity a load could not honour (:func:`key_field_issues`)
+    and every soft-delete setting it could not honour (P6.20).
     Every load path calls this; ``validate_config`` reports the same."""
     problems = unreachable_edges(schema, config)
     if problems:

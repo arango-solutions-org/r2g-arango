@@ -27,9 +27,10 @@ from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger, setup_logging
+from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
-from r2g.types import EdgeDefinition, Schema
+from r2g.types import EdgeDefinition, MappingConfig, Schema
 
 app = typer.Typer(help="R2G-ETL: Relational to Graph Pipeline")
 source_app = typer.Typer(help="Manage data sources")
@@ -244,6 +245,15 @@ def visualize_mapping(
         raise typer.Exit(code=1)
 
 
+#: Printed by the transform commands when they leave out rows flagged deleted (P6.20).
+#: They write files, not ArangoDB, so they cannot remove what an earlier load wrote.
+SOFT_DELETED_NOTE = (
+    "rows flagged deleted at the source (soft_delete) left out. Loading these files "
+    "onto an existing copy does not remove documents loaded for those rows earlier; "
+    "r2g stream does."
+)
+
+
 @app.command("transform-edges")
 def transform_edges(
     schema_file: str = typer.Option(..., "--schema", "-s", help="Path to schema.json"),
@@ -268,6 +278,7 @@ def transform_edges(
                 f"No edge definitions with from_collection='{table_name}' in mapping config."
             )
 
+        soft_deletes = SoftDeletes(mapping)
         reader = DumpReader(dump_file, table=table_def)
         out_path = Path(output_file)
         transformers = [
@@ -304,13 +315,19 @@ def transform_edges(
             handle_map = {e.edge_collection: h for e, h in handles}
             counts: dict[str, int] = {e.edge_collection: 0 for e in matching}
             row_num = 0
+            flagged = 0
             for row in reader.read_rows():
+                row_num += 1
+                if soft_deletes.drops(table_name, row):
+                    flagged += 1
+                    if limit is not None and row_num >= limit:
+                        break
+                    continue
                 for edge_def, transformer in transformers:
                     doc = transformer.transform_row(row)
                     if doc is not None:
                         handle_map[edge_def.edge_collection].write(json.dumps(doc) + "\n")
                         counts[edge_def.edge_collection] += 1
-                row_num += 1
                 if limit is not None and row_num >= limit:
                     break
         finally:
@@ -322,6 +339,8 @@ def transform_edges(
                 f"[green]Wrote[/green] [bold]{counts[e.edge_collection]}[/bold] edges "
                 f"to [bold]{path}[/bold] ([cyan]{e.edge_collection}[/cyan])."
             )
+        if flagged:
+            console.print(f"[yellow]{flagged:,} {SOFT_DELETED_NOTE}[/yellow]")
     except Exception as e:
         log.exception("transform_edges_failed", table=table_name)
         console.print(f"[red]Edge transformation failed:[/red] {e}")
@@ -340,11 +359,14 @@ def transform_all(
     summary: list[tuple[str, str, int]] = []
     #: Rows a selected identity (#157) could not key, per collection: reported, not written.
     unkeyed: dict[str, list[str]] = {}
+    #: Rows left out per collection because they are flagged deleted (P6.20).
+    flagged: dict[str, int] = {}
 
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
         refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
+        soft_deletes = SoftDeletes(mapping)
         in_dir = Path(input_dir)
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -421,6 +443,9 @@ def transform_all(
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
+                        if soft_deletes.drops(table_name, row):
+                            flagged[target_coll] = flagged.get(target_coll, 0) + 1
+                            continue
                         try:
                             doc = transformer.transform_row(row)
                         except UnkeyableRowError as exc:  # a NULL identity (#157)
@@ -446,6 +471,9 @@ def transform_all(
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
+                        if soft_deletes.drops(edge.from_collection, row):
+                            flagged[edge.edge_collection] = flagged.get(edge.edge_collection, 0) + 1
+                            continue
                         edge_doc = et.transform_row(row)
                         if edge_doc is not None:
                             f_out.write(json.dumps(edge_doc) + "\n")
@@ -460,6 +488,9 @@ def transform_all(
         for name, kind, rows in summary:
             table.add_row(name, kind, str(rows))
         console.print(table)
+        if flagged:
+            counts = ", ".join(f"{name} {n:,}" for name, n in sorted(flagged.items()))
+            console.print(f"[yellow]{counts}: {SOFT_DELETED_NOTE}[/yellow]")
         if unkeyed:
             for coll, errors in unkeyed.items():
                 console.print(
@@ -1059,15 +1090,19 @@ def transform_nodes(
         col_mapping = None
         key_sep = "_"
         type_ovr: dict[str, str] = {}
+        soft_deletes = SoftDeletes(MappingConfig())
         if config_path:
             mapping = ConfigManager.load_config(config_path)
             # By source table when the mapping names the collection otherwise, so the
             # documents get the mapping's identity (#157) and renames, as in transform-all.
             from r2g.config import UnreachableEdgeError, key_field_issues
+            from r2g.soft_delete import soft_delete_issues
 
-            unapproved = key_field_issues(schema, mapping)
-            if unapproved:  # #157: an identity the table cannot be keyed by
+            # #157: an identity the table cannot be keyed by; P6.20: a flag it cannot read.
+            unapproved = key_field_issues(schema, mapping) + soft_delete_issues(schema, mapping)
+            if unapproved:
                 raise UnreachableEdgeError("; ".join(unapproved))
+            soft_deletes = SoftDeletes(mapping)
             col_mapping = mapping.collections.get(table_name) or next(
                 (cm for cm in mapping.collections.values()
                  if cm.source_table == table_name and cm.collection_type == "document"), None)
@@ -1085,9 +1120,13 @@ def transform_nodes(
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
         count = 0
+        flagged = 0
         skipped: list[str] = []
         with open(output_file, "w", encoding="utf-8") as f_out:
             for row in reader.read_rows():
+                if soft_deletes.drops(table_name, row):
+                    flagged += 1
+                    continue
                 try:
                     doc = transformer.transform_row(row)
                 except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
@@ -1101,6 +1140,8 @@ def transform_nodes(
                     break
 
         console.print(f"Successfully wrote {count} documents to [bold]{output_file}[/bold]")
+        if flagged:
+            console.print(f"[yellow]{flagged:,} {SOFT_DELETED_NOTE}[/yellow]")
         if skipped:
             console.print(
                 f"[red]{len(skipped)} row(s) not written:[/red] their identity holds a NULL, "
@@ -1474,6 +1515,12 @@ def stream(
             console.print(
                 f"[yellow]Skipped {len(skipped)} existing collection(s):[/yellow] "
                 + ", ".join(skipped)
+            )
+        soft_deleted = results.get("soft_deleted", {})
+        if soft_deleted:
+            console.print(
+                "Left out rows flagged deleted at the source: "
+                + ", ".join(f"{name} {n:,}" for name, n in sorted(soft_deleted.items()))
             )
 
         import_errors = results.get("errors", {})

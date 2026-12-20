@@ -318,6 +318,7 @@ CHANGED: dict[str, Any] = {
     "CollectionMapping.term": LIB + "Volume",
     "CollectionMapping.field_terms": {"title": LIB + "title"},
     "CollectionMapping.key_fields": ["isbn"],
+    "CollectionMapping.soft_delete": {"column": "withdrawn", "action": "keep"},
     "EdgeDefinition.edge_collection": "authored",
     "EdgeDefinition.from_collection": "loans",
     "EdgeDefinition.to_collection": "members",

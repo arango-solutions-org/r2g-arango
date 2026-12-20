@@ -33,7 +33,7 @@ from collections.abc import Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 from r2g.cdc.conflict import ConflictPolicy
 from r2g.cdc.delta_transformer import DeltaTransformer
@@ -545,20 +545,39 @@ def why_not_resyncable(
     return ""
 
 
+class ResyncRows(NamedTuple):
+    """What :func:`apply_rows_as_inserts` read and wrote."""
+
+    #: Every current row read.
+    rows_read: int
+    #: Per collection, the keys written: what :func:`sweep_owned` keeps.
+    written: dict[str, set[str]]
+    #: Rows the mapping soft-deletes (P6.20), which produce no document.
+    soft_deleted: int = 0
+
+    @property
+    def rows_to_write(self) -> int:
+        """Rows that should have produced a document: what the sweep's guard checks."""
+        return self.rows_read - self.soft_deleted
+
+
 def apply_rows_as_inserts(
     handler: CDCHandler, obj: str, schema_name: str, rows: Iterable[dict[str, Any]],
-) -> tuple[int, dict[str, set[str]]]:
+) -> ResyncRows:
     """Apply each of *rows* (every current row of *obj*) as an insert.
 
-    Returns the rows read and, per collection, the keys written, which is what
-    :func:`sweep_owned` keeps. A write that fails is counted in
-    ``handler.stats.deltas_failed``; the caller checks it and leaves the resync
-    pending.
+    A row the mapping soft-deletes (P6.20) is applied too, as the deletes of its
+    document and edges, and counted apart: it writes nothing to keep. A write that
+    fails is counted in ``handler.stats.deltas_failed``; the caller checks it and
+    leaves the resync pending.
     """
     written: dict[str, set[str]] = {}
-    rows_read = 0
+    rows_read = soft_deleted = 0
+    soft_deletes = handler.transformer.soft_deletes
     for row in rows:
         rows_read += 1
+        if soft_deletes.drops(obj, row):
+            soft_deleted += 1
         deltas = handler.handle_event(ChangeEvent(
             operation=ChangeOperation.INSERT,
             schema_name=schema_name,
@@ -566,9 +585,9 @@ def apply_rows_as_inserts(
             new_row=row,
         ))
         for d in deltas:
-            if d.effective_key:
+            if d.effective_key and d.operation != ArangoOperation.DELETE:
                 written.setdefault(d.collection, set()).add(d.effective_key)
-    return rows_read, written
+    return ResyncRows(rows_read, written, soft_deleted)
 
 
 def collections_replaced_by_resync(handler: CDCHandler, objects: Iterable[str]) -> frozenset[str]:
@@ -597,7 +616,8 @@ def sweep_owned(
 ) -> tuple[int, list[str]]:
     """Delete what *obj* owns but its current rows no longer produce.
 
-    *written* and *rows_read* come from :func:`apply_rows_as_inserts`. Returns the
+    *written* comes from :func:`apply_rows_as_inserts`, and *rows_read* is its
+    ``rows_to_write``: the rows read less those the mapping soft-deletes. Returns the
     number deleted and the collections left unswept, each with its reason; each
     unswept collection is also logged as a warning named *not_swept_event* (the
     whole event name, which the caller chooses: Snowflake keeps
