@@ -134,6 +134,7 @@ class FakeConn:
         self.objects = objects  # name -> (TABLE_TYPE, IS_DYNAMIC)
         self.stream_rows = stream_rows  # stream name -> pending rows
         self.streams: dict[str, str] = {}  # stream name -> table_name
+        self.modes: dict[str, str] = {}  # stream name -> mode, where not DEFAULT
         self.log: list[str] = []
         self.now = T0
         self.dt_info: dict[str, dict] = {}
@@ -164,12 +165,17 @@ class FakeConn:
             cols = sorted({k for r in rows for k in r}) or ["name"]
             return cols, [tuple(r.get(c) for c in cols) for r in rows]
         if s.startswith("SHOW STREAMS"):
-            return (["name", "table_name", "stale"],
-                    [(n, t, "false") for n, t in self.streams.items()])
+            return (["name", "table_name", "stale", "mode"],
+                    [(n, t, "false", self.modes.get(n, "DEFAULT"))
+                     for n, t in self.streams.items()])
         if s.startswith(("CREATE STREAM", "CREATE OR REPLACE STREAM")):
             name = s.split('"CORE".')[1].split('"')[1]
             obj = s.split(" ON ")[1].split('"')[-2]
             self.streams[name] = f"CRM.CORE.{obj}"
+            if " APPEND_ONLY = TRUE " in s:
+                self.modes[name] = "APPEND_ONLY"
+            else:
+                self.modes.pop(name, None)
             if s.startswith("CREATE OR REPLACE"):
                 # A new stream: readable again, offset at now, nothing pending.
                 self.stale.discard(name)
@@ -463,6 +469,117 @@ class TestDiscovery:
         lst = _listener(schema, mapping, writer, conn)
         assert (lst.database, lst.source_schema, lst.stream_schema) == ("CRM", "CORE", "CORE")
         assert lst._connect_params["schema"] == "CORE"
+
+
+# ── insert-only objects (P6.21) ─────────────────────────────────────────────
+
+
+def _insert_only(mapping: MappingConfig, *names: str) -> MappingConfig:
+    for name in names:
+        mapping.collections[name].insert_only = True
+    return mapping
+
+
+class TestInsertOnly:
+    def test_a_table_or_view_is_read_through_an_append_only_stream(self, schema, mapping, writer):
+        conn = FakeConn({"ACCOUNT": ("BASE TABLE", "NO"), "CASES": ("VIEW", "NO")}, {})
+        lst = _listener(schema, _insert_only(mapping, "ACCOUNT", "CASES"), writer, conn)
+        assert [t.append_only for t in lst.discover()] == [True, True]
+        lst.setup()
+        creates = [s for s in conn.log if s.startswith("CREATE STREAM")]
+        assert creates == [
+            'CREATE STREAM IF NOT EXISTS "CRM"."CORE"."R2G_ACCOUNT" ON TABLE '
+            '"CRM"."CORE"."ACCOUNT" APPEND_ONLY = TRUE COMMENT = \'r2g change capture\'',
+            'CREATE STREAM IF NOT EXISTS "CRM"."CORE"."R2G_CASES" ON VIEW '
+            '"CRM"."CORE"."CASES" APPEND_ONLY = TRUE COMMENT = \'r2g change capture\'',
+        ]
+
+    def test_a_dynamic_table_keeps_a_standard_stream(self, schema, mapping, writer):
+        """Snowflake refuses APPEND_ONLY on a dynamic table (091942)."""
+        conn = FakeConn({"ACCOUNT": ("BASE TABLE", "YES"), "CASES": ("BASE TABLE", "NO")}, {})
+        conn.dt_info = {"ACCOUNT": {"refresh_mode": "INCREMENTAL"}}
+        lst = _listener(schema, _insert_only(mapping, "ACCOUNT"), writer, conn)
+        lst.setup()
+        (create,) = [s for s in conn.log if "R2G_ACCOUNT" in s and s.startswith("CREATE")]
+        assert "APPEND_ONLY" not in create
+        assert lst.discover()[0] == StreamTarget("ACCOUNT", KIND_DYNAMIC_TABLE, "R2G_ACCOUNT")
+
+    def test_only_the_insert_only_object_is_append_only(self, schema, mapping, writer):
+        conn = FakeConn({"ACCOUNT": ("BASE TABLE", "NO"), "CASES": ("BASE TABLE", "NO")}, {})
+        lst = _listener(schema, _insert_only(mapping, "CASES"), writer, conn)
+        assert [(t.source_object, t.mode) for t in lst.discover()] == [
+            ("ACCOUNT", "DEFAULT"), ("CASES", "APPEND_ONLY")]
+
+    @pytest.mark.parametrize(("insert_only", "existing", "why"), [
+        (True, "DEFAULT", "its mapping is insert-only"),
+        (False, "APPEND_ONLY", "its mapping is not insert-only"),
+    ])
+    def test_an_existing_stream_of_the_other_mode_is_refused(
+        self, schema, mapping, writer, insert_only, existing, why,
+    ):
+        conn = _tables_conn()
+        if existing != "DEFAULT":
+            conn.modes["R2G_ACCOUNT"] = existing
+        if insert_only:
+            _insert_only(mapping, "ACCOUNT")
+        with pytest.raises(SnowflakeStreamError) as err:
+            _listener(schema, mapping, writer, conn).setup()
+        assert str(err.value).startswith(f"Stream R2G_ACCOUNT is {existing}, but r2g reads "
+                                         f"ACCOUNT through a ")
+        assert why in str(err.value) and "resync the copy" in str(err.value)
+        assert not any(s.startswith("CREATE STREAM") for s in conn.log)
+
+    def test_an_append_only_stream_on_a_dynamic_table_is_refused(self, schema, mapping, writer):
+        conn = FakeConn({"ACCOUNT": ("BASE TABLE", "YES"), "CASES": ("BASE TABLE", "NO")}, {})
+        conn.dt_info = {"ACCOUNT": {"refresh_mode": "INCREMENTAL"}}
+        conn.streams = {"R2G_ACCOUNT": "CRM.CORE.ACCOUNT"}
+        conn.modes = {"R2G_ACCOUNT": "APPEND_ONLY"}
+        with pytest.raises(SnowflakeStreamError, match="it is a dynamic table"):
+            _listener(schema, _insert_only(mapping, "ACCOUNT"), writer, conn).setup()
+
+    def test_a_matching_stream_is_kept(self, schema, mapping, writer):
+        conn = _tables_conn()
+        conn.modes["R2G_ACCOUNT"] = "APPEND_ONLY"
+        outcome = _listener(schema, _insert_only(mapping, "ACCOUNT"), writer, conn).setup()
+        assert outcome == {"R2G_ACCOUNT": "exists", "R2G_CASES": "exists"}
+
+    def test_updates_and_deletes_reported_by_a_standard_stream_are_not_carried(
+        self, schema, mapping, writer,
+    ):
+        """What a dynamic table's standard stream reports for an insert-only mapping."""
+        conn = _tables_conn(account_rows=[
+            _row("INSERT", False, "a", ID=1, NAME="Acme"),
+            _row("DELETE", True, "b", ID=2, NAME="Old"),
+            _row("INSERT", True, "b", ID=2, NAME="New"),
+            _row("DELETE", False, "c", ID=3, NAME="Gone"),
+        ])
+        lst = _listener(schema, _insert_only(mapping, "ACCOUNT"), writer, conn)
+        lst.poll_once()
+        assert [c.args[1]["NAME"] for c in writer.insert_document.call_args_list] == ["Acme"]
+        writer.replace_document.assert_not_called()
+        writer.delete_document.assert_not_called()
+        assert lst.handler.stats.insert_only_skipped == 2
+        assert conn.stream_rows["R2G_ACCOUNT"] == []  # consumed all the same
+
+    def test_a_recreated_stream_keeps_its_mode_and_the_resync_sweeps_nothing(
+        self, schema, mapping, writer,
+    ):
+        conn = _broken_cases_conn()
+        conn.modes["R2G_CASES"] = "APPEND_ONLY"
+        writer.db = _arango_with_a_deleted_case()
+        lst = _listener(schema, _insert_only(mapping, "CASES"), writer, conn)
+
+        result = lst.poll_once()
+
+        assert ('CREATE OR REPLACE STREAM "CRM"."CORE"."R2G_CASES" ON TABLE "CRM"."CORE"."CASES" '
+                "APPEND_ONLY = TRUE COMMENT = 'r2g change capture'") in conn.log
+        writer.delete_document.assert_not_called()  # case 9 is kept
+        wm = result.watermarks["R2G_CASES"]
+        assert (wm.resynced, wm.swept, wm.rows_read) == (True, 0, 2)
+        assert wm.not_swept == [
+            "Case: CASES is insert-only, so rows deleted at the source keep their documents",
+            "caseOf: CASES is insert-only, so rows deleted at the source keep their documents",
+        ]
 
 
 # ── consuming ───────────────────────────────────────────────────────────────

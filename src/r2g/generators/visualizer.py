@@ -218,6 +218,8 @@ class MappingVisualizer:
                 # How the source marks a deleted row (P6.20); not editable here, but
                 # carried so a save keeps it.
                 "softDelete": cm.soft_delete.model_dump() if cm.soft_delete else None,
+                # Whether change capture carries inserts only (P6.21); carried likewise.
+                "insertOnly": cm.insert_only,
             }
         edges = [
             {

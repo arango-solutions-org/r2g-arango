@@ -21,6 +21,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing or not boolean, whose collections of one table disagree, or that keeps the flag without
   writing it, is refused by every load, `cdc-start` and `kafka-start`. The Studio keeps the setting when it
   saves a mapping, but does not edit it yet.
+- **Insert-only tables (PRD P6.21, issue #65).** A collection's mapping can say its table only
+  grows (`insert_only: true`). Change capture from every source (`cdc-start` from PostgreSQL,
+  Snowflake and Delta Lake, and `kafka-start`) then carries the table's inserts and ignores its
+  updates and deletes, counting them as `insert_only_skipped`. Snowflake reads an insert-only table
+  or view through an `APPEND_ONLY` stream; a dynamic table, on which Snowflake refuses one, keeps a
+  standard stream. An existing stream of the other mode is refused, naming it, rather than read. A
+  resync of an insert-only object deletes nothing, and reports each collection unswept with the
+  reason. Collections of one table that disagree are refused by every load, `cdc-start` and
+  `kafka-start`. The Studio keeps the setting when it saves a mapping, but does not edit it yet.
 
 ## [0.20.1] — 2026-12-18
 

@@ -811,6 +811,35 @@ table. A load refuses a mapping that breaks any of these rules, naming the colle
 Edges from *other* tables that point at a soft-deleted row stay, as they do for a row deleted
 outright.
 
+### Insert-only tables
+
+Some tables only grow: an event log, an audit trail, cases once closed. Say so on the table's
+collection, and change capture carries the table's inserts and ignores its updates and deletes:
+
+```yaml
+collections:
+  ClosedCase:
+    source_table: CLOSED_CASES
+    target_collection: ClosedCase
+    insert_only: true
+```
+
+- Every change-capture source honours it (`cdc-start` from PostgreSQL, Snowflake and Delta Lake,
+  and `kafka-start`). An update or delete is counted as `insert_only_skipped` in the session
+  statistics and writes nothing, so a document keeps the row as it was first written.
+- **Snowflake** reads an insert-only table or view through an `APPEND_ONLY` stream, which records
+  inserts only. Snowflake refuses `APPEND_ONLY` on a dynamic table, so an insert-only dynamic
+  table keeps a standard stream and r2g ignores the updates and deletes it reports. If a stream named for the object already exists in the other mode (the mapping changed
+  after it was created), `cdc-start` stops and names it rather than reading it: drop the stream and
+  run again, and resync the copy if changes made between the drop and the new stream matter.
+- **A resync** (a Snowflake stream that can no longer be read, a Delta table whose history is lost)
+  writes every row the source holds and **deletes nothing**: a row gone from the source keeps its
+  document, as change capture would keep it. Each collection is reported unswept with that reason.
+- Bulk loads (`r2g stream`, the Studio, `transform-*`) are unaffected: they load every row.
+
+Every collection one table is mapped to must agree, because the table has one change stream; every
+load, `cdc-start` and `kafka-start` refuse a mapping where they do not.
+
 ## CDC (Change Data Capture)
 
 After an initial full load, use CDC to keep ArangoDB in sync with PostgreSQL changes in near real-time:
@@ -866,7 +895,8 @@ ALTER TABLE users REPLICA IDENTITY FULL;
 
 `cdc-start --source <name>` with a Snowflake catalog source keeps the copy current from Snowflake
 **standard streams**, one per mapped table, view or dynamic table (a dynamic table must refresh
-incrementally). Load the copy first (`r2g stream --source <name>`), then:
+incrementally); an insert-only table or view is read through an `APPEND_ONLY` stream instead (see
+[Insert-only tables](#insert-only-tables)). Load the copy first (`r2g stream --source <name>`), then:
 
 ```bash
 # Continuous: one cycle per minute (the default for Snowflake), Ctrl+C to stop

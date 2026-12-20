@@ -17,6 +17,7 @@ from r2g.cdc.models import (
     ArangoDelta,
     ArangoOperation,
     ChangeEvent,
+    ChangeOperation,
     TransactionBatch,
 )
 from r2g.connectors.arango_writer import ArangoWriter
@@ -40,6 +41,8 @@ class CDCStats:
         self.deltas_failed: int = 0
         self.deltas_skipped: int = 0
         self.noop_updates_skipped: int = 0
+        #: Updates and deletes of insert-only tables, which are not carried (P6.21).
+        self.insert_only_skipped: int = 0
         self.transactions_completed: int = 0
         self.last_lsn: str | None = None
 
@@ -50,6 +53,7 @@ class CDCStats:
             "deltas_failed": self.deltas_failed,
             "deltas_skipped": self.deltas_skipped,
             "noop_updates_skipped": self.noop_updates_skipped,
+            "insert_only_skipped": self.insert_only_skipped,
             "transactions_completed": self.transactions_completed,
             "last_lsn": self.last_lsn,
         }
@@ -247,14 +251,24 @@ class CDCHandler:
         after = self.transformer.transform(event)
         return [d.model_dump() for d in before] == [d.model_dump() for d in after]
 
+    def is_not_carried(self, event: ChangeEvent) -> bool:
+        """True for an update or delete of an insert-only table (P6.21), which change
+        capture ignores: such a table's rows never change once written."""
+        return (event.operation != ChangeOperation.INSERT
+                and event.table_name in self.transformer.insert_only)
+
     def handle_event(self, event: ChangeEvent) -> list[ArangoDelta]:
         """Process a single change event end-to-end.
 
         Returns the list of deltas that were produced (whether or not
         they were applied successfully). A no-op update skipped under
-        ``skip_noop_updates`` produces none.
+        ``skip_noop_updates``, and an update or delete of an insert-only
+        table, produce none.
         """
         self.stats.events_received += 1
+        if self.is_not_carried(event):
+            self.stats.insert_only_skipped += 1
+            return []
         if self.skip_noop_updates and self.is_noop_update(event):
             self.stats.noop_updates_skipped += 1
             return []
@@ -310,6 +324,9 @@ class CDCHandler:
         all_deltas: list[tuple[ArangoDelta, str | None]] = []
         for event in events:
             self.stats.events_received += 1
+            if self.is_not_carried(event):
+                self.stats.insert_only_skipped += 1
+                continue
             if self.skip_noop_updates and self.is_noop_update(event):
                 self.stats.noop_updates_skipped += 1
                 continue
