@@ -39,6 +39,21 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new mark. r2g never switches to this by itself; a privilege failure creating a stream names
   the option.
 
+### Fixed
+
+- **Change capture now updates and deletes documents whose key holds a percent-escape (PRD P6.16,
+  issue #103).** r2g writes a space, `/`, `%` or any non-ASCII character in a key value as a
+  percent-escape (a timestamp primary key `2022-01-24 21:40:19+00` becomes
+  `2022-01-24%2021:40:19+00`). python-arango puts a key into the URL path unescaped and the server
+  decodes it there, so an update to such a row failed with "document not found" and a delete
+  removed nothing, from every change-capture source. Under `source_wins` the failed update was then
+  retried as an insert and failed again; `last_write_wins` and `log_and_skip` skipped it as missing,
+  and `last_write_wins` never found the stored version it compares against. As a workaround for
+  that upstream behaviour (python-arango#100, arangodb/arangodb#5885), replace, delete and the
+  `last_write_wins` read now send the key in an AQL bind variable. Bulk and streaming loads were not
+  affected. `ArangoWriter.delete_document` also returned `True` whether or not it deleted anything;
+  it now returns `False` when no document had that key.
+
 ## [0.20.1] — 2026-12-18
 
 ### Fixed
