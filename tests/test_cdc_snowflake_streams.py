@@ -23,10 +23,12 @@ from r2g.cdc.polled_capture import (
 from r2g.cdc.snowflake_streams import (
     BASIS_DT_DATA_TIMESTAMP,
     BASIS_SERVER_TIME,
+    CHANGES_FIELD,
     KIND_DYNAMIC_TABLE,
     KIND_TABLE,
     KIND_VIEW,
     BatchNotAppliedError,
+    ChangesHistoryLostError,
     SnowflakeStreamError,
     SnowflakeStreamListener,
     StreamStaleError,
@@ -144,6 +146,12 @@ class FakeConn:
         self._tx_reads: dict[str, list[dict]] | None = None
         self._consumed: set[str] = set()
         self.source_rows: dict[str, list[dict]] = {}  # object name -> current rows
+        self.changes: dict[str, list[dict]] = {}  # object -> what a CHANGES query returns
+        self.changes_reads: list[tuple[str, str, Any]] = []  # (object, INFORMATION, params)
+        self.changes_errors: dict[str, Exception] = {}  # object -> what CHANGES raises
+        self.untracked: set[str] = set()  # objects whose change tracking is off
+        self.snapshots: list[tuple[str, Any]] = []  # (object, AT params) of Time Travel reads
+        self.create_error: Exception | None = None  # what CREATE STREAM raises
 
     def cursor(self):
         return FakeCursor(self)
@@ -168,6 +176,29 @@ class FakeConn:
             return (["name", "table_name", "stale", "mode"],
                     [(n, t, "false", self.modes.get(n, "DEFAULT"))
                      for n, t in self.streams.items()])
+        if s.startswith(("CREATE STREAM", "CREATE OR REPLACE STREAM")) and self.create_error:
+            raise self.create_error
+        if " CHANGES(INFORMATION => " in s:
+            obj = s.split('"CORE".')[1].split('"')[1]
+            info = s.split("CHANGES(INFORMATION => ")[1].split(")")[0]
+            if obj in self.untracked:
+                raise _snowflake_error(
+                    91930, "SQL compilation error: Change tracking is not enabled or has been "
+                    f"missing for the time range requested on table 'CRM.CORE.{obj}'.")
+            if s.startswith("SELECT 1 FROM"):
+                return ["1"], []
+            if obj in self.changes_errors:
+                raise self.changes_errors[obj]
+            self.changes_reads.append((obj, info, params))
+            rows = self.changes.pop(obj, [])
+            cols = list(rows[0]) if rows else ["ID"]
+            return cols, [tuple(r.get(c) for c in cols) for r in rows]
+        if s.startswith("SELECT * FROM") and " AT(TIMESTAMP => " in s:
+            obj = self._stream_of(s)
+            self.snapshots.append((obj, params))
+            rows = list(self.source_rows.get(obj, []))
+            cols = list(rows[0]) if rows else ["ID"]
+            return cols, [tuple(r.get(c) for c in cols) for r in rows]
         if s.startswith(("CREATE STREAM", "CREATE OR REPLACE STREAM")):
             name = s.split('"CORE".')[1].split('"')[1]
             obj = s.split(" ON ")[1].split('"')[-2]
@@ -228,6 +259,14 @@ class FakeConn:
             self._consumed, self._tx_reads = set(), None
             return [], []
         raise AssertionError(f"unexpected SQL: {s}")
+
+
+def _snowflake_error(errno: int, message: str, sqlstate: str = "02000") -> RuntimeError:
+    """An error as the Snowflake connector raises it: ``errno`` and ``sqlstate`` set."""
+    err = RuntimeError(f"{errno:06d} ({sqlstate}): {message}")
+    err.errno = errno  # type: ignore[attr-defined]
+    err.sqlstate = sqlstate  # type: ignore[attr-defined]
+    return err
 
 
 def _row(action: str, update: bool, row_id: str, **cols) -> dict:
@@ -1586,3 +1625,296 @@ class TestPollInterval:
             lst.run()
         assert lst.poll_interval == 2.5
         assert slept[0] == 1.0 and 2.0 < sum(slept) <= 2.5  # none at 0.0
+
+
+# ── objects read with CHANGES (P6.16) ───────────────────────────────────────
+
+T1 = T0 + timedelta(minutes=1)
+T2 = T0 + timedelta(minutes=2)
+CASES_CHANGES = "CHANGES(CRM.CORE.CASES)"
+
+
+def _changes_listener(schema, mapping, writer, conn, db=None, **kw):
+    return _listener(schema, mapping, writer, conn, db=db, changes_objects=["CASES"], **kw)
+
+
+def _mark(db: FakeDB) -> str | None:
+    return db.docs[STREAM_STATE_COLLECTION].get(CASES_CHANGES, {}).get(CHANGES_FIELD)
+
+
+class TestChanges:
+    def test_only_a_named_object_is_read_with_changes(self, schema, mapping, writer):
+        conn = _tables_conn()
+        targets = _changes_listener(schema, mapping, writer, conn).discover()
+        assert targets == [
+            StreamTarget("ACCOUNT", KIND_TABLE, "R2G_ACCOUNT"),
+            StreamTarget("CASES", KIND_TABLE, CASES_CHANGES, changes=True),
+        ]
+
+    def test_an_object_not_mapped_is_refused(self, schema, mapping, writer):
+        with pytest.raises(SnowflakeStreamError, match="--changes names LEADS, which is not "
+                           "mapped from this schema; the mapped objects are ACCOUNT, CASES"):
+            _listener(schema, mapping, writer, _tables_conn(), changes_objects=["LEADS"])
+
+    def test_setup_creates_no_stream_for_it_and_checks_its_change_tracking(
+        self, schema, mapping, writer,
+    ):
+        conn = _tables_conn()
+        conn.streams = {}
+        outcome = _changes_listener(schema, mapping, writer, conn).setup()
+        assert outcome == {"R2G_ACCOUNT": "created", CASES_CHANGES: "change tracking on"}
+        assert [s for s in conn.log if s.startswith("CREATE STREAM")] == [
+            'CREATE STREAM IF NOT EXISTS "CRM"."CORE"."R2G_ACCOUNT" ON TABLE '
+            '"CRM"."CORE"."ACCOUNT" COMMENT = \'r2g change capture\'']
+        (check,) = [s for s in conn.log if s.startswith("SELECT 1 FROM")]
+        assert check == ('SELECT 1 FROM "CRM"."CORE"."CASES" CHANGES(INFORMATION => DEFAULT) '
+                         "AT(TIMESTAMP => %s::TIMESTAMP_TZ) LIMIT 0")
+
+    @pytest.mark.parametrize(("table_type", "under"), [
+        ("BASE TABLE", ""), ("VIEW", " and on every table it reads"),
+    ])
+    def test_setup_refuses_it_while_change_tracking_is_off(
+        self, schema, mapping, writer, table_type, under,
+    ):
+        conn = _tables_conn()
+        conn.objects["CASES"] = (table_type, "NO")
+        conn.untracked = {"CASES"}
+        kind = "VIEW" if table_type == "VIEW" else "TABLE"
+        with pytest.raises(SnowflakeStreamError) as err:
+            _changes_listener(schema, mapping, writer, conn).setup()
+        assert str(err.value).startswith(
+            f"Change tracking is not on for CRM.CORE.CASES{under}, so a CHANGES query cannot "
+            f"read it. Its owner can turn it on: ALTER {kind} CRM.CORE.CASES SET "
+            "CHANGE_TRACKING = TRUE")
+
+    def test_a_first_cycle_reads_nothing_and_records_the_mark(self, schema, mapping, writer):
+        conn, state = _tables_conn(), FakeDB()
+        result = _changes_listener(schema, mapping, writer, conn, db=state).poll_once()
+        assert conn.changes_reads == []
+        assert _mark(state) == "2026-11-14T12:00:00+00:00"
+        wm = result.watermarks[CASES_CHANGES]
+        assert (wm.applied_through, wm.basis, wm.events) == (T0, BASIS_SERVER_TIME, 0)
+
+    def test_later_cycles_read_from_the_mark_to_the_clock_and_move_the_mark(
+        self, schema, mapping, writer,
+    ):
+        conn, state = _tables_conn(), FakeDB()
+        lst = _changes_listener(schema, mapping, writer, conn, db=state)
+        lst.poll_once()
+        conn.now = T1
+        conn.changes["CASES"] = [
+            _row("DELETE", True, "a", ID=1, ACCOUNT_ID=10, STATUS="open"),
+            _row("INSERT", True, "a", ID=1, ACCOUNT_ID=10, STATUS="closed"),
+            _row("INSERT", False, "b", ID=2, ACCOUNT_ID=10, STATUS="open"),
+            _row("DELETE", False, "c", ID=3, ACCOUNT_ID=10, STATUS="open"),
+        ]
+
+        result = lst.poll_once()
+
+        assert conn.changes_reads == [
+            ("CASES", "DEFAULT", ("2026-11-14T12:00:00+00:00", "2026-11-14T12:01:00+00:00"))]
+        assert writer.replace_document.call_args_list[0].args[1]["STATUS"] == "closed"
+        assert [c.args[1]["_key"] for c in writer.insert_document.call_args_list
+                if c.args[0] == "Case"] == ["2"]
+        assert ("Case", "3") in [c.args for c in writer.delete_document.call_args_list]
+        assert _mark(state) == "2026-11-14T12:01:00+00:00"
+        wm = result.watermarks[CASES_CHANGES]
+        assert (wm.applied_through, wm.events, wm.rows_read) == (T1, 3, 4)
+        # The query is the read: nothing is consumed or advanced in Snowflake.
+        assert not any(s in ("BEGIN", "COMMIT") or s.startswith("INSERT INTO")
+                       for s in conn.log[conn.log.index("SELECT CURRENT_TIMESTAMP()"):]
+                       if "R2G_ACCOUNT" not in s)
+        conn.now = T2
+        lst.poll_once()
+        assert conn.changes_reads[-1][2] == ("2026-11-14T12:01:00+00:00",
+                                             "2026-11-14T12:02:00+00:00")
+
+    def test_a_failed_change_keeps_the_mark_so_it_is_read_again(self, schema, mapping, writer):
+        conn, state = _tables_conn(), FakeDB()
+        lst = _changes_listener(schema, mapping, writer, conn, db=state)
+        lst.poll_once()
+        conn.now = T1
+        conn.changes["CASES"] = [_row("INSERT", False, "b", ID=2, ACCOUNT_ID=10, STATUS="open")]
+        writer.insert_document.side_effect = RuntimeError("arango down")
+        with pytest.raises(BatchNotAppliedError, match="high-water mark stays at "
+                           r"2026-11-14T12:00:00\+00:00"):
+            lst.poll_once()
+        assert _mark(state) == "2026-11-14T12:00:00+00:00"
+
+    def test_an_insert_only_table_reads_appended_rows_but_a_dynamic_table_cannot(
+        self, schema, mapping, writer,
+    ):
+        """Snowflake refuses APPEND_ONLY CHANGES on a dynamic table (091943)."""
+        mapping.collections["CASES"].insert_only = True
+        mapping.collections["ACCOUNT"].insert_only = True
+        conn = _tables_conn()
+        conn.objects["ACCOUNT"] = ("BASE TABLE", "YES")
+        conn.dt_info = {"ACCOUNT": {"refresh_mode": "INCREMENTAL"}}
+        lst = _listener(schema, mapping, writer, conn, changes_objects=["ACCOUNT", "CASES"])
+        lst.poll_once()
+        conn.now = T1
+        lst.poll_once()
+        assert sorted((o, info) for o, info, _ in conn.changes_reads) == [
+            ("ACCOUNT", "DEFAULT"), ("CASES", "APPEND_ONLY")]
+
+    @pytest.mark.parametrize("error", [
+        _snowflake_error(707, "Time travel data is not available for table CASES. The requested "
+                         "time is either beyond the allowed time travel period or before the "
+                         "object creation time."),
+        _snowflake_error(91930, "SQL compilation error: Change tracking is not enabled or has "
+                         "been missing for the time range requested on table "
+                         "'CRM.CORE.CASES'.", "2F003"),
+    ])
+    def test_lost_history_is_resynced_from_a_snapshot_at_the_new_mark(
+        self, schema, mapping, writer, error,
+    ):
+        conn, state = _tables_conn(), FakeDB()
+        conn.source_rows = {"CASES": [{"ID": 1, "ACCOUNT_ID": 10, "STATUS": "open"},
+                                      {"ID": 2, "ACCOUNT_ID": 20, "STATUS": "open"}]}
+        writer.db = _arango_with_a_deleted_case()
+        lst = _changes_listener(schema, mapping, writer, conn, db=state)
+        lst.poll_once()
+        conn.now = T1
+        conn.changes_errors["CASES"] = error
+
+        result = lst.poll_once()
+
+        assert conn.snapshots == [("CASES", ("2026-11-14T12:01:00+00:00",))]
+        assert not any(s.startswith("CREATE OR REPLACE") for s in conn.log)
+        deleted = sorted(c.args for c in writer.delete_document.call_args_list)
+        assert deleted == [("Case", "9"), ("caseOf", "9_90")]
+        wm = result.watermarks[CASES_CHANGES]
+        assert (wm.resynced, wm.swept, wm.applied_through) == (True, 2, T1)
+        assert _mark(state) == "2026-11-14T12:01:00+00:00"
+        assert "resync_pending" not in state.docs[STREAM_STATE_COLLECTION][CASES_CHANGES]
+
+    def test_change_tracking_turned_off_is_refused_not_resynced(self, schema, mapping, writer):
+        conn = _tables_conn()
+        lst = _changes_listener(schema, mapping, writer, conn)
+        lst.poll_once()
+        conn.now = T1
+        conn.untracked = {"CASES"}
+        with pytest.raises(SnowflakeStreamError, match="Change tracking is not on for "
+                           "CRM.CORE.CASES"):
+            lst.poll_once()
+        assert conn.snapshots == []
+
+    def test_change_tracking_turned_off_is_named_with_recovery_off_too(
+        self, schema, mapping, writer,
+    ):
+        conn = _tables_conn()
+        lst = _changes_listener(schema, mapping, writer, conn, recover_streams=False)
+        lst.poll_once()
+        conn.now = T1
+        conn.untracked = {"CASES"}
+        with pytest.raises(SnowflakeStreamError) as err:
+            lst.poll_once()
+        assert not isinstance(err.value, ChangesHistoryLostError)
+        assert str(err.value).startswith("Change tracking is not on for CRM.CORE.CASES")
+
+    def test_a_pending_resync_is_not_resumed_while_change_tracking_is_off(
+        self, schema, mapping, writer,
+    ):
+        conn, state = _tables_conn(), FakeDB()
+        conn.untracked = {"CASES"}
+        state.docs[STREAM_STATE_COLLECTION] = {CASES_CHANGES: {
+            "_key": CASES_CHANGES, "stream": CASES_CHANGES, "resync_pending": True}}
+        with pytest.raises(SnowflakeStreamError, match="Change tracking is not on"):
+            _changes_listener(schema, mapping, writer, conn, db=state).poll_once()
+        assert conn.snapshots == []
+
+    def test_any_other_failure_of_the_query_is_left_as_it_is(self, schema, mapping, writer):
+        conn = _tables_conn()
+        lst = _changes_listener(schema, mapping, writer, conn)
+        lst.poll_once()
+        conn.now = T1
+        conn.changes_errors["CASES"] = _snowflake_error(2003, "Object does not exist")
+        with pytest.raises(RuntimeError, match="^002003 ") as err:
+            lst.poll_once()
+        assert not isinstance(err.value, SnowflakeStreamError)
+        assert conn.snapshots == []
+
+    def test_any_other_failure_of_the_tracking_check_is_left_as_it_is(
+        self, schema, mapping, writer,
+    ):
+        conn = _tables_conn()
+        lst = _changes_listener(schema, mapping, writer, conn)
+        real = conn.respond
+
+        def respond(sql, params):
+            if sql.startswith("SELECT 1 FROM"):
+                raise _snowflake_error(2003, "Object does not exist")
+            return real(sql, params)
+
+        conn.respond = respond  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="^002003 ") as err:
+            lst.setup()
+        assert not isinstance(err.value, SnowflakeStreamError)
+
+    def test_a_pending_resync_with_recovery_off_names_the_high_water_mark(
+        self, schema, mapping, writer,
+    ):
+        conn, state = _tables_conn(), FakeDB()
+        state.docs[STREAM_STATE_COLLECTION] = {CASES_CHANGES: {
+            "_key": CASES_CHANGES, "stream": CASES_CHANGES, "resync_pending": True}}
+        lst = _changes_listener(schema, mapping, writer, conn, db=state, recover_streams=False)
+        with pytest.raises(ChangesHistoryLostError, match="an earlier run left its resync"):
+            lst.poll_once()
+
+    def test_a_refused_recovery_names_the_high_water_mark(self, schema, mapping, writer):
+        """No primary key: a resync could not tell identical rows apart."""
+        schema.tables["CASES"].primary_key = []
+        conn = _tables_conn()
+        lst = _changes_listener(schema, mapping, writer, conn)
+        lst.poll_once()
+        conn.now = T1
+        conn.changes_errors["CASES"] = _snowflake_error(707, "Time travel data is not available")
+        with pytest.raises(ChangesHistoryLostError, match="It is not recovered: "):
+            lst.poll_once()
+
+    def test_without_recovery_the_run_stops_naming_it(self, schema, mapping, writer):
+        conn = _tables_conn()
+        lst = _changes_listener(schema, mapping, writer, conn, recover_streams=False)
+        lst.poll_once()
+        conn.now = T1
+        conn.changes_errors["CASES"] = _snowflake_error(707, "Time travel data is not available")
+        with pytest.raises(ChangesHistoryLostError) as err:
+            lst.poll_once()
+        assert str(err.value).startswith(
+            f"{CASES_CHANGES} can no longer be read from its high-water mark: Snowflake no "
+            "longer holds the changes since it")
+        assert "it is off with --no-recover-streams" in str(err.value)
+        assert "since 2026-11-14T12:00:00+00:00" in str(err.value)
+
+    def test_a_resync_left_pending_is_resumed(self, schema, mapping, writer):
+        conn, state = _tables_conn(), FakeDB()
+        conn.source_rows = {"CASES": [{"ID": 1, "ACCOUNT_ID": 10, "STATUS": "open"}]}
+        state.docs[STREAM_STATE_COLLECTION] = {CASES_CHANGES: {
+            "_key": CASES_CHANGES, "stream": CASES_CHANGES, "resync_pending": True}}
+        writer.db = FakeDB({"Case": {}, "caseOf": {}})
+        result = _changes_listener(schema, mapping, writer, conn, db=state).poll_once()
+        assert result.watermarks[CASES_CHANGES].resynced
+        assert conn.snapshots and conn.changes_reads == []
+
+
+class TestStreamPrivileges:
+    def test_a_role_that_may_not_create_a_stream_is_told_about_changes(
+        self, schema, mapping, writer,
+    ):
+        conn = _tables_conn()
+        conn.streams = {}
+        conn.create_error = _snowflake_error(3001, "SQL access control error: Insufficient "
+                                             "privileges to operate on schema 'CORE'", "42501")
+        with pytest.raises(SnowflakeStreamError) as err:
+            _listener(schema, mapping, writer, conn).setup()
+        assert str(err.value).startswith("This role may not create stream R2G_ACCOUNT on ACCOUNT")
+        assert ("name the object with --changes ACCOUNT to read it with a CHANGES query"
+                in str(err.value))
+
+    def test_any_other_failure_is_left_as_it_is(self, schema, mapping, writer):
+        conn = _tables_conn()
+        conn.streams = {}
+        conn.create_error = _snowflake_error(2003, "Object does not exist", "02000")
+        with pytest.raises(RuntimeError, match="^002003 ") as err:
+            _listener(schema, mapping, writer, conn).setup()
+        assert not isinstance(err.value, SnowflakeStreamError)
