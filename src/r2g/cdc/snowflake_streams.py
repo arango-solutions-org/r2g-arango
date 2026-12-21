@@ -1,7 +1,12 @@
 """Snowflake change capture through standard streams (PRD P6.16, issue #65).
 
 One standard stream per mapped Snowflake object (table, view or dynamic
-table) feeds the existing :class:`~r2g.cdc.handler.CDCHandler`. Each poll
+table) feeds the existing :class:`~r2g.cdc.handler.CDCHandler`. A table or
+view whose mapping is insert-only (P6.21) is read through an ``APPEND_ONLY``
+stream instead, which records inserts only. Snowflake refuses one on a
+dynamic table (091942, observed 2026-12-20), so an insert-only dynamic table
+keeps a standard stream and the handler ignores its updates and deletes.
+Either way, a resync of an insert-only object sweeps nothing. Each poll
 cycle, per stream:
 
 1. Read the server clock (and, for a dynamic table, its data timestamp)
@@ -157,6 +162,11 @@ _UNREADABLE_WORDS = frozenset(word for phrase in _UNREADABLE_WORDING for word in
 #: A quoted span of an error message: Snowflake quotes the names it reports.
 _QUOTED_SPAN = re.compile(r"'[^']*'|\"[^\"]*\"")
 
+#: A stream's ``mode`` in ``SHOW STREAMS``: a standard stream, or one that records
+#: inserts only (P6.21).
+MODE_DEFAULT = "DEFAULT"
+MODE_APPEND_ONLY = "APPEND_ONLY"
+
 BASIS_SERVER_TIME = "server_time_before_read"
 BASIS_DT_DATA_TIMESTAMP = "dynamic_table_data_timestamp"
 
@@ -231,6 +241,16 @@ class StreamTarget:
     source_object: str
     kind: str
     stream_name: str
+    #: Read through an ``APPEND_ONLY`` stream, which records inserts only: the object's
+    #: mapping is insert-only (P6.21) and it is not a dynamic table, on which Snowflake
+    #: refuses one (error 091942); there a standard stream is read and the handler
+    #: ignores the updates and deletes it reports.
+    append_only: bool = False
+
+    @property
+    def mode(self) -> str:
+        """The stream's mode as ``SHOW STREAMS`` reports it."""
+        return MODE_APPEND_ONLY if self.append_only else MODE_DEFAULT
 
 
 # ── Stream rows → change events ─────────────────────────────────────────────
@@ -475,7 +495,11 @@ class SnowflakeStreamListener:
                 raise SnowflakeStreamError(
                     f"{obj} is a {table_type.lower()}; Snowflake streams cannot read it."
                 )
-            targets.append(StreamTarget(obj, kind, stream_name_for(obj, self.stream_prefix)))
+            targets.append(StreamTarget(
+                obj, kind, stream_name_for(obj, self.stream_prefix),
+                append_only=(obj in self.handler.transformer.insert_only
+                             and kind != KIND_DYNAMIC_TABLE),
+            ))
         return targets
 
     def _dynamic_table_info(self, obj: str) -> dict[str, Any]:
@@ -528,6 +552,22 @@ class SnowflakeStreamListener:
                         f"Stream {t.stream_name} already exists but reads {reads}, "
                         f"not {expected}. Drop it or choose another --stream-prefix."
                     )
+                mode = str(row.get("mode") or MODE_DEFAULT).upper()
+                if mode != t.mode:
+                    # Replacing it would lose the changes since its offset; the
+                    # operator decides when that is acceptable (P6.21).
+                    if t.append_only:
+                        why = "its mapping is insert-only"
+                    elif t.kind == KIND_DYNAMIC_TABLE:
+                        why = "it is a dynamic table, which Snowflake reads through no other"
+                    else:
+                        why = "its mapping is not insert-only"
+                    raise SnowflakeStreamError(
+                        f"Stream {t.stream_name} is {mode}, but r2g reads "
+                        f"{t.source_object} through a {t.mode} stream: {why}. Drop it and "
+                        "run again to create one; changes made between the drop and the "
+                        "new stream are not read, so resync the copy if they matter."
+                    )
                 outcome[t.stream_name] = "exists"
                 continue
             if not create:
@@ -536,14 +576,16 @@ class SnowflakeStreamListener:
                 )
             self._create_stream(t)
             outcome[t.stream_name] = "created"
-            logger.info("snowflake_stream_created", stream=t.stream_name, kind=t.kind)
+            logger.info("snowflake_stream_created", stream=t.stream_name, kind=t.kind,
+                        mode=t.mode)
         return outcome
 
     def _create_stream(self, target: StreamTarget, *, replace: bool = False) -> None:
         verb = "CREATE OR REPLACE STREAM" if replace else "CREATE STREAM IF NOT EXISTS"
+        append_only = " APPEND_ONLY = TRUE" if target.append_only else ""
         self._execute(
             f"{verb} {self._stream_fqn(target.stream_name)} "
-            f"ON {target.kind} {self._source_fqn(target.source_object)} "
+            f"ON {target.kind} {self._source_fqn(target.source_object)}{append_only} "
             f"COMMENT = 'r2g change capture'"
         )
 

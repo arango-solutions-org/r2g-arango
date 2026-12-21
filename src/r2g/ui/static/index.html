@@ -4856,6 +4856,8 @@ function buildMappingPayload() {
     if (c.keyFields && c.keyFields.length) entry.key_fields = c.keyFields;
     // How the source marks a deleted row (P6.20): dropping it would load flagged rows.
     if (c.softDelete) entry.soft_delete = c.softDelete;
+    // Change capture carries inserts only (P6.21): dropping it would carry updates.
+    if (c.insertOnly) entry.insert_only = true;
     if (c.fieldMappings && Object.keys(c.fieldMappings).length) entry.field_mappings = c.fieldMappings;
     if (c.excludeFields && c.excludeFields.length) entry.exclude_fields = c.excludeFields;
     if (c.includeFields) entry.include_fields = c.includeFields;
@@ -5238,6 +5240,7 @@ function applyConfigToEditState(config) {
       fieldTerms: c.field_terms || c.fieldTerms || {},
       keyFields: c.key_fields || c.keyFields || [],
       softDelete: c.soft_delete || c.softDelete || null,
+      insertOnly: !!(c.insert_only || c.insertOnly),
       fieldExpressions: rawFx.map(fx => ({
         target: fx.target,
         sources: fx.sources || [],

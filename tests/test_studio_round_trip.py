@@ -95,3 +95,17 @@ def test_every_field_of_the_mapping_model_survives_a_reopen_and_save():
             if not any(re.search(rf"\b{n}\b", sent[model]) for n in names):
                 missing.append(f"{where} is not sent by buildMappingPayload")
     assert not missing, missing
+
+
+def test_every_field_of_the_mapping_model_is_read_from_a_loaded_config():
+    """The other way in: a mapping file loaded into the editor (``applyConfigToEditState``).
+    A field it does not read is dropped by the next save as surely as one never sent."""
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    reader = page[page.index("function applyConfigToEditState"):]
+    reader = reader[:reader.index("\n}\n")]
+    missing = [f"{model.__name__}.{name}"
+               for model in (MappingConfig, CollectionMapping, EdgeDefinition)
+               for name in model.model_fields
+               if f"{model.__name__}.{name}" not in NOT_CARRIED
+               and not re.search(rf"\.{name}\b", reader)]
+    assert not missing, missing

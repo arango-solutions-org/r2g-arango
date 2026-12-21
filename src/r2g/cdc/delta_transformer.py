@@ -94,6 +94,11 @@ class DeltaTransformer:
         }
         #: Rows deleted at the source by a flag rather than a DELETE (P6.20).
         self.soft_deletes = SoftDeletes(config)
+        #: Tables whose rows never change once written (P6.21): the handler carries
+        #: their inserts only.
+        from r2g.config import insert_only_tables
+
+        self.insert_only: frozenset[str] = insert_only_tables(config)
         self._edges_by_source: dict[str, list[EdgeDefinition]] = {}
         for edge in config.edges:
             self._edges_by_source.setdefault(edge.from_collection, []).append(edge)

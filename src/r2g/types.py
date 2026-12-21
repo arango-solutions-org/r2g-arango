@@ -378,6 +378,12 @@ class CollectionMapping(BaseModel):
     #: than deleting it (P6.20). Every mapping of one table must agree. Declared last
     #: and omitted while unset, so mappings written before it serialize byte-identically.
     soft_delete: Optional[SoftDelete] = None
+    #: Rows of this table never change once written, such as closed cases (P6.21):
+    #: change capture carries inserts only and ignores every update and delete, and a
+    #: Snowflake object is read through an ``APPEND_ONLY`` stream. Every mapping of one
+    #: table must agree. Declared last and omitted while false, so mappings written
+    #: before it serialize byte-identically.
+    insert_only: bool = False
 
     @field_validator("term")
     @classmethod
@@ -407,6 +413,8 @@ class CollectionMapping(BaseModel):
             full.pop("key_fields", None)
         if full.get("soft_delete") is None:
             full.pop("soft_delete", None)
+        if not full.get("insert_only"):
+            full.pop("insert_only", None)
         return full
 
     @property

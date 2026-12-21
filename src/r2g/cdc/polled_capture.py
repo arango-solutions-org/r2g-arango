@@ -599,13 +599,15 @@ def collections_replaced_by_resync(handler: CDCHandler, objects: Iterable[str]) 
     object's documents from others' (``match_field``, the LPG layout's shared
     ``nodes`` and ``edges``). Anything else in such a scope survives a resync,
     so a collection outside this set cannot be vouched for by one (r2g-arango#193).
+    Nor does a resync of an insert-only object (P6.21), which sweeps nothing.
     """
     whole: set[str] = set()
     partial: set[str] = set()
     for obj in objects:
+        swept = obj not in handler.transformer.insert_only
         for scope in handler.transformer.owned_scopes(obj):
             # Two tables writing one collection each name the other in shared_with.
-            owned_whole = not scope.shared_with and scope.match_field is None
+            owned_whole = swept and not scope.shared_with and scope.match_field is None
             (whole if owned_whole else partial).add(scope.collection)
     return frozenset(whole - partial)
 
@@ -623,12 +625,25 @@ def sweep_owned(
     whole event name, which the caller chooses: Snowflake keeps
     ``snowflake_resync_not_swept``).
 
+    An insert-only object (P6.21) is not swept: its deletes are never carried, so a
+    document whose row is gone is kept, as change capture would keep it. Every
+    collection it writes is reported unswept with that reason.
+
     Raises:
         ChangeCaptureError: rows were read but none mapped to a document, so
             sweeping would empty the collection because of a mapping fault.
         BatchNotAppliedError: a delete failed; the resync stays pending.
     """
     scopes = handler.transformer.owned_scopes(obj)
+    if obj in handler.transformer.insert_only:
+        reasons = [
+            f"{scope.collection}: {obj} is insert-only, so rows deleted at the source "
+            "keep their documents"
+            for scope in scopes
+        ]
+        for reason in reasons:
+            logger.info(not_swept_event, object=obj, reason=reason)
+        return 0, reasons
     # Every document scope, not only the first: a table mapped to several
     # collections owns one in each (r2g-arango#179).
     for node_scope in (s for s in scopes if not s.is_edge):
