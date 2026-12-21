@@ -193,9 +193,7 @@ class TestFailPolicy:
 class TestLastWriteWins:
     def test_duplicate_newer_overwrites(self, mock_writer):
         mock_writer.insert_document.side_effect = Exception("unique constraint violated (1210)")
-        mock_coll = MagicMock()
-        mock_coll.get.return_value = {"_key": "1", "_r2g_lsn": "0/100"}
-        mock_writer.db.collection.return_value = mock_coll
+        mock_writer.get_document.return_value = {"_key": "1", "_r2g_lsn": "0/100"}
 
         resolver = ConflictResolver(ConflictPolicy.LAST_WRITE_WINS)
         ok = resolver.resolve_insert(
@@ -207,9 +205,7 @@ class TestLastWriteWins:
 
     def test_duplicate_stale_skipped(self, mock_writer):
         mock_writer.insert_document.side_effect = Exception("unique constraint violated (1210)")
-        mock_coll = MagicMock()
-        mock_coll.get.return_value = {"_key": "1", "_r2g_lsn": "0/300"}
-        mock_writer.db.collection.return_value = mock_coll
+        mock_writer.get_document.return_value = {"_key": "1", "_r2g_lsn": "0/300"}
 
         resolver = ConflictResolver(ConflictPolicy.LAST_WRITE_WINS)
         ok = resolver.resolve_insert(
@@ -217,6 +213,18 @@ class TestLastWriteWins:
         )
         assert ok is False
         assert resolver.log.events[0].resolution == "skipped (stale LSN)"
+
+    def test_stored_version_is_read_through_the_writer_by_key(self, mock_writer):
+        # The stored LSN is read with the writer's get_document, which sends the
+        # key in a bind variable, not in the URL path (r2g-arango#103).
+        mock_writer.insert_document.side_effect = Exception("unique constraint violated (1210)")
+        mock_writer.get_document.return_value = {"_key": "a%20b", "_r2g_lsn": "0/300"}
+
+        resolver = ConflictResolver(ConflictPolicy.LAST_WRITE_WINS)
+        ok = resolver.resolve_insert(mock_writer, "users", {"_key": "a%20b"}, lsn="0/100")
+
+        assert ok is False
+        mock_writer.get_document.assert_called_once_with("users", "a%20b")
 
     def test_replace_stamps_lsn(self, mock_writer):
         resolver = ConflictResolver(ConflictPolicy.LAST_WRITE_WINS)
