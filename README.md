@@ -999,6 +999,31 @@ row that changes between the two and changes back before the next cycle, or is i
 deleted, shows no net change in the stream, so the copy keeps what the read saw until that row
 changes again.
 
+**Without a stream (`--changes`).** A role that may not create streams can still read an object, given
+`SELECT` on it and its change tracking on. Name each such object; the others keep their streams:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --changes ACCOUNT --changes CASES
+```
+
+r2g never switches to this by itself. If creating a stream fails for lack of privileges, the error
+names the option.
+
+Each cycle then reads the object's `CHANGES` from a high-water mark that r2g keeps in
+`_r2g_cdc_streams` (`changes_through`), up to the Snowflake clock read just before. The next cycle
+starts exactly there, so no change is read twice or skipped. Nothing is created or advanced in
+Snowflake, and a cycle that fails to apply keeps its mark. The first cycle only records the mark, as a
+new stream begins when it is created, so the same recipe applies: run `cdc-start --once` before the
+load. An insert-only table or view is read with `INFORMATION => APPEND_ONLY`, except a dynamic table,
+on which Snowflake refuses it.
+
+Change tracking must be on: `ALTER TABLE … SET CHANGE_TRACKING = TRUE`, run by the object's owner (for
+a view, on the view and on every table it reads). `cdc-start` refuses an object whose change tracking
+is off and names that command. Snowflake keeps changes only within the object's Time Travel
+retention, and none from before it was recreated. A mark beyond either is recovered as an unreadable
+stream is, without a stream to recreate. The object is read as of the new mark (Time Travel `AT`), so
+the case above that a stream resync does not correct cannot happen here.
+
 ### Delta Lake CDC (change data feed)
 
 `cdc-start --source <name>` with a `delta` catalog source keeps the copy current from Delta Lake

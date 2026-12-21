@@ -30,6 +30,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resync of an insert-only object deletes nothing, and reports each collection unswept with the
   reason. Collections of one table that disagree are refused by every load, `cdc-start` and
   `kafka-start`. The Studio keeps the setting when it saves a mapping, but does not edit it yet.
+- **Snowflake objects read without a stream (PRD P6.22, issue #65).** `cdc-start --changes OBJECT`
+  (repeatable) reads a mapped Snowflake object with a `CHANGES` query, for a role that may not create
+  streams. Each cycle reads from a high-water mark kept in `_r2g_cdc_streams` up to the Snowflake
+  clock, so consecutive cycles neither repeat nor skip a change. A first cycle only records the mark.
+  An object whose change tracking is off is refused with the command its owner must run. A mark
+  beyond the object's retention, or from before it was recreated, is recovered by a resync read as of
+  the new mark. r2g never switches to this by itself; a privilege failure creating a stream names
+  the option.
 
 ## [0.20.1] — 2026-12-18
 

@@ -2160,9 +2160,10 @@ def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake")
 def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None, changes=(),
 ) -> None:
-    """Drive the Snowflake stream listener for ``cdc-start --source``."""
+    """Drive the Snowflake stream listener for ``cdc-start --source``; the objects in
+    *changes* are read with a ``CHANGES`` query instead of a stream."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
 
     listener = SnowflakeStreamListener(
@@ -2170,19 +2171,23 @@ def _run_snowflake_cdc(
         source_schema=namespace, stream_schema=stream_schema,
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
-        r2rml=r2rml,
+        r2rml=r2rml, changes_objects=changes,
     )
     _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
+        reader = "CHANGES query" if t.changes else f"stream {t.stream_name}"
         console.print(
-            f"  {t.kind.lower()} {t.source_object} -> stream {t.stream_name} "
+            f"  {t.kind.lower()} {t.source_object} -> {reader} "
             f"[dim]({outcome.get(t.stream_name, '?')})[/dim]"
         )
+    streams = sum(1 for t in targets if not t.changes)
+    queried = len(targets) - streams
     console.print(
         f"[green]Snowflake CDC {'cycle' if once else 'listener'} starting[/green] "
-        f"({len(targets)} stream(s) in {listener.database}.{listener.stream_schema}"
+        f"({streams} stream(s) in {listener.database}.{listener.stream_schema}"
+        + (f", {queried} object(s) read with CHANGES" if queried else "")
         + ("" if once else f", poll={poll_interval}s") + ")"
     )
     if not once:
@@ -2238,7 +2243,7 @@ def _run_delta_cdc(
 #: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
 _NOT_FOR_DELTA = frozenset({
     "namespace", "stream_schema", "stream_prefix", "create_streams",
-    "slot_name", "plugin", "create_slot",
+    "slot_name", "plugin", "create_slot", "changes",
 })
 
 
@@ -2335,6 +2340,12 @@ def cdc_start(
     create_streams: bool = typer.Option(
         True, "--create-streams/--no-create-streams",
         help="Snowflake: create missing streams before reading",
+    ),
+    changes: list[str] = typer.Option(
+        [], "--changes",
+        help="Snowflake: read this mapped object with a CHANGES query from a stored "
+        "high-water mark instead of a stream, for a role that may not create streams; "
+        "its change tracking must be on. Repeat for each object",
     ),
     recover_streams: bool = typer.Option(
         True, "--recover-streams/--no-recover-streams",
@@ -2453,6 +2464,12 @@ def cdc_start(
                 "stream or replication slot."
             )
             raise typer.Exit(code=1)
+    if changes and not is_snowflake:
+        console.print(
+            "[red]--changes reads a Snowflake object with a CHANGES query;[/red] a "
+            "PostgreSQL source is read through its replication slot."
+        )
+        raise typer.Exit(code=1)
     if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
             "[red]last_write_wins needs a per-change position to compare, and "
@@ -2561,7 +2578,7 @@ def cdc_start(
                 stream_prefix=stream_prefix, create_streams=create_streams,
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
-                r2rml=r2rml_ref,
+                r2rml=r2rml_ref, changes=changes,
             )
             _print_cdc_session(handler, policy)
             writer.close()
