@@ -509,6 +509,29 @@ class TestCdcStartFromCatalogSource:
         assert kwargs["poll_interval"] == 60.0
         assert kwargs["recover_streams"] is True
 
+    def test_snowflake_reads_the_objects_named_with_changes(self, schema_file, config_file, catalog):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            handler_cls.return_value.stats.as_dict.return_value = {}
+            handler_cls.return_value.resolver.log.summary.return_value = {"total_conflicts": 0}
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--changes", "ACCOUNT", "--changes", "CASES",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        assert run_sf.call_args.kwargs["changes"] == ["ACCOUNT", "CASES"]
+
+    def test_changes_is_refused_with_postgresql(self, schema_file, config_file):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, [
+                "cdc-start", "--pg-conn", "postgresql://u:p@h/db", schema_file, config_file,
+                "--changes", "users",
+            ])
+        assert result.exit_code == 1
+        assert "--changes reads a Snowflake object with a CHANGES query" in plain_output(result)
+        writer_cls.assert_not_called()
+
     def test_snowflake_recovery_can_be_turned_off(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
@@ -630,9 +653,10 @@ class TestCdcStartFromCatalogSource:
             _run_snowflake_cdc(
                 "snowflake://svc:pw@acct/CRM/CORE?warehouse=WH", MagicMock(), MagicMock(), MagicMock(),
                 namespace=None, stream_schema=None, stream_prefix="R2G_", create_streams=True,
-                poll_interval=60.0, batch_size=100, once=True, r2rml=ref,
+                poll_interval=60.0, batch_size=100, once=True, r2rml=ref, changes=["CASES"],
             )
         assert listener_cls.call_args.kwargs["r2rml"] is ref
+        assert listener_cls.call_args.kwargs["changes_objects"] == ["CASES"]
         listener.recorder.settle_mapping_hashes.assert_called_once()
 
     # ── Delta Lake (P6.19) ──────────────────────────────────────────────────
@@ -846,7 +870,7 @@ class TestCdcStartFromCatalogSource:
     @pytest.mark.parametrize("option", [
         ["--namespace", "sales"], ["--stream-schema", "S"], ["--stream-prefix", "p_"],
         ["--no-create-streams"], ["--create-streams"], ["--slot", "x"],
-        ["--plugin", "wal2json"], ["--no-create-slot"],
+        ["--plugin", "wal2json"], ["--no-create-slot"], ["--changes", "orders"],
     ])
     def test_an_option_for_streams_or_slots_is_refused_with_a_delta_source(
         self, schema_file, config_file, catalog, option,

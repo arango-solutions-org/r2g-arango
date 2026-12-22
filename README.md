@@ -774,6 +774,72 @@ Key sections:
 - **`type_overrides`** -- force a specific JSON type for a column when auto-detection is wrong
 - **`key_separator`** -- character used to join composite primary key values (default: `_`)
 
+### Soft deletes
+
+Some sources never delete a row: they set a flag such as `IS_DELETED` and keep it. Say so on the
+table's collection, and r2g treats a flagged row as deleted:
+
+```yaml
+collections:
+  Account:
+    source_table: ACCOUNT
+    target_collection: Account
+    soft_delete:
+      column: IS_DELETED   # a boolean column of the table
+      action: delete       # or keep
+```
+
+- **`delete`** (the default): a flagged row has no document and no edges in the copy.
+  - `r2g stream` and Studio **Load** leave it out, and remove a document or edge an earlier load
+    wrote for it. An incremental load (`--since`), or a load onto an existing copy, therefore
+    ends as a fresh one would. The summary counts the rows left out per collection.
+  - Change capture (every source) deletes the document and its edges when the flag is set, and
+    writes them again when it is cleared. A resync after a lost history does the same.
+  - `transform-all`, `transform-nodes` and `transform-edges` leave flagged rows out of their files
+    and say how many. Files cannot remove anything, so importing them onto an existing copy keeps
+    documents loaded for those rows earlier.
+  - `generate-csv-import` refuses the table, because arangoimport and arangox load every row of a
+    CSV file.
+- **`keep`**: the document stays and carries the flag, for a consumer to filter on. The mapping
+  must write the column (not excluded, not replaced by an expression).
+
+The column must be boolean (or overridden to boolean in `type_overrides`). True means deleted,
+read as a boolean column is read: `true`, `t`, `1` and `yes` are true; null is not. Every
+collection one table is mapped to must use the same setting, because a row's edges belong to the
+table. A load refuses a mapping that breaks any of these rules, naming the collection.
+
+Edges from *other* tables that point at a soft-deleted row stay, as they do for a row deleted
+outright.
+
+### Insert-only tables
+
+Some tables only grow: an event log, an audit trail, cases once closed. Say so on the table's
+collection, and change capture carries the table's inserts and ignores its updates and deletes:
+
+```yaml
+collections:
+  ClosedCase:
+    source_table: CLOSED_CASES
+    target_collection: ClosedCase
+    insert_only: true
+```
+
+- Every change-capture source honours it (`cdc-start` from PostgreSQL, Snowflake and Delta Lake,
+  and `kafka-start`). An update or delete is counted as `insert_only_skipped` in the session
+  statistics and writes nothing, so a document keeps the row as it was first written.
+- **Snowflake** reads an insert-only table or view through an `APPEND_ONLY` stream, which records
+  inserts only. Snowflake refuses `APPEND_ONLY` on a dynamic table, so an insert-only dynamic
+  table keeps a standard stream and r2g ignores the updates and deletes it reports. If a stream named for the object already exists in the other mode (the mapping changed
+  after it was created), `cdc-start` stops and names it rather than reading it: drop the stream and
+  run again, and resync the copy if changes made between the drop and the new stream matter.
+- **A resync** (a Snowflake stream that can no longer be read, a Delta table whose history is lost)
+  writes every row the source holds and **deletes nothing**: a row gone from the source keeps its
+  document, as change capture would keep it. Each collection is reported unswept with that reason.
+- Bulk loads (`r2g stream`, the Studio, `transform-*`) are unaffected: they load every row.
+
+Every collection one table is mapped to must agree, because the table has one change stream; every
+load, `cdc-start` and `kafka-start` refuse a mapping where they do not.
+
 ## CDC (Change Data Capture)
 
 After an initial full load, use CDC to keep ArangoDB in sync with PostgreSQL changes in near real-time:
@@ -829,7 +895,8 @@ ALTER TABLE users REPLICA IDENTITY FULL;
 
 `cdc-start --source <name>` with a Snowflake catalog source keeps the copy current from Snowflake
 **standard streams**, one per mapped table, view or dynamic table (a dynamic table must refresh
-incrementally). Load the copy first (`r2g stream --source <name>`), then:
+incrementally); an insert-only table or view is read through an `APPEND_ONLY` stream instead (see
+[Insert-only tables](#insert-only-tables)). Load the copy first (`r2g stream --source <name>`), then:
 
 ```bash
 # Continuous: one cycle per minute (the default for Snowflake), Ctrl+C to stop
@@ -931,6 +998,31 @@ One case a resync does not correct. The stream is recreated and the object is re
 row that changes between the two and changes back before the next cycle, or is inserted and then
 deleted, shows no net change in the stream, so the copy keeps what the read saw until that row
 changes again.
+
+**Without a stream (`--changes`).** A role that may not create streams can still read an object, given
+`SELECT` on it and its change tracking on. Name each such object; the others keep their streams:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --changes ACCOUNT --changes CASES
+```
+
+r2g never switches to this by itself. If creating a stream fails for lack of privileges, the error
+names the option.
+
+Each cycle then reads the object's `CHANGES` from a high-water mark that r2g keeps in
+`_r2g_cdc_streams` (`changes_through`), up to the Snowflake clock read just before. The next cycle
+starts exactly there, so no change is read twice or skipped. Nothing is created or advanced in
+Snowflake, and a cycle that fails to apply keeps its mark. The first cycle only records the mark, as a
+new stream begins when it is created, so the same recipe applies: run `cdc-start --once` before the
+load. An insert-only table or view is read with `INFORMATION => APPEND_ONLY`, except a dynamic table,
+on which Snowflake refuses it.
+
+Change tracking must be on: `ALTER TABLE … SET CHANGE_TRACKING = TRUE`, run by the object's owner (for
+a view, on the view and on every table it reads). `cdc-start` refuses an object whose change tracking
+is off and names that command. Snowflake keeps changes only within the object's Time Travel
+retention, and none from before it was recreated. A mark beyond either is recovered as an unreadable
+stream is, without a stream to recreate. The object is read as of the new mark (Time Travel `AT`), so
+the case above that a stream resync does not correct cannot happen here.
 
 ### Delta Lake CDC (change data feed)
 

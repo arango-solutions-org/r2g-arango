@@ -27,6 +27,7 @@ from r2g.connectors.session import SourceSession
 from r2g.freshness import strip_fingerprints
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger
+from r2g.soft_delete import SoftDeletes
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
@@ -167,6 +168,10 @@ class StreamingPipeline:
         self.since_column = since_column
         self.dlq = dlq
         self.skipped: list[str] = []
+        #: Rows left out per collection (by label) because their table's flag marks
+        #: them deleted at the source (P6.20).
+        self.soft_deleted: dict[str, int] = {}
+        self._soft_deletes = SoftDeletes(config)
         self.previews: dict[str, list[dict[str, Any]]] = {}
         self.errors: dict[str, list[str]] = {}
         self._on_progress: ProgressFn | None = None
@@ -371,6 +376,24 @@ class StreamingPipeline:
                 total_count=exc.total_count,
             )
 
+    def _remove_soft_deleted(
+        self, writer: ArangoWriter, physical: str, label: str, keys: list[str],
+    ) -> None:
+        """Remove what an earlier load wrote for rows now flagged deleted, then clear *keys*.
+
+        A flagged row is not loaded (P6.20). Its document or edge may still be in the
+        collection from an earlier load, which an incremental load (``--since``) or a
+        load onto an existing copy would otherwise leave behind; removing it ends the
+        load where change capture would. A key that is not there is ignored.
+        """
+        if not keys:
+            return
+        if not self.dry_run:
+            writer.delete_keys(physical, list(keys))  # a copy: *keys* is cleared below
+        with self._lock:
+            self.soft_deleted[label] = self.soft_deleted.get(label, 0) + len(keys)
+        keys.clear()
+
     def _apply_delegation(
         self,
         writer: ArangoWriter,
@@ -518,6 +541,7 @@ class StreamingPipeline:
         delegation_query = transformer.build_delegation_query() if delegate else ""
         ref_cols = transformer.delegated_reference_columns() if delegate else set()
         raw_batch: list[dict[str, Any]] = []
+        gone: list[str] = []  # keys of rows flagged deleted (P6.20)
         if delegate:
             logger.info("aql_delegation_enabled", target=target, query=delegation_query)
 
@@ -538,6 +562,11 @@ class StreamingPipeline:
                     errs = self.errors.setdefault(target, [])
                     if len(errs) < 50:
                         errs.append(f"row not loaded: {exc}")
+                continue
+            if self._soft_deletes.drops(table_name, row):
+                gone.append(doc["_key"])
+                if len(gone) >= self.batch_size:
+                    self._remove_soft_deleted(w, write_to, target, gone)
                 continue
             if len(samples) < self.PREVIEW_LIMIT:
                 samples.append(doc)
@@ -561,6 +590,7 @@ class StreamingPipeline:
                         w, delegation_query, batch, raw_batch, target):
                     self._flush_batch(w, write_to, batch)
             total += len(batch)
+        self._remove_soft_deleted(w, write_to, target, gone)
 
         if self.dry_run:
             with self._lock:
@@ -625,6 +655,7 @@ class StreamingPipeline:
         self._notify("start", edge_name, 0, row_estimate)
         self._emit({"event": "start", "collection": edge_name, "type": "edge", "estimated_rows": row_estimate})
 
+        gone: list[str] = []  # keys of edges from rows flagged deleted (P6.20)
         for row in session.stream_rows(
             table_name,
             batch_size=self.batch_size,
@@ -632,7 +663,11 @@ class StreamingPipeline:
             since_value=self.since if since_col else None,
         ):
             doc = transformer.transform_row(row)
-            if doc is not None:
+            if doc is not None and self._soft_deletes.drops(table_name, row):
+                gone.append(doc["_key"])
+                if len(gone) >= self.batch_size:
+                    self._remove_soft_deleted(w, write_to, edge_name, gone)
+            elif doc is not None:
                 if len(samples) < self.PREVIEW_LIMIT:
                     samples.append(doc)
                 batch.append(doc)
@@ -651,6 +686,7 @@ class StreamingPipeline:
             if not self.dry_run:
                 self._flush_batch(w, write_to, batch)
             total += len(batch)
+        self._remove_soft_deleted(w, write_to, edge_name, gone)
 
         if self.dry_run:
             with self._lock:
@@ -907,6 +943,8 @@ class StreamingPipeline:
             result["errors"] = self.errors
         if self.skipped:
             result["skipped"] = self.skipped
+        if self.soft_deleted:
+            result["soft_deleted"] = dict(self.soft_deleted)
         if self.fingerprints_cleared:
             result["fingerprints_cleared"] = self.fingerprints_cleared
         return result

@@ -28,9 +28,10 @@ from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger, setup_logging
 from r2g.security import redact_connection_string
+from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
-from r2g.types import EdgeDefinition, Schema
+from r2g.types import EdgeDefinition, MappingConfig, Schema
 
 app = typer.Typer(help="R2G-ETL: Relational to Graph Pipeline", pretty_exceptions_show_locals=False)
 source_app = typer.Typer(help="Manage data sources")
@@ -245,6 +246,15 @@ def visualize_mapping(
         raise typer.Exit(code=1)
 
 
+#: Printed by the transform commands when they leave out rows flagged deleted (P6.20).
+#: They write files, not ArangoDB, so they cannot remove what an earlier load wrote.
+SOFT_DELETED_NOTE = (
+    "rows flagged deleted at the source (soft_delete) left out. Loading these files "
+    "onto an existing copy does not remove documents loaded for those rows earlier; "
+    "r2g stream does."
+)
+
+
 @app.command("transform-edges")
 def transform_edges(
     schema_file: str = typer.Option(..., "--schema", "-s", help="Path to schema.json"),
@@ -269,6 +279,7 @@ def transform_edges(
                 f"No edge definitions with from_collection='{table_name}' in mapping config."
             )
 
+        soft_deletes = SoftDeletes(mapping)
         reader = DumpReader(dump_file, table=table_def)
         out_path = Path(output_file)
         transformers = [
@@ -305,13 +316,19 @@ def transform_edges(
             handle_map = {e.edge_collection: h for e, h in handles}
             counts: dict[str, int] = {e.edge_collection: 0 for e in matching}
             row_num = 0
+            flagged = 0
             for row in reader.read_rows():
+                row_num += 1
+                if soft_deletes.drops(table_name, row):
+                    flagged += 1
+                    if limit is not None and row_num >= limit:
+                        break
+                    continue
                 for edge_def, transformer in transformers:
                     doc = transformer.transform_row(row)
                     if doc is not None:
                         handle_map[edge_def.edge_collection].write(json.dumps(doc) + "\n")
                         counts[edge_def.edge_collection] += 1
-                row_num += 1
                 if limit is not None and row_num >= limit:
                     break
         finally:
@@ -323,6 +340,8 @@ def transform_edges(
                 f"[green]Wrote[/green] [bold]{counts[e.edge_collection]}[/bold] edges "
                 f"to [bold]{path}[/bold] ([cyan]{e.edge_collection}[/cyan])."
             )
+        if flagged:
+            console.print(f"[yellow]{flagged:,} {SOFT_DELETED_NOTE}[/yellow]")
     except Exception as e:
         log.exception("transform_edges_failed", table=table_name)
         console.print(f"[red]Edge transformation failed:[/red] {e}")
@@ -341,11 +360,14 @@ def transform_all(
     summary: list[tuple[str, str, int]] = []
     #: Rows a selected identity (#157) could not key, per collection: reported, not written.
     unkeyed: dict[str, list[str]] = {}
+    #: Rows left out per collection because they are flagged deleted (P6.20).
+    flagged: dict[str, int] = {}
 
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
         refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
+        soft_deletes = SoftDeletes(mapping)
         in_dir = Path(input_dir)
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -422,6 +444,9 @@ def transform_all(
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
+                        if soft_deletes.drops(table_name, row):
+                            flagged[target_coll] = flagged.get(target_coll, 0) + 1
+                            continue
                         try:
                             doc = transformer.transform_row(row)
                         except UnkeyableRowError as exc:  # a NULL identity (#157)
@@ -447,6 +472,9 @@ def transform_all(
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
+                        if soft_deletes.drops(edge.from_collection, row):
+                            flagged[edge.edge_collection] = flagged.get(edge.edge_collection, 0) + 1
+                            continue
                         edge_doc = et.transform_row(row)
                         if edge_doc is not None:
                             f_out.write(json.dumps(edge_doc) + "\n")
@@ -461,6 +489,9 @@ def transform_all(
         for name, kind, rows in summary:
             table.add_row(name, kind, str(rows))
         console.print(table)
+        if flagged:
+            counts = ", ".join(f"{name} {n:,}" for name, n in sorted(flagged.items()))
+            console.print(f"[yellow]{counts}: {SOFT_DELETED_NOTE}[/yellow]")
         if unkeyed:
             for coll, errors in unkeyed.items():
                 console.print(
@@ -1060,15 +1091,19 @@ def transform_nodes(
         col_mapping = None
         key_sep = "_"
         type_ovr: dict[str, str] = {}
+        soft_deletes = SoftDeletes(MappingConfig())
         if config_path:
             mapping = ConfigManager.load_config(config_path)
             # By source table when the mapping names the collection otherwise, so the
             # documents get the mapping's identity (#157) and renames, as in transform-all.
             from r2g.config import UnreachableEdgeError, key_field_issues
+            from r2g.soft_delete import soft_delete_issues
 
-            unapproved = key_field_issues(schema, mapping)
-            if unapproved:  # #157: an identity the table cannot be keyed by
+            # #157: an identity the table cannot be keyed by; P6.20: a flag it cannot read.
+            unapproved = key_field_issues(schema, mapping) + soft_delete_issues(schema, mapping)
+            if unapproved:
                 raise UnreachableEdgeError("; ".join(unapproved))
+            soft_deletes = SoftDeletes(mapping)
             col_mapping = mapping.collections.get(table_name) or next(
                 (cm for cm in mapping.collections.values()
                  if cm.source_table == table_name and cm.collection_type == "document"), None)
@@ -1086,9 +1121,13 @@ def transform_nodes(
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
         count = 0
+        flagged = 0
         skipped: list[str] = []
         with open(output_file, "w", encoding="utf-8") as f_out:
             for row in reader.read_rows():
+                if soft_deletes.drops(table_name, row):
+                    flagged += 1
+                    continue
                 try:
                     doc = transformer.transform_row(row)
                 except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
@@ -1102,6 +1141,8 @@ def transform_nodes(
                     break
 
         console.print(f"Successfully wrote {count} documents to [bold]{output_file}[/bold]")
+        if flagged:
+            console.print(f"[yellow]{flagged:,} {SOFT_DELETED_NOTE}[/yellow]")
         if skipped:
             console.print(
                 f"[red]{len(skipped)} row(s) not written:[/red] their identity holds a NULL, "
@@ -1475,6 +1516,12 @@ def stream(
             console.print(
                 f"[yellow]Skipped {len(skipped)} existing collection(s):[/yellow] "
                 + ", ".join(skipped)
+            )
+        soft_deleted = results.get("soft_deleted", {})
+        if soft_deleted:
+            console.print(
+                "Left out rows flagged deleted at the source: "
+                + ", ".join(f"{name} {n:,}" for name, n in sorted(soft_deleted.items()))
             )
 
         import_errors = results.get("errors", {})
@@ -2122,9 +2169,10 @@ def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake")
 def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None, changes=(),
 ) -> None:
-    """Drive the Snowflake stream listener for ``cdc-start --source``."""
+    """Drive the Snowflake stream listener for ``cdc-start --source``; the objects in
+    *changes* are read with a ``CHANGES`` query instead of a stream."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
 
     listener = SnowflakeStreamListener(
@@ -2132,19 +2180,23 @@ def _run_snowflake_cdc(
         source_schema=namespace, stream_schema=stream_schema,
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
-        r2rml=r2rml,
+        r2rml=r2rml, changes_objects=changes,
     )
     _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
+        reader = "CHANGES query" if t.changes else f"stream {t.stream_name}"
         console.print(
-            f"  {t.kind.lower()} {t.source_object} -> stream {t.stream_name} "
+            f"  {t.kind.lower()} {t.source_object} -> {reader} "
             f"[dim]({outcome.get(t.stream_name, '?')})[/dim]"
         )
+    streams = sum(1 for t in targets if not t.changes)
+    queried = len(targets) - streams
     console.print(
         f"[green]Snowflake CDC {'cycle' if once else 'listener'} starting[/green] "
-        f"({len(targets)} stream(s) in {listener.database}.{listener.stream_schema}"
+        f"({streams} stream(s) in {listener.database}.{listener.stream_schema}"
+        + (f", {queried} object(s) read with CHANGES" if queried else "")
         + ("" if once else f", poll={poll_interval}s") + ")"
     )
     if not once:
@@ -2200,7 +2252,7 @@ def _run_delta_cdc(
 #: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
 _NOT_FOR_DELTA = frozenset({
     "namespace", "stream_schema", "stream_prefix", "create_streams",
-    "slot_name", "plugin", "create_slot",
+    "slot_name", "plugin", "create_slot", "changes",
 })
 
 
@@ -2297,6 +2349,12 @@ def cdc_start(
     create_streams: bool = typer.Option(
         True, "--create-streams/--no-create-streams",
         help="Snowflake: create missing streams before reading",
+    ),
+    changes: list[str] = typer.Option(
+        [], "--changes",
+        help="Snowflake: read this mapped object with a CHANGES query from a stored "
+        "high-water mark instead of a stream, for a role that may not create streams; "
+        "its change tracking must be on. Repeat for each object",
     ),
     recover_streams: bool = typer.Option(
         True, "--recover-streams/--no-recover-streams",
@@ -2415,6 +2473,12 @@ def cdc_start(
                 "stream or replication slot."
             )
             raise typer.Exit(code=1)
+    if changes and not is_snowflake:
+        console.print(
+            "[red]--changes reads a Snowflake object with a CHANGES query;[/red] a "
+            "PostgreSQL source is read through its replication slot."
+        )
+        raise typer.Exit(code=1)
     if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
             "[red]last_write_wins needs a per-change position to compare, and "
@@ -2523,7 +2587,7 @@ def cdc_start(
                 stream_prefix=stream_prefix, create_streams=create_streams,
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
-                r2rml=r2rml_ref,
+                r2rml=r2rml_ref, changes=changes,
             )
             _print_cdc_session(handler, policy)
             writer.close()

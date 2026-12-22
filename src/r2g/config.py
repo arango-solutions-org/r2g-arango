@@ -407,6 +407,31 @@ def key_field_issues(schema: Schema, config: MappingConfig) -> list[str]:
     return out
 
 
+def insert_only_tables(config: MappingConfig) -> frozenset[str]:
+    """The source tables whose mappings are insert-only (P6.21): change capture carries
+    their inserts and ignores their updates and deletes."""
+    return frozenset(cm.source_table for cm in config.collections.values() if cm.insert_only)
+
+
+def insert_only_issues(schema: Schema, config: MappingConfig) -> list[str]:
+    """Insert-only settings change capture could not honour (P6.21): every mapping of one
+    table must agree, because one table has one change stream."""
+    out: list[str] = []
+    first: dict[str, tuple[str, bool]] = {}
+    for name, cm in config.collections.items():
+        if cm.source_table not in schema.tables:
+            continue
+        earlier = first.setdefault(cm.source_table, (name, cm.insert_only))
+        if earlier[1] != cm.insert_only:
+            def shown(flag: bool) -> str:
+                return "insert-only" if flag else "not insert-only"
+            out.append(
+                f"Collections '{earlier[0]}' and '{name}' map {cm.source_table} as "
+                f"{shown(earlier[1])} and {shown(cm.insert_only)}; every mapping of one "
+                "table must agree, because one table has one change stream")
+    return out
+
+
 class AmbiguousEdgeEndError(UnreachableEdgeError):
     """A relationship's end names a table the mapping maps to several collections and
     does not say which one it uses, or names a collection not mapped from it (#176)."""
@@ -507,8 +532,16 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     mapped as an edge collection builds ``_from`` and ``_to`` from its two foreign keys
     the same way, so each must reference its parent's loader key. No edge is resolved
     any other way yet, so such a mapping is refused rather than loaded.
+
+    It also carries the other mapping faults every load must refuse: selected identities
+    a load could not honour (:func:`key_field_issues`), soft-delete settings it could
+    not honour (:func:`r2g.soft_delete.soft_delete_issues`, P6.20) and insert-only
+    settings that disagree for one table (:func:`insert_only_issues`, P6.21).
     """
-    out: list[str] = key_field_issues(schema, config) + edge_end_problems(config)
+    from r2g.soft_delete import soft_delete_issues
+
+    out: list[str] = (key_field_issues(schema, config) + edge_end_problems(config)
+                      + soft_delete_issues(schema, config) + insert_only_issues(schema, config))
     selected = selected_keys(config)
     for edge in config.edges:
         target = schema.tables.get(edge.to_collection)
@@ -544,7 +577,9 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
 
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
-    document, and every selected identity a load could not honour (:func:`key_field_issues`).
+    document, every selected identity a load could not honour (:func:`key_field_issues`)
+    every soft-delete setting it could not honour (P6.20) and every insert-only setting
+    that disagrees for one table (P6.21).
     Every load path calls this; ``validate_config`` reports the same."""
     problems = unreachable_edges(schema, config)
     if problems:

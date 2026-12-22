@@ -1,7 +1,12 @@
 """Snowflake change capture through standard streams (PRD P6.16, issue #65).
 
 One standard stream per mapped Snowflake object (table, view or dynamic
-table) feeds the existing :class:`~r2g.cdc.handler.CDCHandler`. Each poll
+table) feeds the existing :class:`~r2g.cdc.handler.CDCHandler`. A table or
+view whose mapping is insert-only (P6.21) is read through an ``APPEND_ONLY``
+stream instead, which records inserts only. Snowflake refuses one on a
+dynamic table (091942, observed 2026-12-20), so an insert-only dynamic table
+keeps a standard stream and the handler ignores its updates and deletes.
+Either way, a resync of an insert-only object sweeps nothing. Each poll
 cycle, per stream:
 
 1. Read the server clock (and, for a dynamic table, its data timestamp)
@@ -32,6 +37,31 @@ handler as one UPDATE with both rows. Pairing by key rather than by
 update pairs carry ``ISUPDATE = FALSE``. With both rows in hand the handler
 drops an update whose mapped output is unchanged (``skip_noop_updates``),
 so an edit to a column no mapping uses writes nothing.
+
+Objects read with ``CHANGES``
+-----------------------------
+
+An object named with ``--changes`` (``changes_objects``) has no stream: a role
+that may not create one can still read it, given ``SELECT`` and the object's
+change tracking on, which only its owner can turn on. r2g never switches to
+this by itself (decided 2026-12-19); a privilege failure creating a stream
+suggests it. Each cycle reads ``CHANGES(INFORMATION => DEFAULT) AT(mark)
+END(now)`` (``APPEND_ONLY`` for an insert-only table or view), where ``now`` is
+the server clock read first and ``mark`` the previous cycle's ``now``, kept in
+the object's state document (:data:`CHANGES_FIELD`). Snowflake returns the
+difference between the object as of ``mark`` and as of ``now``, net of changes
+that cancel, with the same metadata columns as a stream: a commit at ``mark``
+is excluded and one at ``now`` included (observed 2026-12-20), so consecutive
+cycles neither repeat nor skip a change. Nothing advances in Snowflake; a cycle
+that fails to apply keeps its mark. A first cycle only records the mark, as a
+new stream begins when it is created.
+
+Snowflake keeps the changes only within the object's Time Travel retention,
+and none from before it was recreated (000707), nor for a time its change
+tracking was off (091930). Such a cycle is recovered as an unreadable stream
+is, except that there is no stream to recreate: the snapshot is read ``AT`` the
+new mark, so the next query starts exactly where the snapshot ends. Change
+tracking that is off now is refused instead, naming what the owner must run.
 
 Watermarks
 ----------
@@ -97,6 +127,7 @@ from r2g.cdc.polled_capture import (
     CycleLoop,
     CycleResult,
     FreshnessRecorder,
+    ResyncRows,
     StreamWatermark,
     apply_rows_as_inserts,
     iso_utc,
@@ -148,6 +179,18 @@ _METADATA_PREFIX = "METADATA$"
 #: dropped or recreated (``CREATE OR REPLACE``) under the stream.
 _ERR_STREAM_SOURCE_DROPPED = 91901
 
+#: A ``CHANGES`` query reaching back before the object's creation (it was recreated)
+#: or beyond its Time Travel retention: "Time travel data is not available for table
+#: …" (observed 2026-12-20).
+_ERR_TIME_TRAVEL_UNAVAILABLE = 707
+#: "Change tracking is not enabled or has been missing for the time range requested
+#: on table …": a ``CHANGES`` query on an object whose change tracking is off, or was
+#: off for part of the range (observed 2026-12-20).
+_ERR_CHANGE_TRACKING_MISSING = 91930
+#: SQLSTATE of an access-control error, such as a role that may not create a stream
+#: (003001, observed 2026-12-20).
+_SQLSTATE_INSUFFICIENT_PRIVILEGE = "42501"
+
 #: Wording that marks a failed read as an unreadable stream when the error
 #: carries no number r2g knows.
 _UNREADABLE_WORDING = ("stale", "cannot read from stream")
@@ -155,6 +198,15 @@ _UNREADABLE_WORDS = frozenset(word for phrase in _UNREADABLE_WORDING for word in
 
 #: A quoted span of an error message: Snowflake quotes the names it reports.
 _QUOTED_SPAN = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+#: A stream's ``mode`` in ``SHOW STREAMS``: a standard stream, or one that records
+#: inserts only (P6.21).
+MODE_DEFAULT = "DEFAULT"
+MODE_APPEND_ONLY = "APPEND_ONLY"
+
+#: The state-document field holding a ``CHANGES`` target's high-water mark: the
+#: server time its changes are applied through, which the next query starts at.
+CHANGES_FIELD = "changes_through"
 
 BASIS_SERVER_TIME = "server_time_before_read"
 BASIS_DT_DATA_TIMESTAMP = "dynamic_table_data_timestamp"
@@ -194,6 +246,34 @@ class StreamStaleError(SnowflakeStreamError):
         )
 
 
+class ChangesHistoryLostError(StreamStaleError):
+    """A ``CHANGES`` query can no longer read from its high-water mark.
+
+    Snowflake no longer holds the changes since it: they are beyond the object's
+    Time Travel retention, the object was recreated, or its change tracking was off
+    for part of the time. Like an unreadable stream, the changes since the last cycle
+    are lost, and the object is resynced from a snapshot.
+    """
+
+    def __init__(self, target: str, detail: str = "", *, not_recovered: str = "") -> None:
+        self.stream = target
+        self.detail = detail
+        self.not_recovered = not_recovered
+        SnowflakeStreamError.__init__(
+            self,
+            f"{target} can no longer be read from its high-water mark: Snowflake no "
+            "longer holds the changes since it (they are beyond the object's retention, "
+            "or it was recreated), so the changes since the last cycle are lost. "
+            + (
+                f"It is not recovered: {not_recovered} Reload the object's collections."
+                if not_recovered else
+                "Recovery resyncs the object from a snapshot; it is off with "
+                "--no-recover-streams."
+            )
+            + (f" Snowflake said: {detail}" if detail else "")
+        )
+
+
 class BatchNotAppliedError(SnowflakeStreamError, polled_capture.BatchNotAppliedError):
     """Some deltas of a stream's batch failed; the offset was not advanced."""
 
@@ -223,6 +303,14 @@ def stream_name_for(source_object: str, prefix: str = DEFAULT_STREAM_PREFIX) -> 
     return f"{prefix}{source_object}"
 
 
+def changes_name_for(database: str, schema: str, source_object: str) -> str:
+    """The name a ``CHANGES`` target is recorded under, where a stream's name would be.
+
+    Fully qualified, since no stream schema scopes it, and unlike any stream name.
+    """
+    return f"CHANGES({database}.{schema}.{source_object})"
+
+
 @dataclass(frozen=True)
 class StreamTarget:
     """One mapped Snowflake object and the stream r2g reads it through."""
@@ -230,6 +318,20 @@ class StreamTarget:
     source_object: str
     kind: str
     stream_name: str
+    #: Read through an ``APPEND_ONLY`` stream, which records inserts only: the object's
+    #: mapping is insert-only (P6.21) and it is not a dynamic table, on which Snowflake
+    #: refuses one (error 091942); there a standard stream is read and the handler
+    #: ignores the updates and deletes it reports.
+    append_only: bool = False
+    #: Read with a ``CHANGES`` query from a stored high-water mark instead of a stream
+    #: (named with ``--changes``); ``stream_name`` is then :func:`changes_name_for`'s.
+    changes: bool = False
+
+    @property
+    def mode(self) -> str:
+        """The stream's mode as ``SHOW STREAMS`` reports it, or a ``CHANGES`` query's
+        ``INFORMATION``: the same two words."""
+        return MODE_APPEND_ONLY if self.append_only else MODE_DEFAULT
 
 
 # ── Stream rows → change events ─────────────────────────────────────────────
@@ -318,6 +420,7 @@ class SnowflakeStreamListener:
         connect: Callable[..., Any] | None = None,
         recover_streams: bool = True,
         r2rml: R2RMLReference | None = None,
+        changes_objects: Iterable[str] = (),
     ) -> None:
         try:
             params = _parse_snowflake_url(connection_string)
@@ -348,6 +451,16 @@ class SnowflakeStreamListener:
             for cm in mapping.collections.values()
             if cm.source_table in schema.tables
         })
+        #: Objects read with a ``CHANGES`` query instead of a stream (``--changes``):
+        #: only those named, never chosen by r2g (decided 2026-12-19).
+        self.changes_objects = frozenset(changes_objects)
+        unknown = sorted(self.changes_objects - set(self.objects))
+        if unknown:
+            raise SnowflakeStreamError(
+                f"--changes names {', '.join(unknown)}, which "
+                f"{'is' if len(unknown) == 1 else 'are'} not mapped from this schema; "
+                f"the mapped objects are {', '.join(self.objects) or 'none'}."
+            )
         collections_by_object = {
             obj: handler.transformer.collections_for_table(obj) for obj in self.objects
         }
@@ -479,7 +592,17 @@ class SnowflakeStreamListener:
                 raise SnowflakeStreamError(
                     f"{obj} is a {table_type.lower()}; Snowflake streams cannot read it."
                 )
-            targets.append(StreamTarget(obj, kind, stream_name_for(obj, self.stream_prefix)))
+            changes = obj in self.changes_objects
+            targets.append(StreamTarget(
+                obj, kind,
+                changes_name_for(self.database, self.source_schema, obj) if changes
+                else stream_name_for(obj, self.stream_prefix),
+                # Snowflake refuses APPEND_ONLY on a dynamic table, as a stream (091942)
+                # and as a CHANGES query (091943).
+                append_only=(obj in self.handler.transformer.insert_only
+                             and kind != KIND_DYNAMIC_TABLE),
+                changes=changes,
+            ))
         return targets
 
     def _dynamic_table_info(self, obj: str) -> dict[str, Any]:
@@ -523,6 +646,10 @@ class SnowflakeStreamListener:
         existing = self.status()
         outcome: dict[str, str] = {}
         for t in targets:
+            if t.changes:
+                self._check_change_tracking(t)
+                outcome[t.stream_name] = "change tracking on"
+                continue
             row = existing.get(t.stream_name)
             if row is not None:
                 reads = str(row.get("table_name") or "")
@@ -532,6 +659,22 @@ class SnowflakeStreamListener:
                         f"Stream {t.stream_name} already exists but reads {reads}, "
                         f"not {expected}. Drop it or choose another --stream-prefix."
                     )
+                mode = str(row.get("mode") or MODE_DEFAULT).upper()
+                if mode != t.mode:
+                    # Replacing it would lose the changes since its offset; the
+                    # operator decides when that is acceptable (P6.21).
+                    if t.append_only:
+                        why = "its mapping is insert-only"
+                    elif t.kind == KIND_DYNAMIC_TABLE:
+                        why = "it is a dynamic table, which Snowflake reads through no other"
+                    else:
+                        why = "its mapping is not insert-only"
+                    raise SnowflakeStreamError(
+                        f"Stream {t.stream_name} is {mode}, but r2g reads "
+                        f"{t.source_object} through a {t.mode} stream: {why}. Drop it and "
+                        "run again to create one; changes made between the drop and the "
+                        "new stream are not read, so resync the copy if they matter."
+                    )
                 outcome[t.stream_name] = "exists"
                 continue
             if not create:
@@ -540,16 +683,142 @@ class SnowflakeStreamListener:
                 )
             self._create_stream(t)
             outcome[t.stream_name] = "created"
-            logger.info("snowflake_stream_created", stream=t.stream_name, kind=t.kind)
+            logger.info("snowflake_stream_created", stream=t.stream_name, kind=t.kind,
+                        mode=t.mode)
         return outcome
 
     def _create_stream(self, target: StreamTarget, *, replace: bool = False) -> None:
         verb = "CREATE OR REPLACE STREAM" if replace else "CREATE STREAM IF NOT EXISTS"
-        self._execute(
-            f"{verb} {self._stream_fqn(target.stream_name)} "
-            f"ON {target.kind} {self._source_fqn(target.source_object)} "
-            f"COMMENT = 'r2g change capture'"
+        append_only = " APPEND_ONLY = TRUE" if target.append_only else ""
+        try:
+            self._execute(
+                f"{verb} {self._stream_fqn(target.stream_name)} "
+                f"ON {target.kind} {self._source_fqn(target.source_object)}{append_only} "
+                f"COMMENT = 'r2g change capture'"
+            )
+        except Exception as err:
+            if getattr(err, "sqlstate", None) != _SQLSTATE_INSUFFICIENT_PRIVILEGE:
+                raise
+            # Suggested, never switched to: a CHANGES query needs the object's change
+            # tracking on, which only its owner can turn on (decided 2026-12-19).
+            raise SnowflakeStreamError(
+                f"This role may not create stream {target.stream_name} on "
+                f"{target.source_object}: {' '.join(str(err).split())} If it cannot be "
+                f"given CREATE STREAM in {self.database}.{self.stream_schema}, name the "
+                "object with "
+                f"--changes {target.source_object} to read it with a CHANGES query, "
+                "which needs SELECT on it and its change tracking on."
+            ) from err
+
+    # -- CHANGES targets ----------------------------------------------------
+
+    def _check_change_tracking(self, target: StreamTarget) -> None:
+        """Refuse *target* unless a ``CHANGES`` query can read it now.
+
+        The query itself is the test: for a view it also needs change tracking on
+        every table the view reads, which no ``SHOW`` command reports.
+        """
+        now = self._clock()
+        try:
+            self._execute(
+                f"SELECT 1 FROM {self._source_fqn(target.source_object)} "  # noqa: S608
+                f"CHANGES(INFORMATION => {target.mode}) "
+                "AT(TIMESTAMP => %s::TIMESTAMP_TZ) LIMIT 0",
+                (iso_utc(now),),
+            )
+        except Exception as err:
+            if getattr(err, "errno", None) != _ERR_CHANGE_TRACKING_MISSING:
+                raise
+            fqn = f"{self.database}.{self.source_schema}.{target.source_object}"
+            under = " and on every table it reads" if target.kind == KIND_VIEW else ""
+            raise SnowflakeStreamError(
+                f"Change tracking is not on for {fqn}{under}, so a CHANGES query cannot "
+                f"read it. Its owner can turn it on: ALTER {target.kind} {fqn} SET "
+                f"CHANGE_TRACKING = TRUE{under and ', and the same for each table'}. "
+                f"Snowflake said: {' '.join(str(err).split())}"
+            ) from err
+
+    def _raise_if_history_lost(self, target: StreamTarget, since: str, err: Exception) -> None:
+        """Re-raise a failed ``CHANGES`` read as :class:`ChangesHistoryLostError` when
+        Snowflake no longer holds the changes since *since*.
+
+        Change tracking turned off is not that: a resync would leave the next query
+        failing the same way, so it is refused with what the owner must do.
+        """
+        errno = getattr(err, "errno", None)
+        if errno == _ERR_CHANGE_TRACKING_MISSING:
+            self._check_change_tracking(target)  # raises while it is off
+        elif errno != _ERR_TIME_TRAVEL_UNAVAILABLE:
+            return
+        raise ChangesHistoryLostError(target.stream_name, f"since {since}: {err}") from err
+
+    def _consume_changes(self, target: StreamTarget) -> StreamWatermark:
+        """Apply *target*'s changes since its high-water mark; return its new watermark.
+
+        The query reads ``CHANGES AT(mark) END(now)``: the difference between the
+        object as of the mark and as of ``now``, a commit at the mark excluded and one
+        at ``now`` included (observed 2026-12-20), so consecutive cycles neither repeat
+        nor skip a change. ``now`` is the server clock read before the query, and is
+        the next mark. A first cycle only records the mark, as a new stream begins
+        when it is created. Nothing is advanced in Snowflake: a cycle whose changes
+        fail to apply keeps the old mark, and reads them again.
+        """
+        since = (self.recorder.state(target) or {}).get(CHANGES_FIELD)
+        now = self._clock()
+        through, basis = self._lower_bound(target, now)
+        mark = {CHANGES_FIELD: iso_utc(now)}
+        if not since:
+            logger.info(
+                "snowflake_changes_started", target=target.stream_name, since=mark[CHANGES_FIELD],
+            )
+            return StreamWatermark(through, basis, position=mark)
+
+        cur = self.connection.cursor()
+        try:
+            try:
+                cur.execute(
+                    f"SELECT * FROM {self._source_fqn(target.source_object)} "  # noqa: S608
+                    f"CHANGES(INFORMATION => {target.mode}) "
+                    "AT(TIMESTAMP => %s::TIMESTAMP_TZ) END(TIMESTAMP => %s::TIMESTAMP_TZ)",
+                    (since, mark[CHANGES_FIELD]),
+                )
+            except Exception as err:
+                self._raise_if_history_lost(target, since, err)
+                raise
+            rows = self._fetch_all(cur)
+        finally:
+            cur.close()
+
+        events = rows_to_events(
+            rows, target.source_object,
+            list(self.schema.tables[target.source_object].primary_key),
+            schema_name=self.source_schema,
         )
+        failed_before = self.handler.stats.deltas_failed
+        for event in events:
+            self.handler.handle_event(event)
+        failed = self.handler.stats.deltas_failed - failed_before
+        if failed:
+            raise BatchNotAppliedError(
+                f"{failed} change(s) to {target.source_object} failed to apply; its "
+                f"high-water mark stays at {since} and they will be read again."
+            )
+        logger.info(
+            "snowflake_changes_consumed", target=target.stream_name, rows=len(rows),
+            events=len(events), since=since, applied_through=iso_utc(through),
+        )
+        return StreamWatermark(
+            through, basis, events=len(events), rows_read=len(rows), position=mark,
+        )
+
+    def _fetch_all(self, cur: Any) -> list[dict[str, Any]]:
+        cols = [d[0] for d in (cur.description or [])]
+        rows: list[dict[str, Any]] = []
+        while True:
+            chunk = cur.fetchmany(self.fetch_size)
+            if not chunk:
+                return rows
+            rows.extend(dict(zip(cols, r)) for r in chunk)
 
     # -- one cycle ----------------------------------------------------------
 
@@ -561,11 +830,22 @@ class SnowflakeStreamListener:
         )
         self._sink_ready = True
 
-    def _lower_bound(self, target: StreamTarget) -> tuple[datetime, str]:
-        """A time no later than anything the next read of *target* contains."""
+    def _clock(self) -> datetime:
+        """The server's clock."""
         now = self._scalar("SELECT CURRENT_TIMESTAMP()")
         if not isinstance(now, datetime) or now.tzinfo is None:
             raise SnowflakeStreamError(f"CURRENT_TIMESTAMP() returned {now!r}, not a zoned time.")
+        return now
+
+    def _lower_bound(
+        self, target: StreamTarget, now: datetime | None = None,
+    ) -> tuple[datetime, str]:
+        """A time no later than anything the next read of *target* contains.
+
+        *now* is the server clock, read here unless the caller already has it.
+        """
+        if now is None:
+            now = self._clock()
         if target.kind == KIND_DYNAMIC_TABLE:
             # A dynamic table holds its sources as of its data timestamp, which
             # trails the clock by up to its target lag. Read before the stream,
@@ -603,7 +883,9 @@ class SnowflakeStreamListener:
         raise StreamStaleError(target.stream_name, str(err)) from err
 
     def consume(self, target: StreamTarget) -> StreamWatermark:
-        """Apply one stream's pending changes; return its new watermark."""
+        """Apply one target's pending changes; return its new watermark."""
+        if target.changes:
+            return self._consume_changes(target)
         through, basis = self._lower_bound(target)
         stream = self._stream_fqn(target.stream_name)
         try:
@@ -625,13 +907,7 @@ class SnowflakeStreamListener:
             except Exception as err:
                 self._raise_if_stale(target, err)
                 raise
-            cols = [d[0] for d in (cur.description or [])]
-            rows: list[dict[str, Any]] = []
-            while True:
-                chunk = cur.fetchmany(self.fetch_size)
-                if not chunk:
-                    break
-                rows.extend(dict(zip(cols, r)) for r in chunk)
+            rows = self._fetch_all(cur)
 
             events = rows_to_events(
                 rows, target.source_object, list(table_def.primary_key),
@@ -680,7 +956,7 @@ class SnowflakeStreamListener:
         """
         refusal = self._why_not_recoverable(target)
         if refusal:
-            raise StreamStaleError(target.stream_name, reason, not_recovered=refusal)
+            raise self._lost(target, reason, not_recovered=refusal)
         logger.warning(
             "snowflake_stream_recovering", stream=target.stream_name, reason=reason,
         )
@@ -690,12 +966,20 @@ class SnowflakeStreamListener:
         self._pending.add(target.stream_name)
 
         fresh = self._resolve([target.source_object])[0]
-        self._create_stream(fresh, replace=True)
+        at: datetime | None = None
+        if fresh.changes:
+            # No stream to recreate. The snapshot is read as of the new high-water
+            # mark (Time Travel), so the next CHANGES query starts exactly where it ends.
+            self._check_change_tracking(fresh)
+            at = self._clock()
+        else:
+            self._create_stream(fresh, replace=True)
         self.targets = [fresh if t.stream_name == fresh.stream_name else t for t in self.targets]
 
-        through, basis = self._lower_bound(fresh)
-        rows_read, written = self._resync(fresh)
-        swept, not_swept = self._sweep(fresh.source_object, written, rows_read)
+        through, basis = self._lower_bound(fresh, at)
+        read = self._resync(fresh, at=at)
+        rows_read = read.rows_read
+        swept, not_swept = self._sweep(fresh.source_object, read.written, read.rows_to_write)
 
         self._pending.discard(fresh.stream_name)
         logger.info(
@@ -706,23 +990,36 @@ class SnowflakeStreamListener:
         return StreamWatermark(
             through, basis, events=rows_read, rows_read=rows_read,
             resynced=True, swept=swept, not_swept=not_swept,
+            position={CHANGES_FIELD: iso_utc(at)} if at is not None else {},
         )
+
+    def _lost(self, target: StreamTarget, detail: str, *, not_recovered: str = "") -> StreamStaleError:
+        """The error for *target* reading nothing from where it stopped."""
+        cls = ChangesHistoryLostError if target.changes else StreamStaleError
+        return cls(target.stream_name, detail, not_recovered=not_recovered)
 
     def _why_not_recoverable(self, target: StreamTarget) -> str:
         """Why a resync of *target* would not bring the copy up to date ("" if it
         would); see :func:`~r2g.cdc.polled_capture.why_not_resyncable`."""
         return why_not_resyncable(self.handler, self.schema, target.source_object)
 
-    def _resync(self, target: StreamTarget) -> tuple[int, dict[str, set[str]]]:
-        """Apply every current row of *target* as an insert.
+    def _resync(self, target: StreamTarget, *, at: datetime | None = None) -> ResyncRows:
+        """Apply every current row of *target* as an insert, or every row as of *at*.
 
-        Returns the rows read and, per collection, the keys written.
+        Returns the rows read, those the mapping soft-deletes and, per collection,
+        the keys written.
         """
         obj = target.source_object
         failed_before = self.handler.stats.deltas_failed
         cur = self.connection.cursor()
         try:
-            cur.execute(f"SELECT * FROM {self._source_fqn(obj)}")  # noqa: S608
+            if at is None:
+                cur.execute(f"SELECT * FROM {self._source_fqn(obj)}")  # noqa: S608
+            else:
+                cur.execute(
+                    f"SELECT * FROM {self._source_fqn(obj)} "  # noqa: S608
+                    "AT(TIMESTAMP => %s::TIMESTAMP_TZ)", (iso_utc(at),),
+                )
             cols = [d[0] for d in (cur.description or [])]
 
             def rows() -> Iterator[dict[str, Any]]:
@@ -733,7 +1030,7 @@ class SnowflakeStreamListener:
                     for values in chunk:
                         yield dict(zip(cols, values))
 
-            rows_read, written = apply_rows_as_inserts(
+            read = apply_rows_as_inserts(
                 self.handler, obj, self.source_schema, rows(),
             )
         finally:
@@ -741,13 +1038,14 @@ class SnowflakeStreamListener:
         failed = self.handler.stats.deltas_failed - failed_before
         if failed:
             raise BatchNotAppliedError(
-                f"{failed} write(s) failed resyncing {obj} after recreating "
-                f"{target.stream_name}; the resync stays pending and runs again next cycle."
+                f"{failed} write(s) failed resyncing {obj}"
+                + ("" if target.changes else f" after recreating {target.stream_name}")
+                + "; the resync stays pending and runs again next cycle."
             )
-        return rows_read, written
+        return read
 
     def _sweep(
-        self, obj: str, written: dict[str, set[str]], rows_read: int,
+        self, obj: str, written: dict[str, set[str]], rows_to_write: int,
     ) -> tuple[int, list[str]]:
         """Delete what *obj* owns but its current rows no longer produce
         (:func:`~r2g.cdc.polled_capture.sweep_owned`), raising this module's errors.
@@ -757,7 +1055,7 @@ class SnowflakeStreamListener:
         """
         try:
             return sweep_owned(
-                self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
+                self.handler, obj, written, rows_to_write, not_swept_event=NOT_SWEPT_EVENT,
             )
         except polled_capture.BatchNotAppliedError as err:
             raise BatchNotAppliedError(str(err)) from None
@@ -799,9 +1097,7 @@ class SnowflakeStreamListener:
         assert self._pending is not None
         if target.stream_name in self._pending:
             if not self.recover_streams:
-                raise StreamStaleError(
-                    target.stream_name, "an earlier run left its resync unfinished",
-                )
+                raise self._lost(target, "an earlier run left its resync unfinished")
             return self.recover(target, "resuming an unfinished resync")
         try:
             return self.consume(target)

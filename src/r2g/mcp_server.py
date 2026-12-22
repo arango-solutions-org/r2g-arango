@@ -733,6 +733,7 @@ def start_load(
                 "total_errors": total_errors,
                 "elapsed_seconds": result.get("elapsed_seconds", 0),
                 "skipped": result.get("skipped", []),
+                "soft_deleted": result.get("soft_deleted", {}),
             }
         except Exception as e:
             mgr.complete_load(load_record.id, 0, 0, [], "failed")

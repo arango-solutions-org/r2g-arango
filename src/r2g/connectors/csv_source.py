@@ -35,7 +35,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 import polars as pl
 
-from r2g.input.dump_reader import DumpReader, text_overrides, wide_integer_columns
+from r2g.input.dump_reader import DumpReader, header_renames, text_overrides, wide_integer_columns
 from r2g.log import get_logger
 from r2g.naming import singularize
 from r2g.types import Column, Schema, Table
@@ -227,6 +227,12 @@ class CsvConnector:
                 # a header the column count itself is inferred from every
                 # row, so that file keeps the scan the load makes.
                 lazy = pl.scan_csv(str(path), schema=file_schema, **read_options)
+            # Every read above keeps Polars's names, which keep a header's
+            # doubled quotes; the table takes the real names (#216).
+            renames = header_renames(path, self.delimiter, self.has_header)
+            if renames:
+                lazy = lazy.rename(renames)
+                file_schema = pl.Schema({renames.get(n, n): t for n, t in file_schema.items()})
             pk = self._detect_primary_key(table_name, lazy, file_schema)
         except Exception as e:  # noqa: BLE001
             logger.error("csv_introspect_failed", path=str(path), error=str(e))
@@ -470,6 +476,11 @@ class CsvSession:
             infer_schema_length=0,
             null_values=list(self.null_values),
         )
+        # Written from Polars's names, a header's doubled quote would be
+        # doubled again (#216).
+        renames = header_renames(src, self.delimiter, self.has_header)
+        if renames:
+            lazy = lazy.rename(renames)
         lazy.sink_csv(str(out_path), separator=self.delimiter, include_header=self.has_header)
         return int(lazy.select(pl.len()).collect().item())
 

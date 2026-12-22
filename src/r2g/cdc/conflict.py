@@ -228,8 +228,9 @@ class ConflictResolver:
     ) -> bool:
         """Attempt a DELETE, resolving missing documents per policy.
 
-        DELETE with ignore_missing=True is already idempotent in the
-        writer, so conflicts here are rare.  This method exists for
+        The writer ignores a missing document, so a delete is already
+        idempotent and conflicts here are rare: deleting a row that is
+        already gone counts as applied.  This method exists for
         completeness and conflict logging.
         """
         writer.delete_document(collection, key)
@@ -262,8 +263,7 @@ class ConflictResolver:
         if key is None:
             return True
         try:
-            coll = writer.db.collection(collection)
-            existing = coll.get(key)
+            existing = writer.get_document(collection, key)
             if existing is None:
                 return True
             stored_lsn = existing.get("_r2g_lsn")
