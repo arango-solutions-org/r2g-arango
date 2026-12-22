@@ -112,6 +112,8 @@ EVENT_SCHEMA = "delta"
 
 _REMOVALS = frozenset({CHANGE_DELETE, CHANGE_PREIMAGE})
 _WRITES = frozenset({CHANGE_POSTIMAGE, CHANGE_INSERT})
+#: What an insert-only table does not carry (P6.21): every change but an insert.
+_NOT_INSERTS = _REMOVALS | {CHANGE_POSTIMAGE}
 
 
 class DeltaCaptureError(ChangeCaptureError):
@@ -183,7 +185,9 @@ def table_location(root: str, table: str) -> str:
     return f"{root.rstrip('/')}/{table}"
 
 
-def changes_to_events(changes: Iterable[DeltaChange], table: str) -> list[ChangeEvent]:
+def changes_to_events(
+    changes: Iterable[DeltaChange], table: str, *, insert_only: bool = False,
+) -> list[ChangeEvent]:
     """Turn one version's feed rows into events, removals before writes.
 
     ``delete`` and ``update_preimage`` become DELETE events on the old row;
@@ -191,10 +195,15 @@ def changes_to_events(changes: Iterable[DeltaChange], table: str) -> list[Change
     applies as upserts. A preimage is never paired with its postimage (the feed does
     not say which belongs to which), so an update that changes a row's key removes the
     old document, and one that keeps it rewrites it.
+
+    With *insert_only* (P6.21) only ``insert`` rows become events: the feed reports an
+    update as a preimage and a postimage, and an insert-only table carries no update.
     """
     removals: list[ChangeEvent] = []
     writes: list[ChangeEvent] = []
     for change in changes:
+        if insert_only and change.change_type in _NOT_INSERTS:
+            continue
         if change.change_type in _REMOVALS:
             removals.append(ChangeEvent(
                 operation=ChangeOperation.DELETE, schema_name=EVENT_SCHEMA,
@@ -477,7 +486,13 @@ class DeltaLakeListener:
                 self._save_cursor(target, version - 1, info)
                 saved = version - 1
             failed_before = self.handler.stats.deltas_failed
-            for event in changes_to_events(batch, obj):
+            insert_only = obj in self.handler.transformer.insert_only
+            if insert_only:
+                # One per update or delete, as the handler counts them: an update is a
+                # preimage and a postimage, so its preimage counts it.
+                self.handler.stats.insert_only_skipped += sum(
+                    1 for c in batch if c.change_type in _REMOVALS)
+            for event in changes_to_events(batch, obj, insert_only=insert_only):
                 self.handler.handle_event(event)
             events += len(batch)
             rows += len(batch)
@@ -537,7 +552,7 @@ class DeltaLakeListener:
 
         failed_before = self.handler.stats.deltas_failed
         try:
-            rows_read, written = apply_rows_as_inserts(
+            read = apply_rows_as_inserts(
                 self.handler, obj, EVENT_SCHEMA, self._snapshot_rows(target, info.version),
             )
         except DeltaReadError as err:
@@ -551,8 +566,10 @@ class DeltaLakeListener:
                 f"{failed} write(s) failed resyncing {obj} from version {info.version}; the "
                 "resync stays pending and runs again next cycle."
             )
+        rows_read = read.rows_read
         swept, not_swept = sweep_owned(
-            self.handler, obj, written, rows_read, not_swept_event=NOT_SWEPT_EVENT,
+            self.handler, obj, read.written, read.rows_to_write,
+            not_swept_event=NOT_SWEPT_EVENT,
         )
         self._save_cursor(target, info.version, info)
         logger.info(

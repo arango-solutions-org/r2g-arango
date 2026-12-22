@@ -18,6 +18,18 @@ from r2g.types import CollectionMapping, Column, FieldExpression, LpgLayout, Tab
 
 logger = get_logger(__name__)
 
+#: The text values a boolean column reads as true, compared lower-cased.
+TRUE_TEXT = frozenset({"true", "1", "t", "yes"})
+
+
+def coerce_boolean(value: Any) -> bool:
+    """A boolean column's value as a document stores it: text in :data:`TRUE_TEXT` is
+    true and other text false, anything else by its truth value. ``None`` is not
+    handled here; a document keeps it as null."""
+    if isinstance(value, str):
+        return value.lower() in TRUE_TEXT
+    return bool(value)
+
 
 class NodeTransformer:
     def __init__(
@@ -147,9 +159,7 @@ class NodeTransformer:
             return float(str(value).strip())
 
         if json_type == "boolean":
-            if isinstance(value, str):
-                return value.lower() in ("true", "1", "t", "yes")
-            return bool(value)
+            return coerce_boolean(value)
 
         if json_type == "object":
             if isinstance(value, str):
