@@ -18,6 +18,7 @@ from r2g.cdc.models import (
 )
 from r2g.keys import UnkeyableRowError, row_key
 from r2g.log import get_logger
+from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
@@ -62,6 +63,11 @@ class DeltaTransformer:
     On DELETE the transformer emits delete operations for the document in
     each collection and any edges that originated from the deleted row.
     On UPDATE edges are replaced to reflect new FK values.
+
+    A row the mapping soft-deletes (P6.20: its table's flag column is true and the
+    mapping's action is ``delete``) is carried as a DELETE whatever the operation, so
+    setting the flag deletes the document and its edges, and clearing it writes them
+    again as an update of a missing document does.
     """
 
     def __init__(
@@ -86,6 +92,13 @@ class DeltaTransformer:
             table: table_collections(config, table)
             for table in dict.fromkeys(cm.source_table for cm in config.collections.values())
         }
+        #: Rows deleted at the source by a flag rather than a DELETE (P6.20).
+        self.soft_deletes = SoftDeletes(config)
+        #: Tables whose rows never change once written (P6.21): the handler carries
+        #: their inserts only.
+        from r2g.config import insert_only_tables
+
+        self.insert_only: frozenset[str] = insert_only_tables(config)
         self._edges_by_source: dict[str, list[EdgeDefinition]] = {}
         for edge in config.edges:
             self._edges_by_source.setdefault(edge.from_collection, []).append(edge)
@@ -242,16 +255,14 @@ class DeltaTransformer:
         arango_op = _OP_MAP[event.operation]
 
         if event.is_delete:
-            old_row = event.old_row or {}
-            for cm in cms:
-                doc_key = self._document_key_from_row(table_name, old_row, cm)
-                if doc_key:
-                    deltas.append(ArangoDelta(
-                        operation=ArangoOperation.DELETE,
-                        collection=self._node_collection(cm),
-                        key=doc_key,
-                    ))
-            self._emit_edge_deletes(deltas, table_name, old_row)
+            self._emit_deletes(deltas, table_name, cms, event.old_row or {})
+        elif self.soft_deletes.drops(table_name, event.new_row):
+            # Deleted at the source (P6.20). Addressed by the new row, which is whole,
+            # and by the old row too when the source sent it whole, so an update that
+            # set the flag and changed the key or a foreign key leaves nothing behind.
+            for row in self._whole_rows(table_name, event):
+                self._emit_deletes(deltas, table_name, cms, row)
+            return _distinct(deltas)
         else:
             row = event.new_row or {}
             for cm in cms:
@@ -268,6 +279,33 @@ class DeltaTransformer:
             self._emit_edge_upserts(deltas, table_name, row, arango_op)
 
         return deltas
+
+    def _whole_rows(self, table_name: str, event: ChangeEvent) -> list[dict[str, Any]]:
+        """The event's new row, then its old row if that carries every column."""
+        rows = [event.new_row or {}]
+        table_def = self.schema.tables.get(table_name)
+        old = event.old_row
+        if old and table_def is not None and all(c.name in old for c in table_def.columns):
+            rows.append(old)
+        return rows
+
+    def _emit_deletes(
+        self,
+        deltas: list[ArangoDelta],
+        table_name: str,
+        cms: list[CollectionMapping],
+        row: dict[str, Any],
+    ) -> None:
+        """Deletes of the documents and outbound edges *row* addresses."""
+        for cm in cms:
+            doc_key = self._document_key_from_row(table_name, row, cm)
+            if doc_key:
+                deltas.append(ArangoDelta(
+                    operation=ArangoOperation.DELETE,
+                    collection=self._node_collection(cm),
+                    key=doc_key,
+                ))
+        self._emit_edge_deletes(deltas, table_name, row)
 
     def _emit_edge_upserts(
         self,
@@ -311,3 +349,15 @@ class DeltaTransformer:
                     is_edge=True,
                     key=edge_doc.get("_key"),
                 ))
+
+
+def _distinct(deltas: list[ArangoDelta]) -> list[ArangoDelta]:
+    """*deltas* without repeats, in order."""
+    seen: set[tuple[str, str, bool]] = set()
+    out = []
+    for d in deltas:
+        ident = (d.collection, d.effective_key, d.is_edge)
+        if ident not in seen:
+            seen.add(ident)
+            out.append(d)
+    return out

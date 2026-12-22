@@ -119,21 +119,21 @@ class TestApplyRowsAsInserts:
         handler = _handler(schema, mapping)
         rows = iter([{"ID": 1, "NAME": "a"}, {"ID": 2, "NAME": "b"}])
 
-        rows_read, written = apply_rows_as_inserts(handler, "ACCOUNT", "PUBLIC", rows)
+        read = apply_rows_as_inserts(handler, "ACCOUNT", "PUBLIC", rows)
 
-        assert (rows_read, written) == (2, {"Account": {"1", "2"}})
+        assert (read.rows_read, read.written, read.soft_deleted) == (2, {"Account": {"1", "2"}}, 0)
         keys = sorted(c.args[1]["_key"] for c in handler.writer.insert_document.call_args_list)
         assert keys == ["1", "2"]
 
     def test_no_rows_reads_nothing_and_writes_nothing(self, schema, mapping):
         handler = _handler(schema, mapping)
-        assert apply_rows_as_inserts(handler, "ACCOUNT", "PUBLIC", []) == (0, {})
+        assert apply_rows_as_inserts(handler, "ACCOUNT", "PUBLIC", []) == (0, {}, 0)
         handler.writer.insert_document.assert_not_called()
 
     def test_a_failed_write_is_counted_for_the_caller(self, schema, mapping):
         handler = _handler(schema, mapping)
         handler.writer.insert_document.side_effect = RuntimeError("arango down")
-        rows_read, written = apply_rows_as_inserts(handler, "ACCOUNT", "PUBLIC", [{"ID": 1}])
+        rows_read, written, _ = apply_rows_as_inserts(handler, "ACCOUNT", "PUBLIC", [{"ID": 1}])
         assert rows_read == 1
         assert handler.stats.deltas_failed == 1
         # The key is listed even though its write failed: a caller checks the

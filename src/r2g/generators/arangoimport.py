@@ -1535,7 +1535,8 @@ class CsvImportGenerator:
         mapping-level type override would be silently ignored: a masked or
         excluded column would load in clear, and a computed field would be
         missing. A selected identity (``key_fields``) would be keyed by the primary
-        key instead. Renames via ``field_mappings`` are reproduced with
+        key instead, and rows a soft delete leaves out (P6.20) would load.
+        Renames via ``field_mappings`` are reproduced with
         ``--translate``, and an identity expression that leaves a column as it
         is changes nothing, so neither is refused.
         """
@@ -1561,6 +1562,12 @@ class CsvImportGenerator:
                 # inside arangoimport, which turns a NULL into "" (#157).
                 features.append(
                     f"a selected identity ({', '.join(mapping.key_fields)}), not the primary key"
+                )
+            if mapping.soft_delete is not None and mapping.soft_delete.action == "delete":
+                # arangoimport loads every row of the CSV (P6.20).
+                features.append(
+                    f"rows flagged deleted by {mapping.soft_delete.column}, which a "
+                    "CSV-direct import cannot leave out"
                 )
             booleans = self._unloadable_boolean_columns(mapping)
             if booleans:

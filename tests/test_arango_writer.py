@@ -327,35 +327,92 @@ class TestSingleDocumentOps:
         assert result["_key"] == "1"
 
     @patch("r2g.connectors.arango_writer.ArangoClient")
-    def test_replace_document(self, mock_client_cls, writer):
-        mock_client = MagicMock()
-        mock_client_cls.return_value = mock_client
+    def test_replace_document_sends_the_key_in_a_bind_variable(self, mock_client_cls, writer):
+        # Not coll.replace: python-arango puts the key in the URL path, where a
+        # percent-escape in it is decoded by the server (r2g-arango#103).
         mock_db = MagicMock()
-        mock_client.db.return_value = mock_db
-        mock_coll = MagicMock()
-        mock_coll.replace.return_value = {"_key": "1", "_id": "users/1"}
-        mock_db.collection.return_value = mock_coll
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.return_value = iter([{"_key": "a%20b", "_id": "users/a%20b"}])
 
         writer.connect()
-        result = writer.replace_document("users", {"_key": "1", "name": "Bob"})
+        doc = {"_key": "a%20b", "name": "Bob"}
+        result = writer.replace_document("users", doc)
 
-        mock_coll.replace.assert_called_once()
-        assert result["_key"] == "1"
+        query = mock_db.aql.execute.call_args.args[0]
+        assert query.startswith("REPLACE @doc IN @@c ")
+        assert mock_db.aql.execute.call_args.kwargs["bind_vars"] == {"@c": "users", "doc": doc}
+        mock_db.collection.return_value.replace.assert_not_called()
+        assert result["_key"] == "a%20b"
 
     @patch("r2g.connectors.arango_writer.ArangoClient")
-    def test_delete_document(self, mock_client_cls, writer):
-        mock_client = MagicMock()
-        mock_client_cls.return_value = mock_client
+    def test_replace_document_raises_when_the_key_is_missing(self, mock_client_cls, writer):
         mock_db = MagicMock()
-        mock_client.db.return_value = mock_db
-        mock_coll = MagicMock()
-        mock_db.collection.return_value = mock_coll
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.side_effect = RuntimeError("[ERR 1202] document not found")
 
         writer.connect()
-        result = writer.delete_document("users", "1")
+        with pytest.raises(RuntimeError, match="1202"):
+            writer.replace_document("users", {"_key": "gone"})
+        assert mock_db.aql.execute.call_count == 1
 
-        mock_coll.delete.assert_called_once_with("1", ignore_missing=True)
-        assert result is True
+    @patch("r2g.connectors.arango_writer.ArangoClient")
+    def test_delete_document_reports_a_deletion(self, mock_client_cls, writer):
+        mock_db = MagicMock()
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.return_value = iter(["a%20b"])
+
+        writer.connect()
+        assert writer.delete_document("users", "a%20b") is True
+        query = mock_db.aql.execute.call_args.args[0]
+        assert "REMOVE k IN @@c" in query
+        assert mock_db.aql.execute.call_args.kwargs["bind_vars"] == {
+            "@c": "users", "keys": ["a%20b"],
+        }
+        mock_db.collection.return_value.delete.assert_not_called()
+
+    @patch("r2g.connectors.arango_writer.ArangoClient")
+    def test_delete_document_reports_when_nothing_was_deleted(self, mock_client_cls, writer):
+        # It used to return True whatever happened (r2g-arango#103).
+        mock_db = MagicMock()
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.return_value = iter([])
+
+        writer.connect()
+        assert writer.delete_document("users", "missing") is False
+
+    @patch("r2g.connectors.arango_writer.ArangoClient")
+    def test_get_document_reads_by_key_through_a_bind_variable(self, mock_client_cls, writer):
+        mock_db = MagicMock()
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.return_value = iter([{"_key": "a%20b", "v": 1}])
+
+        writer.connect()
+        assert writer.get_document("users", "a%20b") == {"_key": "a%20b", "v": 1}
+        assert mock_db.aql.execute.call_args.kwargs["bind_vars"] == {
+            "@c": "users", "key": "a%20b",
+        }
+        mock_db.collection.return_value.get.assert_not_called()
+
+    @patch("r2g.connectors.arango_writer.ArangoClient")
+    def test_get_document_returns_none_for_a_missing_key(self, mock_client_cls, writer):
+        mock_db = MagicMock()
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.return_value = iter([])
+
+        writer.connect()
+        assert writer.get_document("users", "missing") is None
+
+    @patch("r2g.connectors.arango_writer.time.sleep")
+    @patch("r2g.connectors.arango_writer.ArangoClient")
+    def test_by_key_operations_retry_transient_errors(self, mock_client_cls, mock_sleep, writer):
+        mock_db = MagicMock()
+        mock_client_cls.return_value.db.return_value = mock_db
+        mock_db.aql.execute.side_effect = [ConnectionError("blip"), iter([{"_key": "1"}])]
+
+        writer.connect()
+        assert writer.replace_document("users", {"_key": "1"})["_key"] == "1"
+        assert mock_db.aql.execute.call_count == 2
+        mock_sleep.assert_called_once_with(1)
 
     @patch("r2g.connectors.arango_writer.ArangoClient")
     def test_apply_delta_insert(self, mock_client_cls, writer):
@@ -397,8 +454,10 @@ class TestSingleDocumentOps:
             collection="users",
             key="42",
         )
+        mock_db.aql.execute.return_value = iter(["42"])
         writer.apply_delta(delta)
-        mock_coll.delete.assert_called_once_with("42", ignore_missing=True)
+        assert mock_db.aql.execute.call_args.kwargs["bind_vars"]["keys"] == ["42"]
+        mock_coll.delete.assert_not_called()
 
 
 class TestClose:

@@ -22,6 +22,71 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request; it now configures logging itself unless the process already has. The JSON log was not
   affected.
 
+## [0.21.1] — 2026-12-22
+
+### Fixed
+
+- **A CSV header with a doubled quote names the column as the file means it (PRD P6.4, #216).** A
+  quoted header field writes a `"` as `""`. Polars undoes that in values but not in column names, so
+  r2g read the column `odd "name"` as `odd ""name""`: in the CSV source's schema and rows, in the
+  reader a database export's dump goes through, and in the value sampler. For a database dump the
+  column's declared text type then did not apply, so `007` loaded as `7`, and the document field
+  did not match the schema. A CSV-direct `--translate` or `--datatype` naming the column matched
+  nothing and was ignored without a warning, because arangoimport reads the header correctly; and a
+  rewritten dump (`r2g source dump` with null markers) doubled the quotes again. Every read now
+  reads under Polars's names, so `schema_overrides` keeps working, and renames to the header's. The
+  value sampler asks RSA for Polars's names, so it works with RSA releases before and after
+  relational-schema-analyzer#133. An unquoted `a""b` keeps both quotes, as CSV says.
+
+## [0.21.0] — 2026-12-22
+
+### Added
+
+- **Soft deletes from a source flag column (PRD P6.20, issue #65).** A collection's mapping can
+  name a boolean column that marks a row deleted at the source (`soft_delete: {column, action}`).
+  With `action: delete` (the default), a flagged row has no document and no edges in the copy:
+  `r2g stream`, Studio Load, MCP loads and selective reloads leave it out and remove what an
+  earlier load wrote for it, so an incremental load ends as a fresh one would; change capture from
+  every source deletes the document and its edges when the flag is set and writes them again when
+  it is cleared, and a resync does the same; the `transform-*` commands leave flagged rows out of
+  their files. With `action: keep` the document stays and carries the flag. `generate-csv-import`
+  refuses a table set to `delete`, since its loaders load every row. A mapping whose flag is
+  missing or not boolean, whose collections of one table disagree, or that keeps the flag without
+  writing it, is refused by every load, `cdc-start` and `kafka-start`. The Studio keeps the setting when it
+  saves a mapping, but does not edit it yet.
+- **Insert-only tables (PRD P6.21, issue #65).** A collection's mapping can say its table only
+  grows (`insert_only: true`). Change capture from every source (`cdc-start` from PostgreSQL,
+  Snowflake and Delta Lake, and `kafka-start`) then carries the table's inserts and ignores its
+  updates and deletes, counting them as `insert_only_skipped`. Snowflake reads an insert-only table
+  or view through an `APPEND_ONLY` stream; a dynamic table, on which Snowflake refuses one, keeps a
+  standard stream. An existing stream of the other mode is refused, naming it, rather than read. A
+  resync of an insert-only object deletes nothing, and reports each collection unswept with the
+  reason. Collections of one table that disagree are refused by every load, `cdc-start` and
+  `kafka-start`. The Studio keeps the setting when it saves a mapping, but does not edit it yet.
+- **Snowflake objects read without a stream (PRD P6.22, issue #65).** `cdc-start --changes OBJECT`
+  (repeatable) reads a mapped Snowflake object with a `CHANGES` query, for a role that may not create
+  streams. Each cycle reads from a high-water mark kept in `_r2g_cdc_streams` up to the Snowflake
+  clock, so consecutive cycles neither repeat nor skip a change. A first cycle only records the mark.
+  An object whose change tracking is off is refused with the command its owner must run. A mark
+  beyond the object's retention, or from before it was recreated, is recovered by a resync read as of
+  the new mark. r2g never switches to this by itself; a privilege failure creating a stream names
+  the option.
+
+### Fixed
+
+- **Change capture now updates and deletes documents whose key holds a percent-escape (PRD P6.16,
+  issue #103).** r2g writes a space, `/`, `%` or any non-ASCII character in a key value as a
+  percent-escape (a timestamp primary key `2022-01-24 21:40:19+00` becomes
+  `2022-01-24%2021:40:19+00`). python-arango puts a key into the URL path unescaped and the server
+  decodes it there, so an update to such a row failed with "document not found" and a delete
+  removed nothing, from every change-capture source. Under `source_wins` the failed update was then
+  retried as an insert and failed again; `last_write_wins` and `log_and_skip` skipped it as missing,
+  and `last_write_wins` never found the stored version it compares against. As a workaround for
+  that upstream behaviour (python-arango#100, arangodb/arangodb#5885), replace, delete and the
+  `last_write_wins` read now send the key in an AQL bind variable. Bulk and streaming loads were not
+  affected. `ArangoWriter.delete_document` also returned `True` whether or not it deleted anything;
+  it now returns `False` when no document had that key.
+
 ## [0.20.1] — 2026-12-18
 
 ### Fixed
@@ -2086,7 +2151,9 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...HEAD
+[0.21.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.0...v0.21.1
+[0.21.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...v0.21.0
 [0.20.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...v0.20.0
 [0.19.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.1...v0.19.2
