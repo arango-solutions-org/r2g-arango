@@ -62,6 +62,7 @@ from relational_schema_analyzer.fk_inference import SQLServerValueSampler as _Rs
 from relational_schema_analyzer.fk_inference import infer_foreign_keys as _rsa_infer_foreign_keys
 from relational_schema_analyzer.overlay import OVERLAY_CONSTRAINT_PREFIX as OVERLAY_CONSTRAINT_PREFIX
 
+from r2g.env_refs import EnvRefError, expand_env_vars
 from r2g.log import get_logger
 from r2g.naming import edge_collection_name as _edge_name
 from r2g.types import EdgeDefinition, ForeignKey, Schema
@@ -449,7 +450,6 @@ def create_value_sampler(
     whether to log-and-continue.
     """
     from r2g.connectors.base import (
-        expand_env_vars,
         is_mysql,
         is_postgresql,
         is_sqlserver,
@@ -493,12 +493,16 @@ def source_value_sampler(source: Any, pg_schema: str, limit: int):
             source_params=source.source_params,
             limit=limit,
         )
+    except EnvRefError:  # names a variable, never a value
+        raise
     except Exception as err:
         # Building a sampler parses the connection string, and a parser repeats what it
         # cannot read; the caller logs the message.
         from r2g.security import redact, secrets_in
 
-        raise RuntimeError(redact(str(err), secrets_in(source.connection_string))) from None
+        raise RuntimeError(redact(str(err), secrets_in(
+            source.connection_string, expand_env_vars(source.connection_string)
+        ))) from None
 
 
 @contextmanager

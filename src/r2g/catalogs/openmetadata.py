@@ -12,8 +12,8 @@ database / schema / topic into a connectable :class:`~r2g.catalogs.base.Resolved
 
 Credentials are intentionally NOT read from the catalog (OpenMetadata encrypts
 them on read). ``resolve_source`` emits ``$R2G_DB_USER`` / ``$R2G_DB_PASSWORD``
-placeholders that r2g resolves from the environment / ``r2g secrets`` at connect
-time.
+placeholders that r2g resolves from the environment at connect time, once both are
+listed in ``R2G_ENV_REFS``.
 """
 
 from __future__ import annotations
@@ -375,7 +375,7 @@ class OpenMetadataProvider:
             database = asset.name
         notes = (
             "Credentials are not read from the catalog; set $R2G_DB_USER / "
-            "$R2G_DB_PASSWORD (or edit the connection string / use r2g secrets)."
+            "$R2G_DB_PASSWORD and list both in R2G_ENV_REFS (or edit the connection string)."
         )
         complete, capture_error = True, None
         try:

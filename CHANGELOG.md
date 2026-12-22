@@ -9,6 +9,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Breaking: `$VAR` in a connection string or catalog token is read only if you list it.** r2g
+  filled in any variable of its own environment that a source's connection string, a CSV path or a
+  catalog's token named. A Studio or MCP caller who could add one could read a variable back from
+  the connection error (`$R2G_SECRET_KEY`, which decrypts the catalog) or have r2g send it to a
+  host they chose. Set `R2G_ENV_REFS` to the names in use, comma-separated (`PG_CONN,SNOWFLAKE_*`);
+  a variable that is set but not listed is refused with an error that names it and the setting.
+  `R2G_SECRET_KEY` and `R2G_API_TOKEN` are refused even when listed. A `$` in a literal password
+  still works when it names no variable that is set. A filled-in value is masked in the errors of
+  the connection it was used for, wherever in the string it stood. Applies to the CLI, the Studio,
+  the MCP server and `cdc-start --source`; an API key given to the ontology suggester is unchanged.
 - **Logged errors no longer print the values of local variables.** With the default console log
   (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
   frame's local variables, so a failing command printed its `password` argument, a source DSN or

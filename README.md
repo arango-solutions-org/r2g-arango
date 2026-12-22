@@ -352,7 +352,9 @@ use `SNOWFLAKE_JWT`; missing/unreadable key files fail before the driver is
 called, and credentials are scrubbed from API errors. The private key must exist
 on the machine or container running r2g at the path resolved from
 `SNOWFLAKE_PRIVATE_KEY_FILE`; an environment reference does not upload or copy
-the key.
+the key. r2g fills in a `$VAR` only when `R2G_ENV_REFS` lists it, so set
+`R2G_ENV_REFS='SNOWFLAKE_*'` for these URLs (see
+[environment references](#environment-references)).
 
 A snapshot lists base tables only (dynamic tables included). Add
 `&include_views=true` to also list the schema's views and materialized views,
@@ -365,6 +367,7 @@ Install the connector, register the source, and capture its schema:
 
 ```bash
 pip install 'r2g-arango[snowflake,ui]'
+export R2G_ENV_REFS='SNOWFLAKE_*'
 r2g source add \
   --name customer360 \
   --type snowflake \
@@ -750,7 +753,8 @@ The load API also accepts `emit_governance` / `tier_layout` to drop the artifact
 Connect to an external enterprise data catalog (OpenMetadata today) and use it
 to discover and import migration sources ("discover-then-connect"). Credentials
 are **not** read from the catalog — imported sources use `$ENV_VAR` placeholders
-you resolve at connect time.
+you resolve at connect time, after listing them in
+[`R2G_ENV_REFS`](#environment-references) (`R2G_DB_USER,R2G_DB_PASSWORD`).
 
 | Command | Description |
 |---|---|
@@ -1195,8 +1199,24 @@ environment variables (see [.env.example](https://github.com/arango-solutions-or
 | `R2G_API_TOKEN` | Require `Authorization: Bearer <token>` on the UI API and the MCP SSE transport. A token is auto-generated and printed when binding to a non-loopback address. |
 | `R2G_CORS_ORIGINS` | Comma-separated allow-list of CORS origins for the UI (default: same-origin only). |
 | `R2G_CATALOG_DIR` | Directory holding the catalog (`catalog.json`), its `secret.key` and the dead-letter queue (default: `~/.r2g`). |
+| `R2G_ENV_REFS` | Variables a stored connection string or catalog token may name as `$VAR`, comma-separated (`PG_CONN,SNOWFLAKE_*`). Default: none. See [environment references](#environment-references). |
 | `R2G_CSV_BASE_DIR` | Confine CSV sources to a trusted directory tree; paths outside it (including via symlinks/`..`) are rejected. |
 | `R2G_SECRET_KEY` | Fernet key for encrypting catalog credentials at rest (else `secret.key` in the catalog directory). |
+
+#### Environment references
+
+A source's connection string (or CSV path) and a catalog's token can name an environment
+variable instead of holding the secret: `$PG_CONN`, or `postgresql://$DB_USER:$DB_PASSWORD@host/db`.
+r2g reads only the variables you list where it runs:
+
+```bash
+export R2G_ENV_REFS='PG_CONN,DB_USER,DB_PASSWORD,SNOWFLAKE_*'
+```
+
+`PREFIX_*` lists every name with that prefix. A variable that is set but not listed is refused, and
+the error names it. `R2G_SECRET_KEY` and `R2G_API_TOKEN` are never read this way. List only what
+your sources use: anyone who can add a source or catalog can have r2g send a listed value to a host
+they choose. The values are masked in connection errors.
 
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
 token; only the network-exposed SSE transport is gated.

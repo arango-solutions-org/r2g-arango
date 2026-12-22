@@ -35,6 +35,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 import polars as pl
 
+from r2g.env_refs import shown
 from r2g.input.dump_reader import DumpReader, header_renames, text_overrides, wide_integer_columns
 from r2g.log import get_logger
 from r2g.naming import singularize
@@ -68,7 +69,7 @@ def resolve_source_directory(connection_string: str) -> Path:
     target_resolved = directory.resolve()
     if target_resolved != base_resolved and base_resolved not in target_resolved.parents:
         raise CsvSourceError(
-            f"CSV source directory '{target_resolved}' is outside the allowed "
+            f"CSV source directory '{shown(connection_string, target_resolved)}' is outside the allowed "
             f"base directory '{base_resolved}' (set by {CSV_BASE_DIR_ENV})."
         )
     return directory
@@ -165,14 +166,14 @@ class CsvConnector:
 
     def _table_files(self) -> dict[str, Path]:
         if not self.directory.is_dir():
-            raise RuntimeError(f"CSV source directory not found: {self.directory}")
+            raise RuntimeError(f"CSV source directory not found: {shown(self.connection_string, self.directory)}")
         files: dict[str, Path] = {}
         for path in sorted(self.directory.iterdir()):
             if path.is_file() and path.suffix.lower() in CSV_EXTENSIONS:
                 files[path.stem] = path
         if not files:
             raise RuntimeError(
-                f"No CSV/TSV files found in {self.directory} "
+                f"No CSV/TSV files found in {shown(self.connection_string, self.directory)} "
                 f"(looked for {', '.join(CSV_EXTENSIONS)})"
             )
         return files
@@ -412,7 +413,10 @@ class CsvSession:
     def _resolve(self, table: str) -> Path:
         path = resolve_csv_table_path(self.directory, table)
         if path is None:
-            raise RuntimeError(f"No CSV file for table '{table}' in {self.directory}")
+            raise RuntimeError(
+                f"No CSV file for table '{table}' in "
+                f"{shown(self.connection_string, self.directory)}"
+            )
         return path
 
     def _reader(self, table: str) -> DumpReader:

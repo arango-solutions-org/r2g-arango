@@ -468,6 +468,7 @@ class TestCatalogBrowse:
         import r2g.mcp_server as m
 
         monkeypatch.setenv("R2G_CATALOG_TOKEN", "tok-from-env")
+        monkeypatch.setenv("R2G_ENV_REFS", "R2G_CATALOG_TOKEN")
         catalog.add_catalog("corp", "openmetadata", "http://localhost:8585", token=stored)
         with patch("r2g.catalogs.base.create_catalog_provider") as create:
             m._build_catalog_provider(catalog, "corp")

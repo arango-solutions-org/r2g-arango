@@ -81,7 +81,8 @@ def _jailed_save_path(catalog_root: Path, save_path: str) -> Path:
     return target
 
 
-from r2g.security import redact_project_dump, resolve_env_ref  # noqa: E402
+from r2g.env_refs import resolve_token  # noqa: E402
+from r2g.security import redact_project_dump  # noqa: E402
 from r2g.security import redact_source_dump as _redact_source  # noqa: E402
 from r2g.security import redact_target_dump as _redact_target  # noqa: E402
 
@@ -252,7 +253,7 @@ def _build_catalog_provider(mgr: Any, name: str) -> Any:
     cfg = mgr.get_catalog(name)
     if cfg is None:
         raise ValueError(f"Catalog '{name}' not found. Register it with add_catalog.")
-    token = resolve_env_ref(cfg.token) if cfg.token else None
+    token = resolve_token(cfg.token) if cfg.token else None
     return create_catalog_provider(
         cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
     )

@@ -74,6 +74,10 @@ class TestNormalization:
 
 
 class TestExpandEnvVars:
+    @pytest.fixture(autouse=True)
+    def _listed(self, monkeypatch):
+        monkeypatch.setenv("R2G_ENV_REFS", "DB_USER,DB_PASSWORD,PG_CONN")
+
     def test_inline_vars_expanded(self, monkeypatch):
         monkeypatch.setenv("DB_USER", "alice")
         monkeypatch.setenv("DB_PASSWORD", "s3cret")

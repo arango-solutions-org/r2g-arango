@@ -41,6 +41,7 @@ from r2g.catalog import (
 )
 from r2g.config import ConfigManager, validate_config
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.env_refs import EnvRefError, resolve_token
 from r2g.generators.arangoimport import (
     ArangoImportGenerator,
     CsvImportGenerator,
@@ -2869,7 +2870,10 @@ def create_app(
         cfg = catalog.get_catalog(name)
         if cfg is None:
             raise HTTPException(status_code=404, detail=f"Catalog '{name}' not found")
-        token = resolve_env_ref(cfg.token) if cfg.token else None
+        try:
+            token = resolve_token(cfg.token) if cfg.token else None
+        except EnvRefError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         return create_catalog_provider(
             cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
         )

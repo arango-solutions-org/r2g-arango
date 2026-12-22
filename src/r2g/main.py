@@ -2447,10 +2447,14 @@ def cdc_start(
             raise typer.Exit(code=1)
         _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
-        from r2g.connectors.base import expand_env_vars
+        from r2g.env_refs import EnvRefError, expand_env_vars
 
-        # As loading reads the same catalog entry: $VAR / ${VAR} from the environment.
-        source_conn = expand_env_vars(source.connection_string)
+        # As loading reads the same catalog entry: the $VAR / ${VAR} R2G_ENV_REFS lists.
+        try:
+            source_conn = expand_env_vars(source.connection_string)
+        except EnvRefError as err:
+            console.print(f"[red]{err}[/red]")
+            raise typer.Exit(code=1)
         if source_type not in ("postgresql", "snowflake", "delta"):
             console.print(
                 f"[red]cdc-start reads changes from PostgreSQL, Snowflake or Delta Lake; "
@@ -4161,13 +4165,17 @@ def source_analyze_denorm(
 def _get_catalog_provider(mgr, name: str):
     """Build a live catalog provider from a registered catalog config, or exit."""
     from r2g.catalogs.base import create_catalog_provider
-    from r2g.security import resolve_env_ref
+    from r2g.env_refs import EnvRefError, resolve_token
 
     cfg = mgr.get_catalog(name)
     if cfg is None:
         console.print(f"[red]Catalog '{name}' not found.[/red] Register it with `r2g catalog add`.")
         raise typer.Exit(code=1)
-    token = resolve_env_ref(cfg.token) if cfg.token else None
+    try:
+        token = resolve_token(cfg.token) if cfg.token else None
+    except EnvRefError as err:
+        console.print(f"[red]{err}[/red]")
+        raise typer.Exit(code=1)
     return create_catalog_provider(
         cfg.provider_type,
         cfg.endpoint,

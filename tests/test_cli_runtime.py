@@ -855,6 +855,7 @@ class TestCdcStartFromCatalogSource:
         # As loading reads the same catalog entry (review 1 of #192, item 3).
         monkeypatch.setenv("LAKE_ROOT", "/data/lake")
         monkeypatch.setenv("SF_PASSWORD", "pw2")
+        monkeypatch.setenv("R2G_ENV_REFS", "LAKE_ROOT,SF_PASSWORD")
         conn = {"dl": "${LAKE_ROOT}/crm", "sf": "snowflake://svc:$SF_PASSWORD@acct/CRM/CORE"}
         catalog.update_source(source, connection_string=conn[source])
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \

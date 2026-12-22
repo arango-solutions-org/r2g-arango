@@ -326,10 +326,15 @@ def secrets_in(*sources: Any) -> list[str]:
 
     # relational-schema-analyzer's reading is quadratic in a long run of word characters;
     # a string past the cap is displayed as ``***``, so every word of it is masked below.
+    from r2g.env_refs import ExpandedString
+
     found: set[str] = set(rsa_secrets_in(
         *(s for s in sources if not (isinstance(s, str) and len(s) > MAX_PARSED_DSN))
     ))
     for source in sources:
+        if isinstance(source, ExpandedString):  # whatever part of the string they fill
+            for value in source.values:
+                found |= {value, unquote(value)}
         if isinstance(source, str) and source:
             if len(source) <= MAX_PARSED_DSN:
                 found |= _more_secrets_in(source)
@@ -395,12 +400,12 @@ def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> R
 
 
 def resolve_env_ref(value: str) -> str:
-    """Resolve a ``$ENV_VAR`` reference to its environment value (else unchanged).
+    """Resolve a ``$ENV_VAR`` LLM API key to its environment value (else unchanged).
 
-    A leading ``$`` means "read this from the environment" (the convention source
-    connection strings use), so a catalog token or an API key can stay out of the
-    catalog, request logs and persisted state. A plain value, or a reference to an
-    unset variable, is returned as written.
+    Only for a name the operator typed (``--api-key``) or that the caller has checked
+    (the Studio's ``_LLM_KEY_VARS``): it reads any variable. A stored catalog token goes
+    through :func:`r2g.env_refs.resolve_token`. A plain value, or a reference to an unset
+    variable, is returned as written.
     """
     if value and value.startswith("$"):
         return os.environ.get(value[1:], value)

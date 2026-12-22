@@ -1896,6 +1896,7 @@ class TestCatalogEndpoints:
     ])
     def test_browse_resolves_an_env_reference_token(self, client, monkeypatch, stored, sent):
         monkeypatch.setenv("R2G_CATALOG_TOKEN", "tok-from-env")
+        monkeypatch.setenv("R2G_ENV_REFS", "R2G_CATALOG_TOKEN")
         client.post("/api/catalogs", json={
             "name": "corp", "provider_type": "openmetadata",
             "endpoint": "http://h:8585", "token": stored,
