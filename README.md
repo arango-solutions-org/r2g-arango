@@ -1226,6 +1226,10 @@ without a password names, so r2g withholds it unless `R2G_ENV_REFS` lists `PGPAS
 says so. The password file (`~/.pgpass`, `PGPASSFILE`) works as before: its entries are for one host
 each. While `PGPASSWORD` is withheld, so is a password in a `pg_service.conf` service.
 
+A PostgreSQL string without a password that names both a service (`service=prod`) and a server
+(`host`, `hostaddr` or `port`) is refused, since the service's password would go to that server.
+A service set with `PGSERVICE` gives no password to a string that names its own server.
+
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
 token; only the network-exposed SSE transport is gated.
 

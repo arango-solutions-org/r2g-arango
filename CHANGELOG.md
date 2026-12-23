@@ -25,6 +25,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host a connection string names when the string gives no password, so whoever added a PostgreSQL
   source could receive it. It is now withheld unless listed, on every PostgreSQL connection r2g
   makes, and the error says so. `~/.pgpass` and `PGPASSFILE` still work.
+- **Breaking: a `pg_service.conf` password goes only to the service's own server.** A PostgreSQL
+  string without a password that names both a service and a host or port is refused, and a service
+  set with `PGSERVICE` gives no password to a string that names its own server.
 - **A CSV source's errors and logs no longer repeat its path unmasked.** A database's connection
   string saved as a CSV source by mistake was printed whole, and so was a path filled in from a
   variable. ClickHouse errors after connecting, and Delta Lake locations, are masked the same way.

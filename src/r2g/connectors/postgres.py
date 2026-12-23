@@ -97,23 +97,42 @@ def annotate_partition_metadata(
                 parent.foreign_keys.append(fk)
 
 
-def pg_connect(connection_string: str, **kwargs: Any) -> "psycopg.Connection[Any]":
-    """``psycopg.connect``, except that libpq reads ``PGPASSWORD`` only when
-    ``R2G_ENV_REFS`` lists it.
+#: What names a server in a PostgreSQL connection string.
+_PG_SERVER_KEYS = frozenset({"host", "hostaddr", "port"})
 
-    libpq sends that variable to whatever host the string names when the string gives no
-    password, and whoever adds a source chooses the host. An empty password makes libpq
-    skip the variable (and a service file's password) and still read the password file,
-    whose entries are for one host each.
+
+def pg_connect(connection_string: str, **kwargs: Any) -> "psycopg.Connection[Any]":
+    """``psycopg.connect``, except that a string without a password that names its own
+    server is not given one meant for another.
+
+    Whoever adds a source chooses the server, and libpq fills in a missing password from:
+
+    - ``PGPASSWORD``: used only when ``R2G_ENV_REFS`` lists it.
+    - a ``pg_service.conf`` service: a string that names both a service and a server is
+      refused, and a service from ``PGSERVICE`` gives no password to a string's own server.
+
+    An empty password makes libpq skip both and still read the password file, whose entries
+    are for one host each.
     """
+    try:
+        given = psycopg.conninfo.conninfo_to_dict(connection_string)
+    except psycopg.Error:
+        return psycopg.connect(connection_string, **kwargs)  # refuses it in the same way
+    env_password = os.environ.get("PGPASSWORD")
     withheld = False
-    if os.environ.get("PGPASSWORD") and not may_read("PGPASSWORD"):
-        try:
-            withheld = "password" not in psycopg.conninfo.conninfo_to_dict(connection_string)
-        except psycopg.Error:
-            pass  # connect refuses it below, before it reaches a host
-    if withheld:
-        kwargs["password"] = ""
+    if "password" not in given:
+        own_server = bool(_PG_SERVER_KEYS & given.keys())
+        if own_server and "service" in given:
+            raise psycopg.OperationalError(
+                "The connection string names both a service and a server (host, hostaddr or "
+                "port), so the service's password could go to another server. Give one of "
+                "them, or a password."
+            )
+        withheld = bool(env_password) and not may_read("PGPASSWORD")
+        if withheld:
+            kwargs["password"] = ""
+        elif own_server and os.environ.get("PGSERVICE"):
+            kwargs["password"] = env_password or ""
     try:
         return psycopg.connect(connection_string, **kwargs)
     except psycopg.Error as err:

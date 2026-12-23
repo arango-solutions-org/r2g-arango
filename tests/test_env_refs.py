@@ -557,6 +557,48 @@ class TestPgPassword:
             connect(f"postgresql://u@127.0.0.1:{port}/db")
         assert got == ["own", "filed"]
 
+    @pytest.fixture
+    def service(self, monkeypatch, tmp_path, pg_server):
+        """A service on the stub server, with a password; PGPASSWORD is not set."""
+        port, got = pg_server
+        path = tmp_path / "pg_service.conf"
+        path.write_text(f"[prod]\nhost=127.0.0.1\nport={port}\nuser=u\ndbname=db\npassword=svcpw\n")
+        monkeypatch.setenv("PGSERVICEFILE", str(path))
+        monkeypatch.delenv("PGPASSWORD")
+        return port, got
+
+    @pytest.mark.parametrize("route", list(_pg_routes()))
+    @pytest.mark.parametrize("conn", [
+        "service=prod host=127.0.0.1", "service=prod hostaddr=127.0.0.1", "service=prod port={}",
+        "postgresql://u@127.0.0.1:{}/db?service=prod",
+    ])
+    def test_a_service_and_a_server_are_refused(self, service, route, conn):
+        port, got = service
+        with pytest.raises(Exception, match="names both a service and a server"):
+            _pg_routes()[route](conn.format(port))
+        assert got == []
+
+    def test_a_service_alone_or_with_a_password_works(self, service):
+        port, got = service
+        for conn in ("service=prod", f"service=prod port={port} password=own"):
+            with pytest.raises(Exception, match="authentication failed"):
+                _pg_routes()["session"](conn)
+        assert got == ["svcpw", "own"]
+
+    def test_pgservice_gives_its_password_to_its_own_server_only(self, service, monkeypatch):
+        port, got = service
+        monkeypatch.setenv("PGSERVICE", "prod")
+        connect = _pg_routes()["session"]
+        with pytest.raises(Exception, match="no password supplied"):
+            connect(f"postgresql://u@127.0.0.1:{port}/db")
+        assert "svcpw" not in got
+        monkeypatch.setenv("PGPASSWORD", SECRET)
+        allow(monkeypatch, "PGPASSWORD")
+        for conn in (f"postgresql://u@127.0.0.1:{port}/db", "dbname=db"):
+            with pytest.raises(Exception, match="authentication failed"):
+                connect(conn)
+        assert got[-2:] == [SECRET, "svcpw"]
+
     def test_a_string_libpq_cannot_read_is_refused_masked(self):
         from r2g.connectors.postgres import PostgresSession
 
