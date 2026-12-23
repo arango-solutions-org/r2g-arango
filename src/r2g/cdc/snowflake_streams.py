@@ -425,7 +425,7 @@ class SnowflakeStreamListener:
         try:
             params = _parse_snowflake_url(connection_string)
         except ValueError as err:
-            raise ValueError(redact(str(err), secrets_in(connection_string))) from None
+            raise ValueError(redact(str(err), secrets_in(connection_string, source_type="snowflake"))) from None
         self._connection_string = connection_string
         url_schema = params.pop("_url_schema", None)
         params.pop("_include_views", None)
@@ -514,7 +514,7 @@ class SnowflakeStreamListener:
             except Exception as err:
                 raise connection_error(
                     "Failed to connect to Snowflake", err,
-                    secrets_in(self._connect_params, self._connection_string),
+                    secrets_in(self._connect_params, self._connection_string, source_type="snowflake"),
                 ) from None
             self._sink_ready = False
         return self._conn

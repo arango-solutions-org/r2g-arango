@@ -88,7 +88,8 @@ def _refuse(names: Iterable[str]) -> None:
             f"{', '.join('$' + n for n in refused)} may not be read from the environment: "
             f"only variables listed in {ENV_REFS_ENV} are. To allow, set {ENV_REFS_ENV}="
             f"{','.join(refused)} (comma-separated, added to any already listed) where r2g runs. "
-            "If the $ is part of a password in a URL, write it as %24."
+            "If the $ is part of a password in a URL, write it as %24 (except for ClickHouse, "
+            "which does not decode it)."
             + (f" {ignored} of the entries in {ENV_REFS_ENV} is neither a name nor PREFIX_* "
                "and is ignored." if ignored else "")
         )
@@ -139,6 +140,35 @@ def resolve_token(value: str) -> str:
     if not may_read(name):
         _refuse([name])
     return found
+
+
+_LOCALHOST_RE = re.compile(r"(?<=://)localhost(?=[:/,]|$)")
+
+
+def _same_server(endpoint: str) -> str:
+    from r2g.security import without_userinfo
+
+    # Compared as text: reading the host out of it could differ from how the client does.
+    return _LOCALHOST_RE.sub("127.0.0.1", without_userinfo(endpoint.strip())[0].lower().rstrip("/"))
+
+
+def arango_password_for(endpoint: str) -> str:
+    """``ARANGO_PASSWORD``, for a project that names its own ``endpoint``, not a registered
+    target: whoever creates the project chooses it, so the password goes only to
+    ``ARANGO_ENDPOINT`` (this machine's ArangoDB when that is not set, as in the CLI)."""
+    password = os.environ.get("ARANGO_PASSWORD", "")
+    if not password:
+        return ""
+    own = os.environ.get("ARANGO_ENDPOINT", "").strip() or "http://127.0.0.1:8529"
+    servers = {_same_server(e) for e in own.split(",")}
+    if not all(_same_server(e) in servers for e in endpoint.split(",")):
+        raise EnvRefError(
+            "This project names an ArangoDB endpoint that is neither a registered target nor "
+            "ARANGO_ENDPOINT, so ARANGO_PASSWORD is not sent to it. Add the endpoint as a target "
+            "with its own password and link the project to it, or set ARANGO_ENDPOINT to it "
+            "where r2g runs."
+        )
+    return password
 
 
 def with_text(original: str, text: str, *, written: str, values: Iterable[str] = ()) -> str:

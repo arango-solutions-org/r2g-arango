@@ -1920,7 +1920,7 @@ def dump_tables(
             from r2g.security import connection_error, secrets_in
 
             raise connection_error(
-                "Failed to connect to PostgreSQL", err, secrets_in(connection_string)
+                "Failed to connect to PostgreSQL", err, secrets_in(connection_string, source_type="postgresql")
             ) from None
         with conn:
             for tbl in table_names:

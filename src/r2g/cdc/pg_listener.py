@@ -46,7 +46,7 @@ def tables_without_full_replica_identity(conn_string: str, tables: list[Any]) ->
         conn = pg_connect(conn_string, autocommit=True, row_factory=tuple_row)
     except Exception as err:
         raise connection_error(
-            "Failed to connect to PostgreSQL", err, secrets_in(conn_string)) from None
+            "Failed to connect to PostgreSQL", err, secrets_in(conn_string, source_type="postgresql")) from None
     with conn:
         for table in tables:
             name = ".".join('"' + part.replace('"', '""') + '"'
@@ -109,7 +109,7 @@ class PGReplicationListener:
                 )
             except Exception as err:
                 raise connection_error(
-                    "Failed to connect to PostgreSQL", err, secrets_in(self.pg_conn_string)
+                    "Failed to connect to PostgreSQL", err, secrets_in(self.pg_conn_string, source_type="postgresql")
                 ) from None
         return self._conn
 

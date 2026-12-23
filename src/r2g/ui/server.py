@@ -41,7 +41,14 @@ from r2g.catalog import (
 )
 from r2g.config import ConfigManager, validate_config
 from r2g.connectors.arango_writer import ArangoWriter
-from r2g.env_refs import ENV_REFS_ENV, EnvRefError, may_read, resolve_token
+from r2g.env_refs import (
+    ENV_REFS_ENV,
+    EnvRefError,
+    arango_password_for,
+    expand_env_vars,
+    may_read,
+    resolve_token,
+)
 from r2g.generators.arangoimport import (
     ArangoImportGenerator,
     CsvImportGenerator,
@@ -484,14 +491,16 @@ def create_app(
                 return _tgt
         return None
 
-    def _resolve_target(project: Any) -> tuple[str, str, str, str]:
+    def _resolve_target(project: Any, *, connect: bool = True) -> tuple[str, str, str, str]:
         """Resolve (endpoint, database, username, password) for a project's target.
 
         Prefers an explicitly linked target, then a target matching the project's
         endpoint+database. Outside a control plane it falls back to the project fields +
-        the server's env credentials, which are the local user's own. Under one it never
-        does: a request does not get to send the server's credentials anywhere, so a
-        project with no registered target cannot write.
+        the server's env credentials, the password only for the server's own
+        ``ARANGO_ENDPOINT`` (or raises EnvRefError, unless ``connect`` is false: the caller
+        uses no password). Under one it never does: a request does not get
+        to send the server's credentials anywhere, so a project with no registered target
+        cannot write.
         """
         target = _project_target(catalog, project)
         if governed and target is not None and target.project not in (None, project.name):
@@ -508,7 +517,7 @@ def create_app(
             project.arango_endpoint,
             project.arango_database,
             os.environ.get("ARANGO_USER", "root"),
-            os.environ.get("ARANGO_PASSWORD", ""),
+            arango_password_for(project.arango_endpoint or "") if connect else "",
         )
 
     def _snapshot_for_project(project: Any) -> Any:
@@ -1273,7 +1282,8 @@ def create_app(
             from r2g.connectors.postgres import preview_table_rows
 
             schema_name = snap.pg_schema or "public"
-            rows = preview_table_rows(source.connection_string, schema_name, table, limit)
+            rows = preview_table_rows(
+                expand_env_vars(source.connection_string), schema_name, table, limit)
             return {"table": table, "rows": rows, "count": len(rows)}
         except HTTPException:
             raise
@@ -1858,7 +1868,7 @@ def create_app(
                     },
                 )
 
-            endpoint, database, username, _password = _resolve_target(project)
+            endpoint, database, username, _ = _resolve_target(project, connect=False)
             generator: ArangoImportGenerator | CsvImportGenerator
             if body.mode == "jsonl":
                 generator = ArangoImportGenerator(
@@ -2619,14 +2629,10 @@ def create_app(
         except OSError as e:
             logger.warning("lineage_manifest_write_failed", project=name, error=str(e))
 
-        load_record = catalog.start_load(project_name=name, load_type="streaming")
-        load_id = load_record.id
-
         arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(project)
 
         # Never load into the ArangoDB system database; it is not a data graph.
         if (arango_database or "").strip().lower() == "_system":
-            catalog.complete_load(load_id, 0, 0, [], "failed")
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -2656,6 +2662,8 @@ def create_app(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=_safe_detail(e))
 
+        # Recorded once nothing above can refuse it: a refused load is not a running one.
+        load_id = catalog.start_load(project_name=name, load_type="streaming").id
         pipeline = StreamingPipeline(
             source_connector=source_connector,
             arango_writer=writer,

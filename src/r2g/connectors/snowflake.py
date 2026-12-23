@@ -185,7 +185,7 @@ class SnowflakeConnector:
             raise connection_error(
                 "Failed to connect to Snowflake",
                 err,
-                secrets_in(connect_kwargs, self.connection_string),
+                secrets_in(connect_kwargs, self.connection_string, source_type="snowflake"),
             ) from None
 
         try:
@@ -506,7 +506,7 @@ class SnowflakeSession:
                 raise connection_error(
                     "Failed to connect to Snowflake",
                     err,
-                    secrets_in(self._connect_params, self.connection_string),
+                    secrets_in(self._connect_params, self.connection_string, source_type="snowflake"),
                 ) from None
             try:
                 cur = self._conn.cursor()

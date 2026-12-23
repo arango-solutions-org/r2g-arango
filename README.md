@@ -1136,7 +1136,7 @@ r2g is a reference application (see the Status note near the top): well-tested, 
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
 - **Self-referential FKs** -- these work but produce edges within the same collection (e.g., `orders.referrer_id -> customers.id` creates `orders_to_customers_referrer_id`). This is correct but may be unexpected.
 - **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport`, or `arangox` with `--loader arangox`, installed separately.
-- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Credentials written into an ArangoDB endpoint (`http://user:pass@host`) are not encrypted there: use the username and password fields. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
+- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Credentials written into an ArangoDB endpoint (`http://user:pass@host`), a source's parameters (a schema-registry URL, say) or an external catalog's endpoint and parameters are not encrypted there. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
 
 ## Testing
 
@@ -1219,16 +1219,25 @@ your sources use: anyone who can add a source or catalog can have r2g send a lis
 they choose, so prefer exact names to a prefix. The values are masked in connection errors.
 
 A `$` that is part of a password is written `%24` in a URL; left as `$`, it is read as a reference
-when a variable of that name is set.
+when a variable of that name is set. ClickHouse's driver does not decode `%24`: there, choose a
+password without a `$`, or put it in a listed variable.
 
 `PGPASSWORD` follows the same rule. libpq sends it to whatever host a PostgreSQL connection string
 without a password names, so r2g withholds it unless `R2G_ENV_REFS` lists `PGPASSWORD`; an error
-says so. The password file (`~/.pgpass`, `PGPASSFILE`) works as before: its entries are for one host
-each. While `PGPASSWORD` is withheld, so is a password in a `pg_service.conf` service.
+says so. The password file (`~/.pgpass`, `PGPASSFILE`) still works, by the host r2g connects to. A string
+without a password that sets `hostaddr` or `passfile` is refused, since either could send an entry to
+another server. Name the host in every entry: one for any host (`*`) goes to whatever host a source
+names. While `PGPASSWORD` is withheld, so is a password in a `pg_service.conf` service.
 
 A PostgreSQL string without a password that names both a service (`service=prod`) and a server
 (`host`, `hostaddr` or `port`) is refused, since the service's password would go to that server.
 A service set with `PGSERVICE` gives no password to a string that names its own server.
+libpq also reads settings such as `PGUSER`, `PGDATABASE`, `PGOPTIONS` and `PGAPPNAME`, whatever
+`R2G_ENV_REFS` says, and sends them to the server: keep secrets out of them.
+
+The Studio uses `ARANGO_PASSWORD` for a project with no registered target only when the project's
+endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`), written the same way. For any other
+endpoint, add a target with its own password.
 
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
 token; only the network-exposed SSE transport is gated.

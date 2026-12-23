@@ -20,11 +20,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the connection it was used for, wherever in the string it stood. Applies to the CLI, the Studio,
   the MCP server and `cdc-start --source`; an API key given to the ontology suggester is unchanged.
   The CLI prints the refusal without a traceback, the Studio answers 400 (sampling and migration used
-  to carry on without the source), and a catalog token may also be written `${VAR}`.
+  to carry on without the source, and a refused load stayed "running" in the history), the Studio's
+  table preview fills in `$VAR` like every other route, and a catalog token may also be written `${VAR}`.
 - **Breaking: `PGPASSWORD` is used only if `R2G_ENV_REFS` lists it.** libpq sends that variable to the
   host a connection string names when the string gives no password, so whoever added a PostgreSQL
   source could receive it. It is now withheld unless listed, on every PostgreSQL connection r2g
   makes, and the error says so. `~/.pgpass` and `PGPASSFILE` still work.
+- **Breaking: a PostgreSQL string without a password may not set `hostaddr` or `passfile`.** libpq
+  looks a `~/.pgpass` password up by `host` but sends it to `hostaddr`, so a source could name one
+  server and collect its password on another; `passfile` could name any password file.
+- **Breaking: the Studio sends `ARANGO_PASSWORD` only to `ARANGO_ENDPOINT`.** A project with no
+  registered target used it for whatever endpoint the project named. Such a project is now refused
+  unless its endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`); register a target.
 - **Breaking: a `pg_service.conf` password goes only to the service's own server.** A PostgreSQL
   string without a password that names both a service and a host or port is refused, and a service
   set with `PGSERVICE` gives no password to a string that names its own server.
@@ -78,6 +85,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line break reached the error whole, since Python's URL parser deletes them before it quotes the
   rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
   `name`, say), connection string and password included; they now report only what was wrong.
+  The MCP server also logged such a request to stderr, through the MCP SDK; that is masked too.
+- **A damaged `catalog.json` is reported without its values.** The error repeated them, a stored
+  password or token included. It now names the entry and what is wrong with it.
   `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
   now mask the password however libpq or the driver reads it and, failing closed, every word of
   the connection string that its masked display does not show, in any case; a string r2g cannot
@@ -125,7 +135,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint less its `user:pass@` (it held `***:***@`, which cannot work); where the endpoint is not a
   plain URL, the script asks for `ARANGO_ENDPOINT`.
 - **Breaking: addresses with credentials where none belong are refused.** A Delta source's root with a
-  user, password or query: it named the table's state in ArangoDB, credential included, and
+  user, password or query, or written with one slash (`s3:/…`): it named the table's state in ArangoDB, credential included, and
   object-store credentials are read from the environment. An ArangoDB endpoint with a query. A Kafka
   broker list with an `@`: Kafka takes none, and its C client printed the list to stderr.
 - **`r2g mcp` over stdio logs to stderr.** stdout carries the protocol.

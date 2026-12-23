@@ -4,6 +4,7 @@ import io
 import logging
 import re
 import sys
+import traceback
 from typing import Any, TextIO, cast
 
 import structlog
@@ -66,6 +67,42 @@ def _scrubbed_traceback(sio: TextIO, exc_info: Any) -> None:
     text = io.StringIO()
     structlog.dev.plain_traceback(text, exc_info)
     sio.write(scrub_dsn_credentials(text.getvalue()))
+
+
+_INPUT_VALUE_RE = re.compile(r"input_value=(?:.*(?=, input_type=[\w.]+\])|.*)")
+
+
+class _MaskLibraryLogs(logging.Filter):
+    """For what the MCP SDK logs through ``logging``, which r2g's processors never see.
+
+    It logs the validation error of a request it refuses, and pydantic repeats the request
+    in it, connection strings and passwords included. At DEBUG it logs whole messages.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        from r2g.security import scrub_dsn_credentials
+
+        text = record.getMessage()
+        if record.levelno < logging.INFO and (
+            record.name.startswith("mcp") or text.startswith("Message that failed validation")
+        ):
+            return False
+        if record.exc_info:
+            text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        elif record.exc_text:
+            text += "\n" + record.exc_text
+        record.msg = scrub_dsn_credentials(_INPUT_VALUE_RE.sub("input_value=***", text))
+        record.args, record.exc_info, record.exc_text = None, None, None
+        return True
+
+
+def mask_library_logs() -> None:
+    """Mask what libraries log through ``logging``: on the root logger, which the MCP SDK
+    writes to directly, and on its handlers, which its other loggers reach."""
+    root = logging.getLogger()
+    for target in (root, *root.handlers):
+        if not any(isinstance(f, _MaskLibraryLogs) for f in target.filters):
+            target.addFilter(_MaskLibraryLogs())
 
 
 class _CurrentStream:

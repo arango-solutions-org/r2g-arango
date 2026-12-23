@@ -179,14 +179,14 @@ def collector():
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append(dict(self.headers))
-            self.send_response(500)
+            self.send_response(401)
             self.end_headers()
 
         def log_message(self, *a):
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}", seen
     server.shutdown()
     server.server_close()
@@ -480,7 +480,7 @@ def pg_server():
 
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     yield server.server_address[1], got
     server.shutdown()
     server.server_close()
@@ -599,6 +599,49 @@ class TestPgPassword:
                 connect(conn)
         assert got[-2:] == [SECRET, "svcpw"]
 
+    @pytest.fixture
+    def passfile(self, monkeypatch, tmp_path, pg_server):
+        """The operator's password file: one entry for another host, one for the stub's."""
+        port, got = pg_server
+        monkeypatch.delenv("PGPASSWORD")
+        path = tmp_path / "pgpass"
+        path.write_text(f"prod.internal:{port}:*:u:prodpw\nlocalhost:{port}:*:u:localpw\n")
+        path.chmod(0o600)
+        return port, got, path
+
+    @pytest.mark.parametrize("route", list(_pg_routes()))
+    @pytest.mark.parametrize("conn", [
+        "postgresql://u@prod.internal:{0}/d?hostaddr=127.0.0.1",
+        "postgresql://u:@prod.internal:{0}/d?hostaddr=127.0.0.1",
+        "host=prod.internal hostaddr=127.0.0.1 port={0} user=u password=''",
+        "host=prod.internal,prod.internal hostaddr=127.0.0.1,127.0.0.1 port={0} user=u",
+        "host=localhost port={0} user=u passfile={1}",
+        "host=localhost port={0} user=u password='' passfile={1}",
+    ])
+    def test_a_password_file_entry_goes_to_its_own_host_only(self, passfile, route, conn):
+        port, got, path = passfile
+        with pytest.raises(Exception, match="has no password and sets (hostaddr|passfile)"):
+            _pg_routes()[route](conn.format(port, path))
+        assert got == []
+
+    @pytest.mark.parametrize("env", ["PGHOST", "PGSERVICE"])
+    def test_hostaddr_alone_is_refused_too(self, passfile, monkeypatch, tmp_path, env):
+        port, got, _ = passfile
+        (tmp_path / "svc").write_text("[prod]\nhost=prod.internal\n")
+        monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "svc"))
+        monkeypatch.setenv(env, "prod.internal" if env == "PGHOST" else "prod")
+        with pytest.raises(Exception, match="sets hostaddr"):
+            _pg_routes()["session"](f"hostaddr=127.0.0.1 port={port} user=u dbname=d")
+        assert got == []
+
+    def test_the_password_file_and_hostaddr_still_work_apart(self, passfile):
+        port, got, _ = passfile
+        for conn in (f"host=localhost port={port} user=u",
+                     f"host=prod.internal hostaddr=127.0.0.1 port={port} user=u password=own"):
+            with pytest.raises(Exception, match="authentication failed"):
+                _pg_routes()["session"](conn)
+        assert got == ["localpw", "own"]
+
     def test_a_string_libpq_cannot_read_is_refused_masked(self):
         from r2g.connectors.postgres import PostgresSession
 
@@ -684,6 +727,21 @@ class TestSnapshotRefusals:
         assert r.exit_code == 1 and "$APP_SECRET may not be read" in " ".join(r.output.split())
         assert "Traceback" not in r.output
 
+    def test_a_refused_load_is_not_left_running(self, client, catalog, project, loaded, monkeypatch):
+        r = client.post("/api/projects/p/load", json={})
+        assert r.status_code == 400 and "$APP_SECRET may not be read" in r.json()["detail"]
+        assert CatalogManager(catalog.dir).get_history("p") == []
+
+    def test_studio_preview_fills_in_a_listed_variable(self, client, project, monkeypatch):
+        import r2g.connectors.postgres as pg
+
+        seen = []
+        monkeypatch.setattr(pg, "preview_table_rows", lambda conn, *a: seen.append(conn) or [])
+        r = client.get("/api/sources/s/preview/t")
+        assert r.status_code == 400 and "R2G_ENV_REFS" in r.json()["detail"] and seen == []
+        allow(monkeypatch, "APP_SECRET")
+        assert client.get("/api/sources/s/preview/t").status_code == 200 and seen == [SECRET]
+
     def test_llm_sampling(self, project):
         from r2g.llm.sampling import build_sampler_for_source
 
@@ -706,3 +764,68 @@ class TestSnapshotRefusals:
         assert r.exit_code == 1, r.output
         assert "$APP_SECRET may not be read" in " ".join(r.output.split()), r.output
         assert "Traceback" not in r.output and "_failed" not in r.output
+
+
+class TestArangoPassword:
+    """The Studio's own ARANGO_PASSWORD, for a project with no registered target."""
+
+    @pytest.fixture(autouse=True)
+    def _own(self, monkeypatch):
+        monkeypatch.delenv("ARANGO_ENDPOINT", raising=False)
+        monkeypatch.setenv("ARANGO_PASSWORD", SECRET)
+
+    @pytest.mark.parametrize("own, endpoint, ok", [
+        (None, "http://localhost:8529", True), (None, "HTTP://127.0.0.1:8529/", True),
+        (None, "http://evil:8529", False), (None, "http://127.0.0.1:9000", False), (None, "", False),
+        ("https://db:8529", "https://db:8529", True), ("https://u:p@db:8529/", "https://x:y@db:8529", True),
+        ("https://db:8529", "http://db:8529", False), ("https://db:8529", "http://127.0.0.1:8529", False),
+        ("https://db:8529", "https://db:8529,https://evil:1", False),
+        ("https://a:1,https://b:1", "https://b:1", True), ("https://a:1, https://b:1", "https://b:1,https://a:1", True),
+        ("https://db:8529", "https://db:8529@evil:1", False), ("https://db:8529", "https://db:8529.evil", False),
+        ("http://localhost:1", "http://localhost.evil:1", False),
+    ])
+    def test_it_goes_to_the_servers_own_endpoint_only(self, monkeypatch, own, endpoint, ok):
+        from r2g.env_refs import arango_password_for
+
+        if own:
+            monkeypatch.setenv("ARANGO_ENDPOINT", own)
+        if ok:
+            assert arango_password_for(endpoint) == SECRET
+        else:
+            with pytest.raises(EnvRefError, match="ARANGO_PASSWORD is not sent") as e:
+                arango_password_for(endpoint)
+            assert SECRET not in str(e.value)
+            monkeypatch.delenv("ARANGO_PASSWORD")
+            assert arango_password_for(endpoint) == ""
+
+    def test_a_load_and_a_migration_send_it_nowhere_else(
+        self, client, catalog, collector, tmp_path, monkeypatch
+    ):
+        from r2g.config import ConfigManager
+        from r2g.types import Column, MappingConfig, Schema, Table
+        from r2g.ui import server
+
+        endpoint, seen = collector
+        (tmp_path / "t.csv").write_text("id\n1\n")
+        catalog.add_source("s", "csv", str(tmp_path))
+        catalog.create_snapshot("s", Schema(tables={"t": Table(
+            name="t", columns=[Column(name="id", data_type="integer")], primary_key=["id"])}))
+        path = tmp_path / "m.yaml"
+        ConfigManager.save_config(MappingConfig.model_validate(
+            {"collections": {"t": {"source_table": "t", "target_collection": "t"}}}), path)
+        catalog.create_project("p", "s", str(path), arango_endpoint=endpoint, arango_database="g")
+        catalog.set_loaded_mapping("p", {
+            "collections": {"t": {"source_table": "t", "target_collection": "old"}}})
+        for url in ("load", "migrate"):
+            r = client.post(f"/api/projects/p/{url}", json={})
+            assert r.status_code == 400 and "ARANGO_PASSWORD is not sent" in r.json()["detail"], r.text
+        assert seen == [] and catalog.get_history("p") == []
+        # Its import script needs no password, so it is still written.
+        r = client.post("/api/projects/p/arangoimport-preview", json={"mode": "csv"})
+        assert r.status_code == 200, r.text
+
+        monkeypatch.setenv("ARANGO_ENDPOINT", endpoint)
+        load_id = client.post("/api/projects/p/load", json={}).json()["load_id"]
+        if load_id in server._running_loads:
+            server._running_loads[load_id]["thread"].join(30)
+        assert seen and all("Authorization" in h for h in seen)

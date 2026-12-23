@@ -60,7 +60,7 @@ def _get_client(connection_string: str) -> Any:
         return clickhouse_connect.get_client(dsn=connection_string)
     except Exception as err:
         raise connection_error(
-            "Failed to connect to ClickHouse", err, secrets_in(connection_string)
+            "Failed to connect to ClickHouse", err, secrets_in(connection_string, source_type="clickhouse")
         ) from None
 
 

@@ -262,11 +262,25 @@ def _libpq_reading(text: str) -> dict[str, str] | None:
 
 
 _QUOTED_VALUE_RE = re.compile(r"(\w+)\s*=\s*'((?:[^'\\]|\\.)*)'")
-_UNQUOTED_RUN_RE = re.compile(r"(\w+)\s*=\s*(?!')(.*?)(?=\s+\w+\s*=|$)")
 _KV_START_RE = re.compile(r"\s*\w+\s*=")
 _SCHEME_PREFIX_RE = re.compile(r"\s*[A-Za-z][\w+.\-]*:/{0,2}")
 _PIECE_SPLIT_RE = re.compile(r"[\s@/'\"#?\\=]+")
-_KEY_RE = re.compile(r"(\w+)\s*=\s*")
+_KEY_RE = re.compile(r"(?<!\w)(\w+)\s*=\s*")
+
+
+def _unquoted_runs(text: str) -> Iterator[tuple[str, str]]:
+    """Each ``key`` with the whole run of its unquoted value: up to the next ``key=`` that
+    follows a space, or the end. In one pass, not with one regex: matching the value and the
+    spaces around it at once took seconds on a few hundred spaces."""
+    keys = list(_KEY_RE.finditer(text))
+    end = len(text)
+    runs = []
+    for m in reversed(keys):
+        if not text.startswith("'", m.end()):
+            runs.append((m.group(1), text[m.end():end]))
+        if m.start() and text[m.start() - 1].isspace():
+            end = m.start()
+    yield from reversed(runs)
 
 
 def _more_secrets_in(text: str) -> set[str]:
@@ -293,7 +307,7 @@ def _more_secrets_in(text: str) -> set[str]:
     for key, raw in _QUOTED_VALUE_RE.findall(text):
         if _is_secret_key(key):
             found.update({raw, raw.replace("\\'", "'").replace("\\\\", "\\")})
-    for key, run in _UNQUOTED_RUN_RE.findall(text):
+    for key, run in _unquoted_runs(text):
         if _is_secret_key(key) and run.strip():
             found.add(run.strip())
             found.update(p for p in _PIECE_SPLIT_RE.split(run) if len(p) >= 3)
@@ -449,8 +463,11 @@ def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> R
 
     ``"<what>: <DriverError>: <driver text, secrets masked>"``. ``from None`` matters: a
     chained ``__cause__`` is the driver's original exception, and any traceback prints it
-    unmasked.
+    unmasked. An error marked ``masked`` (r2g wrote it, and it repeats no value) is kept whole:
+    a word of the connection string could be an ordinary word of the explanation.
     """
+    if getattr(err, "masked", False):
+        return RuntimeError(f"{what}: {err}")
     return RuntimeError(f"{what}: {type(err).__name__}: {redact(str(err), secrets)}")
 
 
@@ -625,7 +642,7 @@ def redact_catalog_dump(dump: dict) -> dict:
 
 
 #: What a catalog asset's ``connection_hint`` says besides addresses.
-_SHOWN_HINTS = frozenset({"servicetype", "database", "schema"})
+_SHOWN_HINTS = frozenset({"service", "servicetype", "database", "schema"})
 
 
 def redact_asset_dump(dump: dict) -> dict:
