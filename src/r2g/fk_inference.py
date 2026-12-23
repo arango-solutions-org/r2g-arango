@@ -79,7 +79,8 @@ def _masked(sampler: Any, err: BaseException) -> str:
     from r2g.security import redact, secrets_in
 
     return redact(str(err), secrets_in(
-        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None)
+        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None),
+        source_type="csv" if isinstance(sampler, _RsaCsvValueSampler) else None,
     ))
 
 
@@ -296,6 +297,13 @@ def gated_sampler(
 
 class PostgresValueSampler(_RsaPostgresValueSampler):
     """RSA's PostgreSQL FK/denorm sampler plus r2g's ``sample_values`` probe."""
+
+    def _conn_lazy(self):
+        if self._conn is None:  # RSA's own connect would let libpq read PGPASSWORD
+            from r2g.connectors.postgres import pg_connect
+
+            self._conn = pg_connect(self.connection_string)
+        return super()._conn_lazy()
 
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""

@@ -86,7 +86,7 @@ def _jailed_save_path(catalog_root: Path, save_path: str) -> Path:
 
 
 from r2g.env_refs import resolve_token  # noqa: E402
-from r2g.security import redact_project_dump  # noqa: E402
+from r2g.security import redact_asset_dump, redact_project_dump  # noqa: E402
 from r2g.security import redact_source_dump as _redact_source  # noqa: E402
 from r2g.security import redact_target_dump as _redact_target  # noqa: E402
 
@@ -122,6 +122,7 @@ def add_source(
     Args:
         name: Unique name for the source (e.g. "prod_ecommerce")
         connection_string: Database connection URI or env var reference like "$PG_CONN"
+            (read only if R2G_ENV_REFS lists it where the server runs)
         source_type: One of "postgresql", "mysql", "sqlserver", "snowflake", "csv", "kafka"
         description: Human-readable description
     """
@@ -284,7 +285,8 @@ def add_catalog(
         name: Unique local name for this catalog connection
         endpoint: Catalog base URL, e.g. "http://localhost:8585"
         provider_type: Catalog type (currently "openmetadata")
-        token: API token, or a "$ENV_VAR" reference; stored encrypted at rest
+        token: API token, or a "$ENV_VAR" reference to a variable R2G_ENV_REFS lists;
+            stored encrypted at rest
         description: Human-readable description
     """
     mgr = _get_catalog()
@@ -345,7 +347,7 @@ def catalog_browse(
     return {
         "catalog": name,
         "count": len(assets),
-        "assets": [a.model_dump(mode="json") for a in assets],
+        "assets": [redact_asset_dump(a.model_dump(mode="json")) for a in assets],
     }
 
 
@@ -360,7 +362,7 @@ def catalog_import_source(
 
     Credentials are NOT taken from the catalog: the generated connection string
     uses "$R2G_DB_USER" / "$R2G_DB_PASSWORD" placeholders that r2g resolves from
-    the environment at connect time.
+    the environment at connect time; list both in R2G_ENV_REFS.
 
     Args:
         name: Registered catalog name

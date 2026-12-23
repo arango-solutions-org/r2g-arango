@@ -205,6 +205,7 @@ class TestSnowflakeCustomer360Preset:
             "SNOWFLAKE_PRIVATE_KEY_FILE": str(key_path),
             "SNOWFLAKE_WAREHOUSE": "DEMO_WH",
             "SNOWFLAKE_ROLE": "CDF_RO",
+            "R2G_ENV_REFS": "SNOWFLAKE_*",
         }
         for name, value in values.items():
             monkeypatch.setenv(name, value)
@@ -284,6 +285,16 @@ class TestSnowflakeCustomer360Preset:
             "SNOWFLAKE_WAREHOUSE",
             "SNOWFLAKE_ROLE",
         }
+
+    def test_names_the_variables_that_are_not_listed(self, client, monkeypatch, tmp_path):
+        self._set_environment(monkeypatch, tmp_path)
+        monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY_FILE_PWD", "Tr0ub4dor")
+        monkeypatch.setenv("R2G_ENV_REFS", "SNOWFLAKE_ACCOUNT,SNOWFLAKE_USER,SNOWFLAKE_ROLE")
+        r = client.post("/api/demo-presets/snowflake-customer-360/install", json={})
+        assert r.status_code == 400 and "Tr0ub4dor" not in r.text
+        assert r.json()["detail"]["message"] == (
+            "Add SNOWFLAKE_PRIVATE_KEY_FILE,SNOWFLAKE_WAREHOUSE,SNOWFLAKE_PRIVATE_KEY_FILE_PWD "
+            "to R2G_ENV_REFS and restart Studio.")
 
     def test_requires_non_system_target(
         self, client, monkeypatch, tmp_path

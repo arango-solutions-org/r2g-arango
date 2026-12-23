@@ -41,7 +41,7 @@ from r2g.catalog import (
 )
 from r2g.config import ConfigManager, validate_config
 from r2g.connectors.arango_writer import ArangoWriter
-from r2g.env_refs import EnvRefError, resolve_token
+from r2g.env_refs import ENV_REFS_ENV, EnvRefError, may_read, resolve_token
 from r2g.generators.arangoimport import (
     ArangoImportGenerator,
     CsvImportGenerator,
@@ -60,6 +60,7 @@ from r2g.ontology_import import (
 from r2g.security import (
     LOOPBACK_HOSTS,
     redact,
+    redact_asset_dump,
     redact_project_dump,
     resolve_env_ref,
     secrets_in,
@@ -357,6 +358,11 @@ def create_app(
         # connection strings and passwords included.
         errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @app.exception_handler(EnvRefError)
+    async def _env_ref_error(request: Request, exc: EnvRefError):
+        # Names a variable and the setting that lists it, never a value.
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     # ── CORS: same-origin only by default (the bundled UI is same-origin). ──
     cors_origins = [o.strip() for o in os.environ.get("R2G_CORS_ORIGINS", "").split(",") if o.strip()]
@@ -683,6 +689,19 @@ def create_app(
                     "code": "snowflake_environment_incomplete",
                     "missing": missing,
                     "message": "Configure the listed Snowflake environment variables and restart Studio.",
+                },
+            )
+
+        optional = "SNOWFLAKE_PRIVATE_KEY_FILE_PWD"
+        named = [*required, *([optional] if os.environ.get(optional) else [])]
+        unlisted = [name for name in named if not may_read(name)]
+        if unlisted:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "snowflake_environment_unlisted",
+                    "unlisted": unlisted,
+                    "message": f"Add {','.join(unlisted)} to {ENV_REFS_ENV} and restart Studio.",
                 },
             )
 
@@ -1054,6 +1073,8 @@ def create_app(
                         source_type=normalize_source_type(source.source_type),
                         note="value-overlap sampling supports PostgreSQL and CSV; name heuristic still runs",
                     )
+            except EnvRefError:
+                raise
             except Exception as err:  # noqa: BLE001
                 logger.warning("fk_infer_sampler_init_failed", error=str(err))
 
@@ -1132,6 +1153,8 @@ def create_app(
                     continue
                 try:
                     sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                except EnvRefError:
+                    raise
                 except Exception as err:  # noqa: BLE001
                     logger.warning(
                         "xsk_sampler_init_failed", source=source_name, error=str(err)
@@ -1196,6 +1219,8 @@ def create_app(
                         source_type=normalize_source_type(source.source_type),
                         note="value sampling supports PG/MySQL/SQL Server/CSV; structural detectors still run",
                     )
+            except EnvRefError:
+                raise
             except Exception as err:  # noqa: BLE001
                 logger.warning("denorm_sampler_init_failed", error=str(err))
 
@@ -2089,6 +2114,8 @@ def create_app(
                     schema_name=snap.pg_schema,
                     source_params=source.source_params,
                 )
+            except EnvRefError:
+                raise
             except Exception as e:
                 logger.warning("migrate_source_unavailable", error=str(e))
 
@@ -2675,6 +2702,8 @@ def create_app(
                 err_msg = redact(str(exc), [
                     *secrets_in(arango_endpoint, {"password": arango_password}),
                     *secrets_in(source.connection_string,
+                                # with its $VAR references filled in
+                                getattr(source_connector, "connection_string", None),
                                 source_type=source.source_type or "postgresql"),
                 ]) or err_type
                 # Keep the call stack server-side only; never stream it to clients (it
@@ -2896,10 +2925,7 @@ def create_app(
         cfg = catalog.get_catalog(name)
         if cfg is None:
             raise HTTPException(status_code=404, detail=f"Catalog '{name}' not found")
-        try:
-            token = resolve_token(cfg.token) if cfg.token else None
-        except EnvRefError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        token = resolve_token(cfg.token) if cfg.token else None
         return create_catalog_provider(
             cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
         )
@@ -2948,7 +2974,7 @@ def create_app(
             raise
         except Exception as e:
             raise HTTPException(status_code=502, detail=_safe_detail(e))
-        return [a.model_dump() for a in assets]
+        return [redact_asset_dump(a.model_dump()) for a in assets]
 
     @app.post("/api/catalogs/{name}/import-source", status_code=201)
     async def import_catalog_source(name: str, body: CatalogImportRequest):

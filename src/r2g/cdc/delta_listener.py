@@ -90,6 +90,7 @@ from r2g.cdc.polled_capture import (
     why_not_resyncable,
 )
 from r2g.config import selected_keys
+from r2g.env_refs import with_text
 from r2g.log import get_logger
 from r2g.mapping_provenance import Coverage, R2RMLReference
 from r2g.types import MappingConfig, Schema
@@ -138,7 +139,7 @@ class DeltaTarget:
     @property
     def stream_name(self) -> str:
         """The name the table's state is kept under: its location."""
-        return self.location
+        return str(self.location)
 
     @property
     def shown(self) -> str:
@@ -156,8 +157,12 @@ def resolve_root(root: str) -> str:
     object-store URL (``s3://``, ``abfss://``, …) is kept as written, less a trailing
     ``/``: changing how it is written starts a fresh first sync.
 
+    A root whose ``$VAR`` references were filled in is shown as it was written and its
+    values are masked in errors, but the state's name holds the location itself.
+
     Raises:
-        DeltaCaptureError: the root is empty, or a ``file://`` URL names a host.
+        DeltaCaptureError: the root is empty, a ``file://`` URL names a host, or an
+            object-store URL holds a credential or a query.
     """
     text = root.strip()
     if not text:
@@ -171,8 +176,23 @@ def resolve_root(root: str) -> str:
             )
         text = unquote(parts.path)
     elif "://" in text:
-        return text.rstrip("/") or text
-    return os.path.realpath(os.path.expanduser(text))
+        user, at, _ = parts.netloc.rpartition("@")
+        container = parts.scheme.lower() in ("abfs", "abfss", "wasb", "wasbs")
+        if (at and (":" in user or not container)) or parts.query or parts.fragment:
+            # The location names the table's state in ArangoDB, so nothing secret may be in it.
+            raise DeltaCaptureError(
+                "The Delta root holds a credential or a query. Give the location alone; "
+                "object-store credentials are read from the environment "
+                "(AWS_* for S3, AZURE_STORAGE_* for Azure)."
+            )
+        return with_text(root, text.rstrip("/") or text, written=_written(root).rstrip("/"))
+    path = os.path.realpath(os.path.expanduser(text))
+    # The real path may spell a filled-in value otherwise, so all of it is masked.
+    return with_text(root, path, written=_written(root), values=(path,))
+
+
+def _written(root: str) -> str:
+    return getattr(root, "written", root).strip()
 
 
 def table_location(root: str, table: str) -> str:
@@ -188,7 +208,9 @@ def table_location(root: str, table: str) -> str:
             f"Table {table!r} cannot be read under a Delta root: its name is not one "
             "path segment."
         )
-    return f"{root.rstrip('/')}/{table}"
+    return with_text(
+        root, f"{root.rstrip('/')}/{table}", written=f"{_written(root).rstrip('/')}/{table}",
+    )
 
 
 def changes_to_events(

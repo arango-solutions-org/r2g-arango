@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 
 from r2g.connectors.base import quote_backtick
 from r2g.log import get_logger
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, masked_errors, secrets_in
 from r2g.types import Column, Schema, Table
 
 logger = get_logger(__name__)
@@ -94,6 +94,10 @@ class ClickHouseConnector:
         )
 
     def get_schema(self) -> Schema:
+        with masked_errors(self.connection_string):  # an HTTP error repeats the URL
+            return self._read_schema()
+
+    def _read_schema(self) -> Schema:
         client = self._client_or_build()
         logger.info("clickhouse_introspect", database=self._database)
         schema = Schema()
@@ -176,7 +180,8 @@ class ClickHouseSession:
         if since_column and since_value is not None:
             sql += f" WHERE {quote_backtick(since_column)} >= {{since:String}}"
             params["since"] = since_value
-        rows = self._client_or_build().query(sql, parameters=params).result_rows
+        with masked_errors(self.connection_string):
+            rows = self._client_or_build().query(sql, parameters=params).result_rows
         return int(rows[0][0]) if rows else 0
 
     def stream_rows(
@@ -188,6 +193,12 @@ class ClickHouseSession:
         since_value: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream rows in server-side blocks (never materialises the table)."""
+        with masked_errors(self.connection_string):
+            yield from self._stream(table, since_column, since_value)
+
+    def _stream(
+        self, table: str, since_column: str | None, since_value: str | None
+    ) -> Iterator[dict[str, Any]]:
         qualified = self._qualified(table)
         client = self._client_or_build()
         # Name the stored columns: SELECT * leaves out MATERIALIZED and ALIAS columns (unless

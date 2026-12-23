@@ -66,64 +66,64 @@ class TestInit:
 
 
 class TestSlotManagement:
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_create_slot_new(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_create_slot_new(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.side_effect = [None, ("0/0",)]
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         created = listener.create_slot()
         assert created is True
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_create_slot_exists(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_create_slot_exists(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = (1,)
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         created = listener.create_slot()
         assert created is False
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_drop_slot(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_drop_slot(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = (1,)
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         dropped = listener.drop_slot()
         assert dropped is True
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_drop_slot_not_found(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_drop_slot_not_found(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = None
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         dropped = listener.drop_slot()
         assert dropped is False
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_slot_status(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_slot_status(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = (
@@ -132,7 +132,7 @@ class TestSlotManagement:
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         status = listener.slot_status()
@@ -141,23 +141,23 @@ class TestSlotManagement:
         assert status["plugin"] == "test_decoding"
         assert status["slot_type"] == "logical"
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_slot_status_not_found(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_slot_status_not_found(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = None
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         assert listener.slot_status() is None
 
 
 class TestPollOnce:
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_poll_test_decoding(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_poll_test_decoding(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchall.return_value = [
@@ -169,7 +169,7 @@ class TestPollOnce:
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
         mock_conn.closed = False
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         listener._conn = mock_conn
@@ -181,8 +181,8 @@ class TestPollOnce:
         assert events[0].new_row["name"] == "Alice"
         assert events[0].lsn == "0/101"
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_poll_wal2json(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_poll_wal2json(self, mock_connect, handler):
         import json
 
         mock_conn = MagicMock()
@@ -205,7 +205,7 @@ class TestPollOnce:
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
         mock_conn.closed = False
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener(
             "postgresql://test", handler, plugin="wal2json"
@@ -217,8 +217,8 @@ class TestPollOnce:
         assert events[0].table_name == "users"
         assert events[0].new_row["name"] == "Alice"
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_poll_empty(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_poll_empty(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchall.return_value = []
@@ -226,7 +226,7 @@ class TestPollOnce:
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
         mock_conn.closed = False
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         listener._conn = mock_conn
@@ -236,8 +236,8 @@ class TestPollOnce:
 
 class TestRunLoop:
     @patch("r2g.cdc.pg_listener.time")
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_run_processes_events_then_stops(self, mock_psycopg, mock_time, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_run_processes_events_then_stops(self, mock_connect, mock_time, handler):
         mock_conn = MagicMock()
         mock_conn.closed = False
         call_count = 0
@@ -256,7 +256,7 @@ class TestRunLoop:
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         def stop_after_sleep(*args):
             listener.stop()
@@ -270,8 +270,8 @@ class TestRunLoop:
         assert handler.stats.events_received == 1
 
     @patch("r2g.cdc.pg_listener.time")
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_stop_method(self, mock_psycopg, mock_time, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_stop_method(self, mock_connect, mock_time, handler):
         mock_conn = MagicMock()
         mock_conn.closed = False
         mock_cursor = MagicMock()
@@ -279,7 +279,7 @@ class TestRunLoop:
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         mock_time.sleep.side_effect = lambda _: listener.stop()
 
@@ -290,8 +290,8 @@ class TestRunLoop:
 
 
 class TestSetupTeardown:
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_setup_creates_and_returns_status(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_setup_creates_and_returns_status(self, mock_connect, handler):
         mock_conn = MagicMock()
 
         # setup() calls: slot_exists → create_slot → slot_status
@@ -304,14 +304,14 @@ class TestSetupTeardown:
         mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         status = listener.setup()
         assert status["slot_name"] == "r2g_slot"
 
-    @patch("r2g.cdc.pg_listener.psycopg")
-    def test_teardown_drops_and_closes(self, mock_psycopg, handler):
+    @patch("r2g.cdc.pg_listener.pg_connect")
+    def test_teardown_drops_and_closes(self, mock_connect, handler):
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = (1,)
@@ -319,7 +319,7 @@ class TestSetupTeardown:
         mock_cursor.__exit__ = MagicMock(return_value=False)
         mock_conn.cursor.return_value = mock_cursor
         mock_conn.closed = False
-        mock_psycopg.connect.return_value = mock_conn
+        mock_connect.return_value = mock_conn
 
         listener = PGReplicationListener("postgresql://test", handler)
         listener._conn = mock_conn

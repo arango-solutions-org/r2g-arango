@@ -11,7 +11,7 @@ from typing import Literal
 from r2g.config import _base_pg_type_name, edge_end_collection, pg_type_to_json_type
 from r2g.connectors.base import table_output_file
 from r2g.log import get_logger
-from r2g.security import one_line, scrub_dsn_credentials
+from r2g.security import one_line, redact_connection_string, without_userinfo
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 logger = get_logger(__name__)
@@ -261,6 +261,16 @@ def _guarded(
     return f"{runner} {shlex.quote(label)} {policy} {command}"
 
 
+def _endpoint_default(endpoint: str) -> str:
+    """The line that sets ``ARANGO_ENDPOINT`` in a script that holds no secret: the endpoint
+    without its ``user:pass@`` (the script passes the user and password itself), or, where
+    a credential may still be in it, a line that asks for the variable."""
+    bare = without_userinfo(endpoint)[0]
+    if redact_connection_string(bare) != bare:
+        return ': "${ARANGO_ENDPOINT:?set it: the target endpoint is not a plain URL, so it is not written here}"'
+    return _bash_env_default("ARANGO_ENDPOINT", bare)
+
+
 def _bash_env_default(var_name: str, value: str) -> str:
     """A line that sets ``var_name`` to ``value`` unless the caller set it.
 
@@ -315,10 +325,7 @@ def _script_environment(
     secret_safe: bool,
 ) -> list[str]:
     return [
-        _bash_env_default(
-            "ARANGO_ENDPOINT",
-            scrub_dsn_credentials(endpoint) if secret_safe else endpoint,
-        ),
+        _endpoint_default(endpoint) if secret_safe else _bash_env_default("ARANGO_ENDPOINT", endpoint),
         _bash_env_default("ARANGO_DB", database),
         _bash_env_default("ARANGO_USER", username),
         # Exported because the commands read it as @ARANGO_PASSWORD@, which the

@@ -25,6 +25,7 @@ from r2g.cdc.handler import CDCHandler
 from r2g.cdc.kafka_parser import DebeziumParser, FlatJsonParser
 from r2g.cdc.models import ChangeEvent
 from r2g.log import get_logger
+from r2g.security import refuse_broker_credentials
 
 logger = get_logger(__name__)
 
@@ -78,6 +79,7 @@ class KafkaConsumer:
                 f"choose from {SUPPORTED_FORMATS}"
             )
 
+        refuse_broker_credentials(brokers)
         self.handler = handler
         self.brokers = brokers
         self.topics = topics or []

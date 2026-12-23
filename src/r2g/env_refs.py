@@ -23,6 +23,7 @@ NEVER_READ = frozenset({"R2G_SECRET_KEY", "R2G_API_TOKEN"})
 
 # What ``os.path.expandvars`` reads as a reference on POSIX.
 _REF_RE = re.compile(r"\$(?:(\w+)|\{([^}]*)\})", re.ASCII)
+_NAME_RE = re.compile(r"\$?[^\W\d]\w*", re.ASCII)
 _PREFIX_RE = re.compile(r"\w*[^\W_]\w*_\*", re.ASCII)
 
 
@@ -63,6 +64,16 @@ def may_read(name: str) -> bool:
     return False
 
 
+def _ignored_entries() -> int:
+    """How many entries of ``R2G_ENV_REFS`` list nothing. Counted, not quoted: a caller
+    sees the message, and an operator may have put a value where a name belongs."""
+    entries = [e.strip() for e in os.environ.get(ENV_REFS_ENV, "").split(",")]
+    return sum(
+        1 for e in entries
+        if e and not _NAME_RE.fullmatch(e) and not _PREFIX_RE.fullmatch(e.removeprefix("$"))
+    )
+
+
 def _refuse(names: Iterable[str]) -> None:
     refused = list(dict.fromkeys(names))
     own = [n for n in refused if n.upper() in NEVER_READ]
@@ -72,10 +83,14 @@ def _refuse(names: Iterable[str]) -> None:
             "used in a connection string or a catalog token."
         )
     if refused:
+        ignored = _ignored_entries()
         raise EnvRefError(
             f"{', '.join('$' + n for n in refused)} may not be read from the environment: "
             f"only variables listed in {ENV_REFS_ENV} are. To allow, set {ENV_REFS_ENV}="
-            f"{','.join(refused)} (comma-separated, added to any already listed) where r2g runs."
+            f"{','.join(refused)} (comma-separated, added to any already listed) where r2g runs. "
+            "If the $ is part of a password in a URL, write it as %24."
+            + (f" {ignored} of the entries in {ENV_REFS_ENV} is neither a name nor PREFIX_* "
+               "and is ignored." if ignored else "")
         )
 
 
@@ -110,20 +125,29 @@ def expand_env_vars(connection_string: str) -> str:
 
 
 def resolve_token(value: str) -> str:
-    """A stored catalog token: a value that starts with ``$`` names a variable to read.
+    """A stored catalog token: ``$VAR`` or ``${VAR}`` names a variable to read.
 
     Returned as written when the variable is not set; raises :class:`EnvRefError` when it
     is set but not listed.
     """
     if not value.startswith("$"):
         return value
-    name = value[1:]
+    name = value[2:-1] if value.startswith("${") and value.endswith("}") else value[1:]
     found = os.environ.get(name) if name else None
     if found is None:
         return value
     if not may_read(name):
         _refuse([name])
     return found
+
+
+def with_text(original: str, text: str, *, written: str, values: Iterable[str] = ()) -> str:
+    """``text``, made from ``original``, still knowing what was filled in and how it reads
+    as written, so it is masked and shown as ``original`` is. ``values`` adds the forms a
+    filled-in value took in ``text``."""
+    if isinstance(original, ExpandedString):
+        return ExpandedString(text, written, (*original.values, *values))
+    return text
 
 
 def shown(connection_string: str, path: object) -> str:

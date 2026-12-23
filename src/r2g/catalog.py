@@ -889,8 +889,7 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.projects:
             raise ValueError(f"Project '{name}' not found")
-        if "target_name" not in kwargs:
-            refuse_masked(arango_endpoint=kwargs.get("arango_endpoint"))
+        refuse_masked(arango_endpoint=kwargs.get("arango_endpoint"))
         project = catalog.projects[name]
         update_data = project.model_dump()
         kwargs.pop("name", None)

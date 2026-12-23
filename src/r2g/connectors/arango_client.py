@@ -30,6 +30,15 @@ class MaskingHTTPClient(DefaultHTTPClient):
             raise same_type_error(err, self._secrets) from None
 
 
+def _cannot_be_an_endpoint(host: str) -> bool:
+    """Whether ``host``, its ``user:pass@`` taken out, has no scheme, or a query or fragment
+    (the driver appends its paths after them), or what is left of a password with an
+    unencoded ``/``, ``?`` or ``#``."""
+    rest = host.partition("://")[2]
+    before, at, _ = rest.partition("@")
+    return "?" in host or "#" in host or ("@" in host and (not rest or ":" in before))
+
+
 def open_client(client_class: Callable[..., Any], endpoint: str, password: str = "") -> Any:
     """``client_class(hosts=endpoint)``, its errors masked now and on every request.
 
@@ -37,9 +46,8 @@ def open_client(client_class: Callable[..., Any], endpoint: str, password: str =
     """
     secrets = secrets_in(endpoint, {"password": password})
     hosts = ",".join(without_userinfo(host)[0] for host in endpoint.split(","))
-    if "@" in hosts or "#" in hosts:
-        # What is left of a password with an unencoded "/", "?" or "#", or of an endpoint
-        # with no scheme. No request to it can work, and the driver would log it whole.
+    if any(_cannot_be_an_endpoint(host) for host in hosts.split(",")):
+        # No request to it can work, and the driver would log it whole.
         raise ValueError(
             "Cannot use the ArangoDB endpoint: it is not a URL like https://host:8529 "
             "(leave the user and password out of it; the target has its own)"

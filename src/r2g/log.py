@@ -12,7 +12,7 @@ from structlog.processors import CallsiteParameter, CallsiteParameterAdder
 # Event-dict keys whose string values are secrets and should never be logged
 # verbatim, regardless of where they come from.
 _SENSITIVE_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|api[_-]?key|connection[_-]?string|dsn|conn[_-]?str|pg[_-]?conn)",
+    r"(password|passwd|passphrase|^pwd$|secret|token|authorization|credential|api[_-]?key|private[_-]?key|access[_-]?key|connection[_-]?string|dsn|conn[_-]?str|pg[_-]?conn)",
     re.IGNORECASE,
 )
 #: Event-dict keys whose values are connection strings, whether or not they read as a URL.
@@ -73,18 +73,27 @@ class _CurrentStream:
     was set up."""
 
     def __init__(self, name: str) -> None:
-        self._name = name
+        self.name = name
 
     def write(self, text: str) -> int:
-        return cast(int, getattr(sys, self._name).write(text))
+        return cast(int, getattr(sys, self.name).write(text))
 
     def flush(self) -> None:
-        getattr(sys, self._name).flush()
+        getattr(sys, self.name).flush()
+
+
+_STREAM = _CurrentStream("stdout")
+
+
+def log_to(stream: str) -> None:
+    """Send r2g's log to ``sys.<stream>`` from now on, loggers already in use included."""
+    _STREAM.name = stream
 
 
 def setup_logging(level: str = "INFO", json_output: bool = False, stream: str = "stdout") -> None:
     """Configure structlog, writing to ``sys.<stream>``."""
     # httpx logs every request's URL at INFO, and a library may give it one with user:pass@.
+    log_to(stream)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     log_level = getattr(logging, level.upper(), logging.INFO)
     shared_processors: list[Any] = [
@@ -104,7 +113,7 @@ def setup_logging(level: str = "INFO", json_output: bool = False, stream: str = 
         processors=shared_processors,
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _CurrentStream(stream))),
+        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _STREAM)),
         cache_logger_on_first_use=True,
     )
 

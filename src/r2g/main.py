@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import typer
+import typer.core
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn
@@ -21,19 +22,34 @@ from r2g.config import (
     refuse_unreachable_edges,
     selected_keys,
 )
+from r2g.env_refs import EnvRefError
 from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
-from r2g.log import get_logger, setup_logging
+from r2g.log import get_logger, log_to, setup_logging
 from r2g.security import redact_connection_string
 from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
 from r2g.types import EdgeDefinition, MappingConfig, Schema
 
-app = typer.Typer(help="R2G-ETL: Relational to Graph Pipeline", pretty_exceptions_show_locals=False)
+
+class _Commands(typer.core.TyperGroup):
+    """Every command, with one answer to a ``$VAR`` the operator has not listed."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except EnvRefError as err:
+            console.print(f"[red]{escape(str(err))}[/red]")
+            raise typer.Exit(code=1) from None
+
+
+app = typer.Typer(
+    help="R2G-ETL: Relational to Graph Pipeline", cls=_Commands, pretty_exceptions_show_locals=False
+)
 source_app = typer.Typer(help="Manage data sources")
 project_app = typer.Typer(help="Manage projects")
 catalog_app = typer.Typer(help="Connect to external data catalogs (discovery)")
@@ -1205,6 +1221,8 @@ def ingest_schema(
         schema.save_to_file(output)
         console.print(f"Schema metadata saved to [bold]{output}[/bold]")
 
+    except EnvRefError:
+        raise
     except Exception as e:
         log.exception("ingest_schema_failed")
         console.print(f"[red]Error:[/red] {e}")
@@ -1583,6 +1601,8 @@ def stream(
 
     except typer.Exit:
         raise
+    except EnvRefError:
+        raise
     except Exception as e:
         from r2g.mapping_provenance import MappingProvenanceError
 
@@ -1866,11 +1886,14 @@ def dump_tables(
     from psycopg import sql as pg_sql
 
     from r2g.connectors.base import create_source_connector, table_output_file
+    from r2g.connectors.postgres import pg_connect
+    from r2g.env_refs import expand_env_vars
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     try:
+        connection_string = expand_env_vars(connection_string)
         pg_schema_name = schema_filter or "public"
         connector = create_source_connector(
             "postgresql", connection_string, schema_name=pg_schema_name
@@ -1892,7 +1915,7 @@ def dump_tables(
         console.print(f"[green]Dumping {len(table_names)} tables from PostgreSQL to {output_dir}/[/green]")
 
         try:
-            conn = psycopg.connect(connection_string)
+            conn = pg_connect(connection_string)
         except psycopg.Error as err:
             from r2g.security import connection_error, secrets_in
 
@@ -1913,6 +1936,8 @@ def dump_tables(
                 console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({row_count} rows)")
 
         console.print(f"[green]Done. {len(table_names)} CSV files written to {output_dir}/[/green]")
+    except EnvRefError:
+        raise
     except Exception as e:
         log.exception("dump_tables_failed")
         console.print(f"[red]Failed to dump tables:[/red] {e}")
@@ -2448,14 +2473,10 @@ def cdc_start(
             raise typer.Exit(code=1)
         _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
-        from r2g.env_refs import EnvRefError, expand_env_vars
+        from r2g.env_refs import expand_env_vars
 
         # As loading reads the same catalog entry: the $VAR / ${VAR} R2G_ENV_REFS lists.
-        try:
-            source_conn = expand_env_vars(source.connection_string)
-        except EnvRefError as err:
-            console.print(f"[red]{err}[/red]")
-            raise typer.Exit(code=1)
+        source_conn = expand_env_vars(source.connection_string)
         if source_type not in ("postgresql", "snowflake", "delta"):
             console.print(
                 f"[red]cdc-start reads changes from PostgreSQL, Snowflake or Delta Lake; "
@@ -3109,6 +3130,7 @@ def mcp_cmd(
         raise typer.Exit(code=1)
 
     if transport != "sse":
+        log_to("stderr")  # stdout carries the protocol
         mcp_app.run(transport="stdio")
         return
 
@@ -3375,6 +3397,8 @@ def source_snapshot(
                     console.print(f"[yellow]Modified tables:[/yellow] {', '.join(diff['modified_tables'].keys())}")
         elif compare_last and previous is None:
             console.print("[dim]No previous snapshot to compare against.[/dim]")
+    except EnvRefError:
+        raise
     except Exception as e:
         log.exception("source_snapshot_failed")
         console.print(f"[red]Snapshot failed:[/red] {e}")
@@ -3583,6 +3607,8 @@ def source_suggest_keys(
                 min_fk_confidence=min_fk_confidence,
             )
             stats = probe.stats
+    except EnvRefError:
+        raise
     except Exception as e:  # noqa: BLE001
         log.exception("source_suggest_keys_failed")
         console.print(f"[red]Key suggestion failed:[/red] {e}")
@@ -3962,6 +3988,8 @@ def shared_keys_infer(
             snap = mgr.get_latest_snapshot(source_name)
             try:
                 sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+            except EnvRefError:
+                raise
             except Exception as err:  # noqa: BLE001
                 console.print(f"[yellow]Sampler init failed for '{source_name}': {err}[/yellow]")
                 sampler = None
@@ -4166,17 +4194,13 @@ def source_analyze_denorm(
 def _get_catalog_provider(mgr, name: str):
     """Build a live catalog provider from a registered catalog config, or exit."""
     from r2g.catalogs.base import create_catalog_provider
-    from r2g.env_refs import EnvRefError, resolve_token
+    from r2g.env_refs import resolve_token
 
     cfg = mgr.get_catalog(name)
     if cfg is None:
         console.print(f"[red]Catalog '{name}' not found.[/red] Register it with `r2g catalog add`.")
         raise typer.Exit(code=1)
-    try:
-        token = resolve_token(cfg.token) if cfg.token else None
-    except EnvRefError as err:
-        console.print(f"[red]{err}[/red]")
-        raise typer.Exit(code=1)
+    token = resolve_token(cfg.token) if cfg.token else None
     return create_catalog_provider(
         cfg.provider_type,
         cfg.endpoint,
@@ -4192,7 +4216,7 @@ def catalog_add(
     provider_type: str = typer.Option("openmetadata", "--type", help="Catalog type: openmetadata"),
     endpoint: str = typer.Option(..., "--endpoint", help="Catalog base URL, e.g. http://localhost:8585"),
     token: str = typer.Option(
-        "", "--token", help="API token (or $ENV_VAR reference); stored encrypted"
+        "", "--token", help="API token, or a $ENV_VAR reference that R2G_ENV_REFS lists; stored encrypted"
     ),
     description: str = typer.Option("", "--description", help="Description"),
 ) -> None:
@@ -4283,7 +4307,7 @@ def catalog_import_source(
 
     Credentials are NOT taken from the catalog: the generated connection string
     uses ``$R2G_DB_USER`` / ``$R2G_DB_PASSWORD`` placeholders that r2g resolves
-    from the environment at connect time.
+    from the environment at connect time; list both in ``R2G_ENV_REFS``.
     """
     mgr = _get_catalog()
     provider = _get_catalog_provider(mgr, name)

@@ -21,6 +21,7 @@ PG has two fast paths we care about:
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -29,7 +30,8 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row, tuple_row
 
-from r2g.security import connection_error, secrets_in
+from r2g.env_refs import ENV_REFS_ENV, may_read
+from r2g.security import connection_error, same_type_error, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 
@@ -95,6 +97,35 @@ def annotate_partition_metadata(
                 parent.foreign_keys.append(fk)
 
 
+def pg_connect(connection_string: str, **kwargs: Any) -> "psycopg.Connection[Any]":
+    """``psycopg.connect``, except that libpq reads ``PGPASSWORD`` only when
+    ``R2G_ENV_REFS`` lists it.
+
+    libpq sends that variable to whatever host the string names when the string gives no
+    password, and whoever adds a source chooses the host. An empty password makes libpq
+    skip the variable (and a service file's password) and still read the password file,
+    whose entries are for one host each.
+    """
+    withheld = False
+    if os.environ.get("PGPASSWORD") and not may_read("PGPASSWORD"):
+        try:
+            withheld = "password" not in psycopg.conninfo.conninfo_to_dict(connection_string)
+        except psycopg.Error:
+            pass  # connect refuses it below, before it reaches a host
+    if withheld:
+        kwargs["password"] = ""
+    try:
+        return psycopg.connect(connection_string, **kwargs)
+    except psycopg.Error as err:
+        if not withheld or "password" not in str(err):
+            raise
+        raise same_type_error(
+            type(err)(f"{str(err).strip()} (PGPASSWORD is set but was not used: "
+                      f"{ENV_REFS_ENV} does not list it)"),
+            secrets_in(connection_string),
+        ) from None
+
+
 def preview_table_rows(
     connection_string: str,
     schema_name: str,
@@ -119,7 +150,7 @@ def preview_table_rows(
         sql.Identifier(table_name),
     )
     try:
-        conn = psycopg.connect(connection_string, row_factory=dict_row)
+        conn = pg_connect(connection_string, row_factory=dict_row)
     except Exception as err:
         raise connection_error(
             "Failed to connect to PostgreSQL", err, secrets_in(connection_string)
@@ -149,7 +180,7 @@ class PostgresConnector:
         schema = Schema()
 
         try:
-            with psycopg.connect(self.connection_string, row_factory=dict_row) as conn:
+            with pg_connect(self.connection_string, row_factory=dict_row) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -302,7 +333,7 @@ class PostgresSession:
     def connection(self) -> "psycopg.Connection[dict[str, Any]]":
         if self._conn is None:
             try:
-                self._conn = psycopg.connect(
+                self._conn = pg_connect(
                     self.connection_string,
                     row_factory=dict_row,
                     autocommit=False,
