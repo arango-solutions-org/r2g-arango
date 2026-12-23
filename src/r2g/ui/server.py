@@ -59,6 +59,7 @@ from r2g.ontology_import import (
 from r2g.security import (
     LOOPBACK_HOSTS,
     redact,
+    redact_asset_dump,
     redact_project_dump,
     resolve_env_ref,
     secrets_in,
@@ -2944,7 +2945,7 @@ def create_app(
             raise
         except Exception as e:
             raise HTTPException(status_code=502, detail=_safe_detail(e))
-        return [a.model_dump() for a in assets]
+        return [redact_asset_dump(a.model_dump()) for a in assets]
 
     @app.post("/api/catalogs/{name}/import-source", status_code=201)
     async def import_catalog_source(name: str, body: CatalogImportRequest):

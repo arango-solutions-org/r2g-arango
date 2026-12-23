@@ -476,7 +476,14 @@ def without_userinfo(url: str) -> tuple[str, tuple[str, str] | None]:
     if "@" not in parts.netloc:
         return url, None
     bare = urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+    if not user and not password:  # ``http://@host``: nothing to authenticate with
+        return bare, None
     return bare, (unquote(user or ""), unquote(password or ""))
+
+
+#: ``***`` where a display puts it for a credential: the whole of a value, or after a ``:``
+#: or ``=`` and before what ends one. A real password may hold ``***`` among other characters.
+_MASK_AS_VALUE_RE = re.compile(r"(?:^|[:=])\*{3}(?=$|[@;&\s])|" + re.escape("%2A%2A%2A"))
 
 
 def refuse_masked(**values: Any) -> None:
@@ -484,12 +491,28 @@ def refuse_masked(**values: Any) -> None:
     the CLI and sent back would replace the credential it stands for."""
     for name, value in values.items():
         if isinstance(value, dict):
-            refuse_masked(**{f"{name}.{k}": v for k, v in value.items()})
-        elif isinstance(value, str) and (SECRET_MASK in value or _MASKED_IN_QUERY in value):
+            refuse_masked(**{
+                f"{name}.{k}": v for k, v in value.items() if str(k).lower() not in _SHOWN_PARAMS
+            })
+        elif isinstance(value, (list, tuple)):
+            refuse_masked(**{f"{name}[{i}]": v for i, v in enumerate(value)})
+        elif isinstance(value, str) and (
+            value.strip() == SECRET_MASK
+            if name in ("password", "token") else _MASK_AS_VALUE_RE.search(value)
+        ):
             raise ValueError(
                 f"{name.replace('_', ' ')} holds '***', r2g's mask for a hidden credential; "
                 "enter the real value"
             )
+
+
+def refuse_broker_credentials(brokers: str) -> None:
+    """Refuse a broker list with ``user:pass@`` in it. Kafka takes none there, and its C
+    client prints the list to stderr, where r2g cannot mask it."""
+    if "@" in brokers:
+        raise ValueError(
+            "The Kafka broker list holds a user or password (an '@'); give host:port only"
+        )
 
 
 def resolve_env_ref(value: str) -> str:
@@ -567,6 +590,21 @@ def redact_catalog_dump(dump: dict) -> dict:
     out["token"] = redact_for_display(out.get("token") or "")
     if out.get("endpoint"):
         out["endpoint"] = redact_connection_string(str(out["endpoint"]))
+    return out
+
+
+#: What a catalog asset's ``connection_hint`` says besides addresses.
+_SHOWN_HINTS = frozenset({"servicetype", "database", "schema"})
+
+
+def redact_asset_dump(dump: dict) -> dict:
+    """Return a copy of a serialized ``CatalogAsset`` with its service's addresses masked:
+    a catalog may hold ``user:pass@`` in a broker list, a registry URL or a host."""
+    out = dict(dump)
+    out["connection_hint"] = {
+        k: v if str(k).lower() in _SHOWN_HINTS or v is None else redact_connection_string(str(v))
+        for k, v in (out.get("connection_hint") or {}).items()
+    }
     return out
 
 
@@ -796,13 +834,21 @@ def _show_plain(text: str, source_type: str | None = None) -> str:
     """A string with no scheme or ``=``: shown when it reads as a path or a broker or host
     list. Anything else (``root:12345678``, ``password hunter2``) may be a password."""
     if source_type in _PATH_SOURCES:
+        # A database's string saved under the wrong type, or a URL without its scheme.
         rooted = _PLAIN_PATH_RE.match(text) or _WINDOWS_PATH_RE.match(text)
-        return SECRET_MASK if re.search(r":[^/\\]*@" if rooted else r"[@:]", text) else text
+        suspect = r"\?|:[^/\\]*@" if rooted else r"[?@:;]"
+        spaced_pairs = not rooted and "=" in text and bool(re.search(r"\s", text))
+        if spaced_pairs or re.search(suspect, text) or scrub_dsn_credentials(text) != text:
+            return SECRET_MASK
+        return text
     if source_type not in (None, "kafka"):
         return SECRET_MASK  # a database's connection string is a URL or key=value pairs
     if _hosts_ok(text) or _WINDOWS_PATH_RE.fullmatch(text) or _PLAIN_PATH_RE.fullmatch(text):
         return text
     return SECRET_MASK
+
+
+_URL_LIST_RE = re.compile(r",(?=[A-Za-z][\w+.\-]{0,30}://)")
 
 
 def redact_connection_string(url: str, *, source_type: str | None = None) -> str:
@@ -826,6 +872,10 @@ def redact_connection_string(url: str, *, source_type: str | None = None) -> str
         return SECRET_MASK
     if _ENV_REF_RE.fullmatch(text):
         return text
+    urls = _URL_LIST_RE.split(text)
+    if len(urls) > 1:  # several coordinators, or brokers, each with its scheme
+        shown = [redact_connection_string(u, source_type=source_type) for u in urls]
+        return SECRET_MASK if SECRET_MASK in shown else ",".join(shown)
     if _SCHEME_RE.match(text) and ("//" in text or "?" in text or "@" in text):
         return _show_url(text, _SAFE_LOCATION_RE if source_type in _PATH_SOURCES else _SAFE_PATH_RE)
     if source_type in _PATH_SOURCES:

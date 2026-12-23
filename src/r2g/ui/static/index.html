@@ -1892,7 +1892,7 @@ function _normalizeEndpoint(ep) {
 
 // The server masks a credential in an endpoint as ***: such an endpoint can be read, not
 // used or copied, and one masked whole does not say which cluster it is.
-function _isMasked(ep) { return String(ep || '').includes('***'); }
+function _isMasked(ep) { return /\*{3}|%2A%2A%2A/.test(String(ep || '')); }
 
 function _sameEndpoint(a, b) {
   return _normalizeEndpoint(a) === _normalizeEndpoint(b) && String(a || '').trim() !== '***';
@@ -2815,7 +2815,7 @@ function openProjectDatabase(name) {
   if (!tgt) { toast('No target database is configured for this project', 'error'); return; }
   if (tgt.endpoint === '***') { toast('The target endpoint is hidden because it may hold a credential', 'error'); return; }
   // user:***@ is the server's mask, not a login.
-  const url = `${tgt.endpoint.replace(/^(\w+:\/\/)[^/@]*@/, '$1')}/_db/${encodeURIComponent(tgt.database)}/_admin/aardvark/index.html#collections`;
+  const url = `${tgt.endpoint.split(',')[0].replace(/^(\w+:\/\/)[^/@]*@/, '$1')}/_db/${encodeURIComponent(tgt.database)}/_admin/aardvark/index.html#collections`;
   window.open(url, '_blank', 'noopener');
   toast('Opening ' + tgt.database + ' in ArangoDB\u2026', 'info');
 }

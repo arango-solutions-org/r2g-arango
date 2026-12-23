@@ -85,7 +85,7 @@ def _jailed_save_path(catalog_root: Path, save_path: str) -> Path:
     return target
 
 
-from r2g.security import redact_project_dump, resolve_env_ref  # noqa: E402
+from r2g.security import redact_asset_dump, redact_project_dump, resolve_env_ref  # noqa: E402
 from r2g.security import redact_source_dump as _redact_source  # noqa: E402
 from r2g.security import redact_target_dump as _redact_target  # noqa: E402
 
@@ -344,7 +344,7 @@ def catalog_browse(
     return {
         "catalog": name,
         "count": len(assets),
-        "assets": [a.model_dump(mode="json") for a in assets],
+        "assets": [redact_asset_dump(a.model_dump(mode="json")) for a in assets],
     }
 
 

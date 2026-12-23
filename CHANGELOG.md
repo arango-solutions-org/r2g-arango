@@ -80,7 +80,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver's error in the Studio's load status and load history, target introspection, MCP
   `start_load` and the streaming, CDC and Kafka commands. All of r2g's ArangoDB connections now
   mask their errors, keep the error's type for retries, and refuse such an endpoint before the
-  driver sees it. `r2g stream` printed the endpoint as written, and its `--pg-conn` when that was a
+  driver sees it. An endpoint with an empty user (`http://@host`) still sends the catalog's token. `r2g stream` printed the endpoint as written, and its `--pg-conn` when that was a
   `key=value` string; both are masked. Credentials in a catalog's or an LLM's URL are passed beside
   it, so the HTTP client's request log, which `r2g mcp` turns on, no longer holds them. The Studio's
   log of a failed load holds the call stack, without the text of the exceptions behind it.
@@ -88,13 +88,25 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an endpoint as displayed, so masking it would have saved `https://root:***@host` as the new
   target's endpoint. The form now names the target to copy from (`endpoint_from` in
   `POST /api/targets`), and a source, target, project or catalog cannot be saved with `***` in its
-  connection string, endpoint, password, token or parameters. "Copy endpoint" is off for a masked one.
+  connection string, endpoint, password, token or parameters (a real password may contain `***`). "Copy endpoint" is off for a masked one.
 - **A password in the wrong part of a connection string is not shown.** A string that is not a URL,
   a path or a broker list (`password hunter2`), a "port" no host can have (`root:12345678`), and a
   user, host or path hiding an encoded separator (`user%3Apass@host`) are shown as `***`; for a
   database source, so is anything but a URL or `key=value` string. A Delta source's location shows
   `s3://KEY:***@bucket` and no signature (`?sig=`) in errors, logs and `cdc-start` output, and a data
-  catalog's `params` show their names only.
+  catalog's `params` show their names only. A database string saved as a CSV or Delta source by
+  mistake is shown as `***`. Several coordinators or brokers, each with a scheme, are masked one by one.
+- **Browsing a data catalog no longer returns its services' credentials.** MCP `catalog_browse` and the
+  Studio's catalog browser returned a service's broker list, schema-registry URL and host as the
+  catalog holds them, `user:pass@` included.
+- **The Studio's arangoimport script never holds an endpoint credential.** It is written with the
+  endpoint less its `user:pass@` (it held `***:***@`, which cannot work); where the endpoint is not a
+  plain URL, the script asks for `ARANGO_ENDPOINT`.
+- **Breaking: addresses with credentials where none belong are refused.** A Delta source's root with a
+  user, password or query: it named the table's state in ArangoDB, credential included, and
+  object-store credentials are read from the environment. An ArangoDB endpoint with a query. A Kafka
+  broker list with an `@`: Kafka takes none, and its C client printed the list to stderr.
+- **`r2g mcp` over stdio logs to stderr.** stdout carries the protocol.
 - **Log redaction covers more.** Nested values, credentials without a `scheme://`, passwords with
   spaces, parameters named as secrets (`?password=`, `sig=`, `token=`) and the messages in a logged
   traceback are scrubbed; tracebacks are plain text, since colour codes split a password from what

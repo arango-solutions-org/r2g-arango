@@ -9,6 +9,7 @@ import logging
 import re
 import sys
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -126,7 +127,8 @@ def web():
 
 @pytest.mark.parametrize("text", [
     f"password {SECRET}", "root:12345678", f"root:{SECRET}", f"scott/{SECRET}",
-    "mysql://root:12345678", "mysql://root:99999/db",
+    "mysql://root:12345678", "mysql://root:99999/db", "postgresql://root:99999/db",
+    f"http://a:8529,http://root:{SECRET}",
     f"mysql://user%3A{SECRET}@h/db", f"mysql://user%253A{SECRET}@h/db",
     f"sqlserver://user%40{SECRET}@h/db", f"snowflake://u%2F{SECRET}@acct/db",
     f"https://u%3A{SECRET}@h:8529", f"mysql://h%3A{SECRET}/db", f"mysql://h/db%3A{SECRET}",
@@ -144,7 +146,8 @@ def test_a_database_string_that_is_no_url_is_not_shown(source_type):
 @pytest.mark.parametrize(("text", "source_type"), [
     ("/data/my files", None), ("~/csv", None), ("../x/y", None), ("a:9092,b:9092", None),
     ("My Data/2024", "csv"), ("/home/me@work/lake", "delta"), ("a:9092,b:9092", "kafka"),
-    ("s3://bucket/year=2024/t", "delta"), ("$PG_CONN", "postgresql"),
+    ("s3://bucket/year=2024/t", "delta"), ("$PG_CONN", "postgresql"), ("data/year=2024", "csv"),
+    ("http://a:8529,http://b:8529", None), ("SASL_SSL://a:1,SASL_SSL://b:1", "kafka"),
 ])
 def test_paths_and_brokers_are_shown(text, source_type):
     assert redact_connection_string(text, source_type=source_type) == text
@@ -494,7 +497,7 @@ def test_a_delta_location_stays_out_of_reader_errors(delta_reader):
         lib.DeltaTable.side_effect = kind(f"no table at {LOCATION}, key aB3optionKey")
         with pytest.raises(Exception) as err:
             reader.describe(LOCATION)
-        text = str(err.value)
+        text = "".join(traceback.format_exception(err.value))
         assert "s3://AKIA:***@bucket/lake/orders" in text
         assert SECRET not in text and "aB3optionKey" not in text and err.value.__suppress_context__
     lib.DeltaTable.side_effect = None
@@ -509,7 +512,7 @@ def test_a_delta_location_stays_out_of_reader_errors(delta_reader):
         broken.side_effect = OSError(f"403 for {LOCATION}")
         with pytest.raises(Exception) as err:
             call()
-        assert SECRET not in str(err.value)
+        assert SECRET not in "".join(traceback.format_exception(err.value))
 
 
 def test_a_delta_location_stays_out_of_listener_errors_and_logs():
@@ -817,3 +820,279 @@ def test_the_studio_masks_a_load_error_and_logs_the_stack_alone(studio, catalog,
     assert failed["error"] == "password *** refused" and "in fail" in failed["traceback"]
     assert SECRET not in str(logs)
     assert CatalogManager(str(tmp_path)).get_history("p")[0].error_message == "password *** refused"
+
+
+# ── Findings of the seventh review ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("source_type", ["csv", "delta"])
+@pytest.mark.parametrize("text", [
+    f"host=h user=u password={SECRET}", f"Server=h;UID=sa;PWD={SECRET}", f"/lake/c?sig={SECRET}",
+    f"acct.blob.core.windows.net/c?sv=1&sig={SECRET}", f"/lake/c?key={SECRET}",
+    f"host=h passwrd={SECRET}", f"u;{SECRET}", f"c?{SECRET}", f"data/password={SECRET}",
+    f"/data/password={SECRET}",
+])
+def test_a_database_string_saved_as_a_folder_is_not_shown(studio, mcp, source_type, text):
+    made = studio.post("/api/sources", json={
+        "name": "s", "source_type": source_type, "connection_string": text})
+    assert made.status_code == 201
+    for out in (made.text, studio.get("/api/sources").text, str(mcp.list_sources())):
+        assert SECRET not in out
+    assert SECRET not in redact(f"no table at {text}", secrets_in(text, source_type=source_type))
+
+
+def test_several_coordinators_are_masked_one_by_one():
+    assert redact_connection_string(f"http://u:{SECRET}@a:1,http://b:2") == "http://u:***@a:1,http://b:2"
+
+
+def test_browsing_a_catalog_masks_its_services_addresses(studio, mcp, catalog, monkeypatch):
+    pytest.importorskip("httpx")
+    from r2g.catalogs.openmetadata import OpenMetadataProvider
+
+    def service(name, kind, **config):
+        return {"name": name, "fullyQualifiedName": name, "serviceType": kind,
+                "connection": {"config": config}}
+
+    services = {
+        "/services/databaseServices": [service("pg", "Postgres", hostPort=f"u:{SECRET}@h:5432")],
+        "/services/messagingServices": [service(
+            "k", "Kafka", bootstrapServers=f"SASL_SSL://u:{SECRET}@b:9092",
+            schemaRegistryURL=f"https://key:{SECRET}@reg:8081")],
+    }
+    monkeypatch.setattr(OpenMetadataProvider, "_get_all", lambda self, path, params: services[path])
+    catalog.add_catalog("om", "openmetadata", "http://h")
+    for out in (studio.get("/api/catalogs/om/browse").text, str(mcp.catalog_browse("om"))):
+        assert SECRET not in out and "https://key:***@reg:8081" in out and "Postgres" in out
+
+
+def test_a_secret_safe_script_holds_no_endpoint_credential():
+    import subprocess
+
+    from r2g.generators.arangoimport import _script_environment
+
+    def line(endpoint):
+        return _script_environment(endpoint=endpoint, database="d", username="u", password=SECRET,
+                                   secret_safe=True)[0]
+
+    for endpoint in (f"http://root:{SECRET}", f"root:{SECRET}", f"http://h:8529?key={SECRET}",
+                     f"http://root:{SECRET}/x@h"):
+        text = line(endpoint)
+        assert SECRET not in text and "***" not in text
+        unset = subprocess.run(["bash", "-c", text], capture_output=True, text=True, env={})
+        assert unset.returncode != 0 and "set it" in unset.stderr
+        assert subprocess.run(["bash", "-c", text], env={"ARANGO_ENDPOINT": "http://x"}).returncode == 0
+    assert line(f"https://root:{SECRET}@h:8529").endswith("ARANGO_ENDPOINT=https://h:8529")
+
+
+@pytest.mark.parametrize("root", [
+    f"s3://KEY:{SECRET}@b/lake", f"s3://{SECRET}@b/lake", f"az://c/lake?sig={SECRET}",
+    f"abfss://c:{SECRET}@a.dfs.core.windows.net/l", f"s3://b/x#{SECRET}",
+])
+def test_a_delta_root_with_a_credential_is_refused(root):
+    from r2g.cdc.delta_listener import DeltaCaptureError, resolve_root
+
+    with pytest.raises(DeltaCaptureError, match="holds a credential or a query") as err:
+        resolve_root(root)
+    assert SECRET not in str(err.value)
+    good = "abfss://container@acct.dfs.core.windows.net/lake"
+    assert resolve_root(good) == good and resolve_root("s3://b/lake/") == "s3://b/lake"
+
+
+@pytest.mark.parametrize("endpoint", [
+    f"http://{DOWN}?token={SECRET}", f"http://{DOWN}#{SECRET}", f"root:{SECRET}@h:9",
+    f"http://root:{SECRET}/x@h:9",
+])
+def test_an_endpoint_with_a_query_is_refused_before_the_driver(endpoint):
+    from r2g.connectors.arango_client import open_client
+
+    made = MagicMock()
+    with pytest.raises(ValueError, match="is not a URL like") as err:
+        open_client(made, endpoint)
+    assert SECRET not in str(err.value) and not made.called
+    open_client(made, "http://proxy/a@b")
+    assert made.call_args.kwargs["hosts"] == "http://proxy/a@b"
+
+
+def test_kafka_brokers_with_a_credential_are_refused():
+    pytest.importorskip("confluent_kafka")
+    from r2g.cdc.kafka_consumer import KafkaConsumer
+
+    with pytest.raises(ValueError, match="give host:port only") as err:
+        KafkaConsumer(MagicMock(), brokers=f"SASL_SSL://u:{SECRET}@b:1")
+    assert SECRET not in str(err.value)
+
+
+@pytest.mark.parametrize("userinfo", ["@", ":@"])
+def test_an_empty_user_leaves_the_catalog_token_in_place(web, userinfo):
+    om(f"http://{userinfo}{web.host}", "tok").list_data_sources()
+    assert web.seen[0].headers["Authorization"] == "Bearer tok"
+
+
+def test_a_real_value_may_hold_three_stars(catalog):
+    catalog.add_target("t", "http://h:1", "db", password="ab:***")
+    catalog.add_source("s", "mysql", "mysql://u:ab***cd@h/d")
+    catalog.add_source("c", "csv", "/x", source_params={"null_values": "***"})
+    for write in (
+        lambda: catalog.add_source("s2", "csv", "/x", source_params={"k": ["a", "***"]}),
+        lambda: catalog.add_source("s2", "postgresql", "host=h password=*** user=u"),
+        lambda: catalog.add_source("s2", "sqlserver", "Server=h;PWD=***;UID=u"),
+    ):
+        with pytest.raises(ValueError, match="mask"):
+            write()
+
+
+def test_the_log_moves_to_stderr_for_loggers_in_use(capsys):
+    from r2g.log import log_to, setup_logging
+
+    setup_logging()
+    log = structlog.get_logger("x")
+    log.info("one", pwd=SECRET, authorization=SECRET, private_key=SECRET)
+    log_to("stderr")
+    try:
+        log.info("two")
+    finally:
+        log_to("stdout")
+    done = capsys.readouterr()
+    assert "one" in done.out and SECRET not in done.out
+    assert "two" in done.err and "two" not in done.out
+
+
+def test_mcp_over_stdio_keeps_the_log_off_stdout():
+    pytest.importorskip("mcp")
+    from r2g import log as r2g_log
+
+    with patch("r2g.mcp_server.mcp.run") as run:
+        run.side_effect = lambda **kw: seen.append(r2g_log._STREAM.name)
+        seen: list[str] = []
+        run_cli("mcp")
+    r2g_log.log_to("stdout")
+    assert seen == ["stderr"]
+
+
+def test_no_delta_reader_error_shows_the_location(delta_reader):
+    """In its message or in the exceptions a traceback prints behind it."""
+    reader, lib = delta_reader
+    table = lib.DeltaTable.return_value
+    on = SimpleNamespace(configuration={"delta.enableChangeDataFeed": "true"}, id="i")
+    off = SimpleNamespace(configuration={}, id="i")
+    said: list[str] = []
+
+    def fails(call):
+        with pytest.raises(Exception) as err:
+            call()
+        text = "".join(traceback.format_exception(err.value))
+        assert SECRET not in text, text
+        said.append(str(err.value))
+
+    def changes():
+        return list(reader.read_changes(LOCATION, 1, 1))
+
+    table.version.return_value = 1
+    table.metadata.return_value = on
+    table.history.return_value = []
+    fails(lambda: reader.describe(LOCATION))
+    fails(lambda: list(reader.read_changes(LOCATION, 1, 2)))
+    table.metadata.return_value = off
+    fails(changes)
+    table.metadata.return_value = on
+    denied = OSError(f"403 for {LOCATION}")
+    table.load_as_version.side_effect = denied
+    fails(changes)
+    table.load_as_version.side_effect = None
+    table.load_cdf.side_effect = denied
+    fails(changes)
+    table.load_cdf.side_effect = OSError(f"Object at location {LOCATION} not found")
+    fails(changes)
+    table.load_cdf.side_effect = None
+    batches = MagicMock()
+    reader._pa.RecordBatchReader = SimpleNamespace(from_stream=lambda s: batches)
+    batches.read_next_batch.side_effect = denied
+    fails(changes)
+    for row in ({"_change_type": "nonsense"}, None):
+        def read_batch(row=row):
+            kind = re.search("'(.*)'", table.load_cdf.call_args.kwargs["predicate"]).group(1)
+            return SimpleNamespace(to_pylist=lambda: [row or {"_change_type": kind}])
+        batches.read_next_batch.side_effect = read_batch
+        fails(changes)
+    for words, text in zip(("no commit time in its history", "past the latest", "feed was off",
+                            "cannot be loaded", "cannot be read", "its history is gone",
+                            "cannot be read", "asked for",
+                            "a change with no commit time"), said, strict=True):
+        assert words in text and "s3://AKIA:***@bucket" in text
+
+
+def test_the_delta_listeners_log_lines_show_the_masked_location(monkeypatch):
+    from r2g.cdc import delta_listener as dl
+
+    listener = dl.DeltaLakeListener.__new__(dl.DeltaLakeListener)
+    listener.handler, listener.recorder, listener.reader = MagicMock(), MagicMock(), MagicMock()
+    listener.schema, listener.mapping, listener.batch_size = MagicMock(), MagicMock(), 10
+    listener.handler.stats.deltas_failed = 0
+    listener.insert_only = frozenset()
+    target = dl.DeltaTarget("orders", LOCATION)
+    info = SimpleNamespace(version=2, table_id="i", timestamp=None)
+    monkeypatch.setattr(dl, "why_not_resyncable", lambda *a, **k: None)
+    monkeypatch.setattr(dl, "selected_keys", lambda m: {})
+    monkeypatch.setattr(dl, "apply_rows_as_inserts", lambda *a, **k: MagicMock(rows_read=1))
+    monkeypatch.setattr(dl, "sweep_owned", lambda *a, **k: (0, 0))
+    monkeypatch.setattr(dl, "_position", lambda version, info: {})
+    monkeypatch.setattr(dl, "StreamWatermark", MagicMock())
+    with capture_logs() as logs:
+        listener.resync(target, info, MagicMock(), "first sync")
+        listener.reader.read_changes.return_value = iter([])
+        listener._apply_versions(target, 1, info)
+    assert [e["event"] for e in logs] == [
+        "delta_cdc_resyncing", "delta_cdc_resynced", "delta_cdc_versions_applied"]
+    assert {e["location"] for e in logs} == {"s3://AKIA:***@bucket/lake/orders"}
+    listener.recover = False
+    with pytest.raises(dl.DeltaCaptureError) as err:
+        listener._lost(target, info, MagicMock(), "gone")
+    assert SECRET not in str(err.value)
+
+
+def test_the_studio_page_treats_a_mask_as_no_address():
+    """Runs the page's own functions."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    page = (Path(sys.modules["r2g"].__file__).parent / "ui/static/index.html").read_text()
+
+    def function(name: str) -> str:
+        start = page.index(f"function {name}(")
+        return page[start:page.index("\n}", start) + 2]
+
+    script = "\n".join(map(function, (
+        "_normalizeEndpoint", "_isMasked", "_sameEndpoint", "_clusterLabel", "_linkedProjects",
+        "renderTargets", "_menuTargetCluster", "openProjectDatabase",
+    ))) + """
+let opened = [], form = null, said = [], tgt = null;
+const panel = {innerHTML: ''};
+const document = {getElementById: () => panel};
+const window = {_collapsedClusters: new Set(), open: u => opened.push(u), _projectsCache: [
+  {name: 'p', arango_endpoint: '***', arango_database: 'd'},
+  {name: 'q', arango_endpoint: 'http://127.0.0.1:1/', arango_database: 'd'}]};
+const _htmlEscape = s => String(s), toast = m => said.push(m), _resolveProjectTarget = () => tgt;
+const menuCopy = (label, value) => ({label, value}), openNewTargetForm = f => { form = f; };
+renderTargets([{name: 'a', endpoint: '***', database: 'd'}, {name: 'b', endpoint: '***', database: 'd'},
+               {name: 'c', endpoint: 'http://localhost:1', database: 'd'}]);
+const clusters = (panel.innerHTML.match(/class="target-cluster"/g) || []).length;
+const menu = _menuTargetCluster('https://root:***@h', 'first'); menu[0].onClick();
+tgt = {endpoint: 'https://root:***@h:8529', database: 'd'}; openProjectDatabase('p');
+tgt = {endpoint: 'http://a:1,http://b:1', database: 'd'}; openProjectDatabase('p');
+tgt = {endpoint: '***', database: 'd'}; openProjectDatabase('p');
+console.log(JSON.stringify({clusters, form, opened, off: [menu[2].disabled,
+  _menuTargetCluster('http://h?%2A%2A%2A', 't')[2].disabled, _menuTargetCluster('http://h', 't')[2].value],
+  targets: [...panel.innerHTML.matchAll(/data-endpoint="[^"]*" data-target="([^"]*)"/g)].map(m => m[1]),
+  linked: [_linkedProjects({name: 't', endpoint: '***', database: 'd'}),
+           _linkedProjects({name: 't', endpoint: 'http://localhost:1', database: 'd'})]}));
+"""
+    out = json.loads(subprocess.run([node, "-"], input=script, capture_output=True, text=True,
+                                    check=True).stdout)
+    assert out["clusters"] == 3 and out["targets"] == ["a", "b", "c"]
+    assert out["form"] == {"endpoint": "https://root:***@h", "endpointFrom": "first"}
+    assert out["off"] == [True, True, "http://h"] and out["linked"] == [[], ["q"]]
+    assert [u.split("/_db")[0] for u in out["opened"]] == ["https://h:8529", "http://a:1"]
+    assert "el.closest('.target-cluster')" in page and "cluster?.dataset.target)" in page

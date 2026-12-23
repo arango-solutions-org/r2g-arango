@@ -157,7 +157,8 @@ def resolve_root(root: str) -> str:
     ``/``: changing how it is written starts a fresh first sync.
 
     Raises:
-        DeltaCaptureError: the root is empty, or a ``file://`` URL names a host.
+        DeltaCaptureError: the root is empty, a ``file://`` URL names a host, or an
+            object-store URL holds a credential or a query.
     """
     text = root.strip()
     if not text:
@@ -171,6 +172,15 @@ def resolve_root(root: str) -> str:
             )
         text = unquote(parts.path)
     elif "://" in text:
+        user, at, _ = parts.netloc.rpartition("@")
+        container = parts.scheme.lower() in ("abfs", "abfss", "wasb", "wasbs")
+        if (at and (":" in user or not container)) or parts.query or parts.fragment:
+            # The location names the table's state in ArangoDB, so nothing secret may be in it.
+            raise DeltaCaptureError(
+                "The Delta root holds a credential or a query. Give the location alone; "
+                "object-store credentials are read from the environment "
+                "(AWS_* for S3, AZURE_STORAGE_* for Azure)."
+            )
         return text.rstrip("/") or text
     return os.path.realpath(os.path.expanduser(text))
 
