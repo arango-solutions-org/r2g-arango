@@ -2099,7 +2099,8 @@ def create_app(
             written = migration_items(plan.actions, old_config, new_config)
             g = await _govern(request, name, "data.migrate", written)
 
-        arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(project)
+        arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(
+            project, connect=not body.dry_run)
         if (arango_database or "").strip().lower() == "_system":
             raise HTTPException(status_code=400, detail="Refusing to migrate the '_system' database.")
 
@@ -2664,21 +2665,25 @@ def create_app(
 
         # Recorded once nothing above can refuse it: a refused load is not a running one.
         load_id = catalog.start_load(project_name=name, load_type="streaming").id
-        pipeline = StreamingPipeline(
-            source_connector=source_connector,
-            arango_writer=writer,
-            schema=snap.schema_data,
-            config=config,
-            batch_size=body.batch_size,
-            on_duplicate=body.on_duplicate,
-            pg_schema=snap.pg_schema,
-            dry_run=body.dry_run,
-            drop_collections=body.drop_collections,
-            workers=body.workers,
-            include_tables=set(body.include_tables) if body.include_tables else None,
-            exclude_tables=set(body.exclude_tables) if body.exclude_tables else None,
-            dlq=_dead_letters(name, load_id),
-        )
+        try:
+            pipeline = StreamingPipeline(
+                source_connector=source_connector,
+                arango_writer=writer,
+                schema=snap.schema_data,
+                config=config,
+                batch_size=body.batch_size,
+                on_duplicate=body.on_duplicate,
+                pg_schema=snap.pg_schema,
+                dry_run=body.dry_run,
+                drop_collections=body.drop_collections,
+                workers=body.workers,
+                include_tables=set(body.include_tables) if body.include_tables else None,
+                exclude_tables=set(body.exclude_tables) if body.exclude_tables else None,
+                dlq=_dead_letters(name, load_id),
+            )
+        except Exception as e:  # its dead-letter folder cannot be made, say
+            catalog.complete_load(load_id, 0, 0, [], "failed", error_message=_safe_detail(e))
+            raise
 
         progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
 

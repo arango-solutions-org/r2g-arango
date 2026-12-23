@@ -28,7 +28,7 @@ from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerato
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
-from r2g.log import get_logger, log_to, setup_logging
+from r2g.log import get_logger, log_to, scrub_root_handlers, setup_logging
 from r2g.security import redact_connection_string
 from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -3129,6 +3129,7 @@ def mcp_cmd(
         )
         raise typer.Exit(code=1)
 
+    scrub_root_handlers()  # this process is r2g's own; FastMCP() has set logging up
     if transport != "sse":
         log_to("stderr")  # stdout carries the protocol
         mcp_app.run(transport="stdio")

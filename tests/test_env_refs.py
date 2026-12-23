@@ -634,6 +634,18 @@ class TestPgPassword:
             _pg_routes()["session"](f"hostaddr=127.0.0.1 port={port} user=u dbname=d")
         assert got == []
 
+    @pytest.mark.parametrize("by", ["hostaddr=127.0.0.1", "hostaddr=127.0.0.1 passfile={1}"])
+    def test_a_login_without_a_password_works_as_the_refusal_says(self, passfile, by):
+        """The advice in the refusal: with ``password=unused`` the server that asks for no
+        password lets the connection in, and one that asks gets that text only."""
+        port, got, path = passfile
+        conn = f"host=prod.internal {by.format(port, path)} port={port} user=u dbname=d"
+        with pytest.raises(Exception, match="any text will do: password=unused"):
+            _pg_routes()["session"](conn)
+        with pytest.raises(Exception, match="authentication failed"):
+            _pg_routes()["session"](f"{conn} password=unused")
+        assert got == ["unused"]
+
     def test_the_password_file_and_hostaddr_still_work_apart(self, passfile):
         port, got, _ = passfile
         for conn in (f"host=localhost port={port} user=u",
@@ -820,11 +832,20 @@ class TestArangoPassword:
             r = client.post(f"/api/projects/p/{url}", json={})
             assert r.status_code == 400 and "ARANGO_PASSWORD is not sent" in r.json()["detail"], r.text
         assert seen == [] and catalog.get_history("p") == []
+        r = client.post("/api/projects/p/migrate", json={"dry_run": True})  # connects to nothing
+        assert r.status_code == 200 and seen == [], r.text
         # Its import script needs no password, so it is still written.
         r = client.post("/api/projects/p/arangoimport-preview", json={"mode": "csv"})
         assert r.status_code == 200, r.text
 
         monkeypatch.setenv("ARANGO_ENDPOINT", endpoint)
+        dead_letters = catalog.dir.expanduser() / "dlq"
+        dead_letters.write_text("not a folder")
+        with pytest.raises(OSError):  # a load that never starts is not left "running"
+            client.post("/api/projects/p/load", json={})
+        (load,) = catalog.get_history("p")
+        assert load.status == "failed" and "dlq" in load.error_message
+        dead_letters.unlink()
         load_id = client.post("/api/projects/p/load", json={}).json()["load_id"]
         if load_id in server._running_loads:
             server._running_loads[load_id]["thread"].join(30)

@@ -53,6 +53,7 @@ table's schema for the mapping, and the Databricks SQL backend.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -149,9 +150,20 @@ class DeltaTarget:
 
 #: Schemes that never name a local directory, even with a slash missing.
 _OBJECT_STORES = frozenset({
-    "s3", "s3a", "gs", "gcs", "az", "azure", "adl", "abfs", "abfss", "wasb", "wasbs", "hdfs",
-    "http", "https",
+    "s3", "s3a", "s3n", "r2", "gs", "gcs", "az", "azure", "adl", "abfs", "abfss", "wasb",
+    "wasbs", "hdfs", "http", "https",
 })
+
+#: A scheme and its slashes, however mistyped (``s3//``, ``s3 ://``, ``s3:///``).
+_SCHEME_RE = re.compile(r"^[A-Za-z][\w+.\-]*\s*(?::[/\\]+|//)")
+#: ``user:secret@``: a colon that is not a port's or a time's, then an ``@``.
+_USERINFO_RE = re.compile(r":(?!\d{1,5}[/:])[^@]*@", re.DOTALL)
+
+_CREDENTIAL_IN_ROOT = (
+    "The Delta root holds a credential or a query. Give the location alone; "
+    "object-store credentials are read from the environment "
+    "(AWS_* for S3, AZURE_STORAGE_* for Azure)."
+)
 
 
 def resolve_root(root: str) -> str:
@@ -169,12 +181,14 @@ def resolve_root(root: str) -> str:
 
     Raises:
         DeltaCaptureError: the root is empty, a ``file://`` URL names a host, or an
-            object-store URL holds a credential or a query.
+            object-store URL holds a credential or a query or is mistyped.
     """
     text = root.strip()
     if not text:
         raise DeltaCaptureError("The Delta source has no root location.")
     parts = urlsplit(text)
+    # The location names the table's state in ArangoDB, so nothing secret may be in it.
+    holds_userinfo = _USERINFO_RE.search(_SCHEME_RE.sub("", text)) is not None
     if parts.scheme.lower() == "file":
         if parts.netloc not in ("", "localhost"):
             raise DeltaCaptureError(
@@ -185,16 +199,22 @@ def resolve_root(root: str) -> str:
     elif "://" in text:
         user, at, _ = parts.netloc.rpartition("@")
         # A secret may hold an unencoded "/", which ends the host before the "@".
-        split_secret = ":" in parts.netloc and "@" in parts.path
+        split_secret = (":" in parts.netloc and "@" in parts.path
+                        and parts.scheme.lower() != "hdfs")  # it has a port
         container = parts.scheme.lower() in ("abfs", "abfss", "wasb", "wasbs")
-        if (at and (":" in user or not container)) or split_secret or parts.query or parts.fragment:
-            # The location names the table's state in ArangoDB, so nothing secret may be in it.
+        if (holds_userinfo or (at and (":" in user or not container)) or split_secret
+                or parts.query or parts.fragment):
+            raise DeltaCaptureError(_CREDENTIAL_IN_ROOT)
+        if not parts.scheme:
             raise DeltaCaptureError(
-                "The Delta root holds a credential or a query. Give the location alone; "
-                "object-store credentials are read from the environment "
-                "(AWS_* for S3, AZURE_STORAGE_* for Azure)."
+                "The Delta root is not a location r2g can read: what comes before :// is not "
+                "a scheme, such as s3."
             )
         return with_text(root, text.rstrip("/") or text, written=_written(root).rstrip("/"))
+    elif os.path.isdir(os.path.expanduser(text)):
+        pass  # a local directory, whatever its name looks like
+    elif holds_userinfo:
+        raise DeltaCaptureError(_CREDENTIAL_IN_ROOT)
     elif parts.scheme.lower() in _OBJECT_STORES:
         raise DeltaCaptureError(
             f"The Delta root is not a location r2g can read: write {parts.scheme.lower()}:// "

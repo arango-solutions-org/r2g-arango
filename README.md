@@ -1226,7 +1226,8 @@ password without a `$`, or put it in a listed variable.
 without a password names, so r2g withholds it unless `R2G_ENV_REFS` lists `PGPASSWORD`; an error
 says so. The password file (`~/.pgpass`, `PGPASSFILE`) still works, by the host r2g connects to. A string
 without a password that sets `hostaddr` or `passfile` is refused, since either could send an entry to
-another server. Name the host in every entry: one for any host (`*`) goes to whatever host a source
+another server. If its login needs no password (a client certificate, say), add any text as one:
+`password=unused`. Name the host in every entry: one for any host (`*`) goes to whatever host a source
 names. While `PGPASSWORD` is withheld, so is a password in a `pg_service.conf` service.
 
 A PostgreSQL string without a password that names both a service (`service=prod`) and a server

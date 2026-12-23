@@ -140,7 +140,8 @@ def pg_connect(connection_string: str, **kwargs: Any) -> "psycopg.Connection[Any
             raise RefusedByR2g(
                 f"The connection string has no password and sets {' and '.join(by_address)}, so "
                 "a password from a password file could go to another server. Give the password "
-                "(it may be a $VAR), or leave it out and connect by host."
+                "(it may be a $VAR), or connect by host alone. If the login needs no password "
+                "(a client certificate, say), any text will do: password=unused."
             )
         withheld = bool(env_password) and not may_read("PGPASSWORD")
         if withheld:
