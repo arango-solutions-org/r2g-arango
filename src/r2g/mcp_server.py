@@ -18,7 +18,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from r2g import control_plane
-from r2g.log import ensure_logging, mask_library_logs
+from r2g.log import ensure_logging, omit_mcp_contents
 
 if control_plane.mode():
     raise RuntimeError(control_plane.MCP_REFUSED)
@@ -912,4 +912,4 @@ def _hide_inputs_in_errors() -> None:
 
 
 _hide_inputs_in_errors()  # last: after every tool above is registered
-mask_library_logs()  # FastMCP() has set the root logger up
+omit_mcp_contents()

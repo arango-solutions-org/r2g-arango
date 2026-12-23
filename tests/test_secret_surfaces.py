@@ -619,10 +619,12 @@ def test_importing_the_mcp_server_configures_logging():
 BROKEN = f"mysql://app:x7@lm/{SECRET}@db.invalid/shop"
 
 
-def test_a_source_sampler_that_cannot_be_built_masks_its_error():
+@pytest.mark.parametrize("connection_string", [BROKEN, SECRET])
+def test_a_source_sampler_that_cannot_be_built_masks_its_error(connection_string):
     from r2g import fk_inference
 
-    source = SimpleNamespace(source_type="mysql", connection_string=BROKEN, source_params={})
+    source = SimpleNamespace(
+        source_type="mysql", connection_string=connection_string, source_params={})
     with patch.object(fk_inference, "create_value_sampler",
                       side_effect=ValueError(f"bad port '{SECRET}'")), \
             pytest.raises(RuntimeError) as err:
@@ -1170,6 +1172,9 @@ def test_every_connector_names_its_type_to_the_masker(module):
 
 @pytest.mark.parametrize("root", [
     f"s3://KEY:pa/{SECRET}@b/x", f"s3:/KEY:{SECRET}@b/x", f"abfss:/c@a:{SECRET}/x", f"S3A:KEY:{SECRET}@b",
+    f"s3:///KEY:{SECRET}@b/x", f"s3//KEY:{SECRET}@b/x", f"s3 ://KEY:{SECRET}@b/x", f"s3 ://{SECRET}@b/x",
+    f"s3n:/KEY:{SECRET}@b/x", f"r2:/{SECRET}@b/x", f"/KEY:{SECRET}@b/x", f"s3://b/KEY:{SECRET}@c",
+    f"s3:\\\\KEY:{SECRET}@b/x", f"s3:///KEY:12{SECRET}@b/x",
 ])
 def test_a_delta_root_with_a_split_secret_or_a_missing_slash_is_refused(root):
     from r2g.cdc.delta_listener import DeltaCaptureError, resolve_root
@@ -1177,8 +1182,18 @@ def test_a_delta_root_with_a_split_secret_or_a_missing_slash_is_refused(root):
     with pytest.raises(DeltaCaptureError) as err:
         resolve_root(root)
     assert SECRET not in str(err.value)
-    for good in ("s3://bucket/a@b/c", "abfss://c@acct.dfs.core.windows.net/x@y", "s3://b/t=10:00/x"):
+    for good in ("s3://bucket/a@b/c", "abfss://c@acct.dfs.core.windows.net/x@y", "s3://b/t=10:00/x",
+                 "s3://b/t=10:00:00/x@y", "hdfs://nn:8020/a@b/x"):
         assert resolve_root(good) == good
+
+
+def test_an_existing_local_delta_directory_is_read_whatever_its_name(tmp_path, monkeypatch):
+    from r2g.cdc.delta_listener import resolve_root
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("az:data", "team:lake@corp"):
+        (tmp_path / name).mkdir()
+        assert resolve_root(name) == str((tmp_path / name).resolve())
 
 
 @pytest.mark.parametrize("damage", [
@@ -1219,17 +1234,22 @@ class TestMcpLog:
     """The MCP SDK logs a request it refuses through ``logging``."""
 
     @pytest.mark.parametrize("line", [
-        {"arguments": json.dumps({"connection_string": f"postgresql://u:{SECRET}@h/d"})},
+        {"id": 2, "params": {"name": "add_source", "arguments": json.dumps(
+            {"connection_string": f"postgresql://u:{SECRET}@h/d"})}},
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
             "name": "add_target", "arguments": {"password": SECRET}}})[:-1],
-    ], ids=["arguments as a string", "cut short"])
-    def test_a_malformed_request_over_stdio(self, tmp_path, line):
+        {"params": {"name": "add_target", "arguments": {"password": SECRET}}},
+        {"id": None, "params": {"name": "add_target", "arguments": {"password": SECRET}}},
+        json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"password": SECRET}}),
+        json.dumps({"jsonrpc": "2.0", "id": SECRET, "result": {}}),
+    ], ids=["arguments as a string", "cut short", "no id", "null id", "unknown response",
+            "unknown response id"])
+    def test_a_message_the_sdk_cannot_handle_over_stdio(self, tmp_path, line):
         import os
         import subprocess
 
         if isinstance(line, dict):
-            line = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                               "params": {"name": "add_source", **line}})
+            line = json.dumps({"jsonrpc": "2.0", "method": "tools/call", **line})
         start = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2024-11-05", "capabilities": {},
             "clientInfo": {"name": "x", "version": "1"}}})
@@ -1241,40 +1261,126 @@ class TestMcpLog:
                            input="\n".join((start, ready, line)) + "\n", env=env, cwd=tmp_path,
                            capture_output=True, text=True, timeout=60)
         assert '"id":1' in p.stdout, p.stderr
-        assert "input_value=***" in p.stderr and SECRET not in p.stderr + p.stdout
+        assert "message left out" in p.stderr and SECRET not in p.stderr + p.stdout
 
-    def test_every_form_a_record_takes(self):
-        from r2g.log import _MaskLibraryLogs, mask_library_logs
+    @pytest.fixture
+    def seen(self):
+        """What a handler added after r2g's MCP module was imported prints."""
+        import io
 
-        said = f"1 error [type=x, input_value='{SECRET}, input_type=no', input_type=str]\n  more"
-        try:
-            raise ValueError(said)
-        except ValueError:
-            info = sys.exc_info()
+        import r2g.mcp_server  # noqa: F401
 
-        def record(level=logging.WARNING, name="root", msg="m: %s", args=(said,), exc=None):
-            return logging.LogRecord(name, level, "f", 1, msg, args, exc)
-
-        mask = _MaskLibraryLogs().filter
-        for r in (record(), record(args=(ValueError(said),)), record(msg="m", args=(), exc=info),
-                  record(msg=f"postgresql://u:{SECRET}@h/d", args=()),
-                  record(msg=f"bad input_value='{SECRET}", args=())):
-            assert mask(r)
-            text = logging.Formatter().format(r)
-            assert SECRET not in text and "***" in text
-        assert "more" in (r := record()).getMessage() and mask(r) and "more" in r.getMessage()
-        assert not mask(record(logging.DEBUG, "mcp.server.lowlevel.server", SECRET, ()))
-        assert not mask(record(logging.DEBUG, msg=f"Message that failed validation: {SECRET}", args=()))
-        assert mask(record(logging.DEBUG, "other"))
+        out = io.StringIO()
+        handler = logging.StreamHandler(out)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
         root = logging.getLogger()
+        level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        yield out
+        root.removeHandler(handler)
+        root.setLevel(level)
+
+    @staticmethod
+    def _log(source, file, logger="logging"):
+        """Run *source* as if it were in the MCP SDK's *file*."""
+        import mcp
+
+        path = str(Path(mcp.__file__).parent / file)
+        exec(compile(source, path, "exec"), {
+            "logging": logging, "logger": logging.getLogger(logger), "S": SECRET})
+
+    @pytest.mark.parametrize(("source", "file", "logger", "said"), [
+        ("logging.warning(f'Failed: {S}')", "shared/session.py", "root",
+         "WARNING message left out, as it may repeat a request (mcp/shared/session.py:1)"),
+        ("logger.error(f'Bad {S}')", "server/sse.py", "mcp.server.sse", "(mcp/server/sse.py:1)"),
+        ("logger.info('Took %s of type %5.1f%s', S, 1.0, S)", "server/x.py", "mcp.server.sse",
+         "INFO Took ... of type ...... (mcp/server/x.py:1)"),
+        ("try:\n  raise ValueError(S)\nexcept ValueError:\n  logger.exception('x')",
+         "server/sse.py", "mcp.server.sse", "\nValueError: message left out"),
+        ("logger.debug(S)", "server/sse.py", "mcp.server.sse", None),
+        ("logging.debug(S)", "shared/session.py", "root", None),
+    ])
+    def test_the_sdks_own_lines(self, seen, source, file, logger, said):
+        self._log(source, file, logger)
+        text = seen.getvalue()
+        assert SECRET not in text
+        assert said in text if said else text == ""
+
+    def test_a_logger_of_the_sdk_called_from_elsewhere(self, seen):
+        logging.getLogger("mcp.server.streamable_http").error(SECRET)
+        assert "(mcp.server.streamable_http:" in seen.getvalue() and SECRET not in seen.getvalue()
+
+    def test_a_host_programs_records_are_left_alone(self, seen, monkeypatch):
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        root = logging.getLogger()
+        # Not pytest's own handlers, which an earlier test's `r2g mcp` may have scrubbing.
+        mine = [h for h in root.handlers if getattr(h, "stream", None) is seen]
+        monkeypatch.setattr(root, "handlers", [*mine, handler])
+        logging.warning("order %s", 7)
+        logging.getLogger("host").debug("%d items", 3)
+        wrong = logging.LogRecord("root", 30, __file__, 1, "%d items", ("x",), None)
+        assert root.filter(wrong) and wrong.args == ("x",)  # logging reports it, not r2g
+        try:
+            raise KeyError("k")
+        except KeyError:
+            logging.exception("failed")
+        assert [(r.msg, r.args) for r in records] == [
+            ("order %s", (7,)), ("%d items", (3,)), ("failed", ())]
+        assert records[-1].exc_info and "KeyError: 'k'" in seen.getvalue()
+
+    def test_the_filters_are_added_once_and_only_to_loggers(self):
+        import r2g.mcp_server  # noqa: F401
+        from r2g.log import _OmitMcpContents, omit_mcp_contents
+
+        omit_mcp_contents()
+        for name in (None, "mcp.server.sse", "mcp.server.lowlevel.server", "mcp.server.lowlevel"):
+            found = [f for f in logging.getLogger(name).filters if isinstance(f, _OmitMcpContents)]
+            assert len(found) == 1
+        for handler in logging.getLogger().handlers:
+            assert not any(isinstance(f, _OmitMcpContents) for f in handler.filters)
+        import subprocess
+
+        env = {"PATH": "", "PYTHONPATH": str(Path(sys.modules["r2g"].__file__).parents[1])}
+        out = subprocess.run(
+            [sys.executable, "-c", "import logging, r2g.mcp_server;"
+             "print([h.filters for h in logging.getLogger().handlers])"],
+            env=env, capture_output=True, text=True, timeout=60)
+        assert out.stdout.strip() == "[[]]", out.stderr  # nothing on a host's handlers
+
+    def test_r2g_mcp_scrubs_what_its_process_logs(self, monkeypatch):
+        import r2g.mcp_server
+        from r2g.log import _ScrubCredentials
+
         handler = logging.StreamHandler()
-        before = list(root.filters)
+        monkeypatch.setattr(logging.getLogger(), "handlers", [handler])
+        monkeypatch.setattr(r2g.mcp_server.mcp, "run", lambda transport: None)
+        run_cli("mcp")
+        assert [type(f) for f in handler.filters] == [_ScrubCredentials]
+
+    def test_what_other_libraries_log_in_r2gs_own_process(self):
+        import io
+
+        from r2g.log import scrub_root_handlers
+
+        out = io.StringIO()
+        handler = logging.StreamHandler(out)
+        root = logging.getLogger()
         root.addHandler(handler)
         try:
-            mask_library_logs()
-            mask_library_logs()
-            for target in (root, handler):
-                assert sum(isinstance(f, _MaskLibraryLogs) for f in target.filters) == 1
+            scrub_root_handlers()
+            scrub_root_handlers()
+            assert len(handler.filters) == 1
+            log = logging.getLogger("other")
+            log.error("to %s", f"postgresql://u:{SECRET}@h/d")
+            try:
+                raise ValueError(f"postgresql://u:{SECRET}@h/d")
+            except ValueError:
+                log.exception("failed")
+            handler.handle(logging.LogRecord("o", 40, "f", 1, "%d", ("x",), None))
         finally:
             root.removeHandler(handler)
-            root.filters[:] = before
+        text = out.getvalue()
+        assert "to postgresql://" in text and "Traceback" in text and SECRET not in text

@@ -56,7 +56,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line break reached the error whole, since Python's URL parser deletes them before it quotes the
   rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
   `name`, say), connection string and password included; they now report only what was wrong.
-  The MCP server also logged such a request to stderr, through the MCP SDK; that is masked too.
+  The MCP server also logged such a request to stderr, through the MCP SDK. The SDK's lines now
+  say where in the SDK they were logged and leave the message out, and its DEBUG lines are dropped.
+  This holds in a program that imports `r2g.mcp_server` too, whose own log lines are left alone.
 - **A damaged `catalog.json` is reported without its values.** The error repeated them, a stored
   password or token included. It now names the entry and what is wrong with it.
   `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
@@ -106,7 +108,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint less its `user:pass@` (it held `***:***@`, which cannot work); where the endpoint is not a
   plain URL, the script asks for `ARANGO_ENDPOINT`.
 - **Breaking: addresses with credentials where none belong are refused.** A Delta source's root with a
-  user, password or query, or written with one slash (`s3:/…`): it named the table's state in ArangoDB, credential included, and
+  user, password or query, or a mistyped scheme (`s3:/…`, `s3//…`): it named the table's state in ArangoDB, credential included, and
   object-store credentials are read from the environment. An ArangoDB endpoint with a query. A Kafka
   broker list with an `@`: Kafka takes none, and its C client printed the list to stderr.
 - **`r2g mcp` over stdio logs to stderr.** stdout carries the protocol.

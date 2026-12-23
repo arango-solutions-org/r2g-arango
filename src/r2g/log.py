@@ -5,6 +5,7 @@ import logging
 import re
 import sys
 import traceback
+from pathlib import Path
 from typing import Any, TextIO, cast
 
 import structlog
@@ -69,40 +70,88 @@ def _scrubbed_traceback(sio: TextIO, exc_info: Any) -> None:
     sio.write(scrub_dsn_credentials(text.getvalue()))
 
 
-_INPUT_VALUE_RE = re.compile(r"input_value=(?:.*(?=, input_type=[\w.]+\])|.*)")
+def _record_text(record: logging.LogRecord) -> str | None:
+    """The record's whole text, traceback included, or ``None`` if its format is wrong
+    (``logging`` reports that itself)."""
+    try:
+        text = record.getMessage()
+    except Exception:
+        return None
+    if record.exc_info:
+        text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+    return text
 
 
-class _MaskLibraryLogs(logging.Filter):
+class _OmitMcpContents(logging.Filter):
     """For what the MCP SDK logs through ``logging``, which r2g's processors never see.
 
-    It logs the validation error of a request it refuses, and pydantic repeats the request
-    in it, connection strings and passwords included. At DEBUG it logs whole messages.
+    A line about a message it could not handle repeats the message, connection strings and
+    passwords included, in a different format for each cause. So no line's text is kept: only
+    where in the SDK it was logged, its fixed wording where that is separate from the
+    values, and an exception's type and stack.
+
+    On the root logger it changes the SDK's records only, not the host program's.
     """
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        from r2g.security import scrub_dsn_credentials
+    def __init__(self, sdk: Path) -> None:
+        super().__init__()
+        self.sdk = sdk
 
-        text = record.getMessage()
-        if record.levelno < logging.INFO and (
-            record.name.startswith("mcp") or text.startswith("Message that failed validation")
-        ):
+    def filter(self, record: logging.LogRecord) -> bool:
+        path = Path(record.pathname)
+        inside = path.is_relative_to(self.sdk)
+        if not inside and not record.name.startswith("mcp."):
+            return True
+        if record.levelno < logging.INFO:  # whole messages
             return False
-        if record.exc_info:
-            text += "\n" + "".join(traceback.format_exception(*record.exc_info))
-        elif record.exc_text:
-            text += "\n" + record.exc_text
-        record.msg = scrub_dsn_credentials(_INPUT_VALUE_RE.sub("input_value=***", text))
+        where = f"mcp/{path.relative_to(self.sdk).as_posix()}" if inside else record.name
+        said = "message left out, as it may repeat a request"
+        if record.args and isinstance(record.msg, str):
+            said = re.sub(r"%[-#0 +]*[\d.]*[a-zA-Z]", "...", record.msg)
+        text = f"{said} ({where}:{record.lineno})"
+        if record.exc_info and record.exc_info[0] is not None:
+            kind, _, stack = record.exc_info
+            text += f"\n{''.join(traceback.format_tb(stack))}{kind.__name__}: message left out"
+        record.msg = text
         record.args, record.exc_info, record.exc_text = None, None, None
         return True
 
 
-def mask_library_logs() -> None:
-    """Mask what libraries log through ``logging``: on the root logger, which the MCP SDK
-    writes to directly, and on its handlers, which its other loggers reach."""
-    root = logging.getLogger()
-    for target in (root, *root.handlers):
-        if not any(isinstance(f, _MaskLibraryLogs) for f in target.filters):
-            target.addFilter(_MaskLibraryLogs())
+def omit_mcp_contents() -> None:
+    """Keep the contents of messages out of what the MCP SDK logs, whichever handler prints
+    it: on every logger named after one of its modules, loaded yet or not, and on the root
+    logger, which it also writes to directly."""
+    import mcp
+
+    sdk = Path(str(mcp.__file__)).parent
+    names = {
+        ".".join(("mcp", *f.relative_to(sdk).with_suffix("").parts)).removesuffix(".__init__")
+        for f in sdk.rglob("*.py")
+    }
+    for logger in (logging.getLogger(), *map(logging.getLogger, sorted(names))):
+        if not any(isinstance(f, _OmitMcpContents) for f in logger.filters):
+            logger.addFilter(_OmitMcpContents(sdk))
+
+
+class _ScrubCredentials(logging.Filter):
+    """Mask the credentials recognised in a record's text."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        from r2g.security import scrub_dsn_credentials
+
+        text = _record_text(record)
+        if text is not None:
+            record.msg = scrub_dsn_credentials(text)
+            record.args, record.exc_info, record.exc_text = None, None, None
+        return True
+
+
+def scrub_root_handlers() -> None:
+    """Mask the credentials in what any library logs through ``logging``. Only for a process
+    r2g runs itself: the handlers are the whole program's."""
+    for handler in logging.getLogger().handlers:
+        if not any(isinstance(f, _ScrubCredentials) for f in handler.filters):
+            handler.addFilter(_ScrubCredentials())
 
 
 class _CurrentStream:
