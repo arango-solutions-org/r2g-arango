@@ -1096,3 +1096,185 @@ console.log(JSON.stringify({clusters, form, opened, off: [menu[2].disabled,
     assert out["off"] == [True, True, "http://h"] and out["linked"] == [[], ["q"]]
     assert [u.split("/_db")[0] for u in out["opened"]] == ["https://h:8529", "http://a:1"]
     assert "el.closest('.target-cluster')" in page and "cluster?.dataset.target)" in page
+
+
+# ── Findings of the eighth review ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("text", [
+    "password=" + " " * 3900 + "x\ny!", "a=" + " " * 3900 + "x\ny!",
+    "password=" + " \n" * 1900 + "x!", "password='" * 400, "pwd = " * 600, "a" * 4000 + " =",
+    ("k" * 40 + " " * 40) * 50, "password=\\' " * 340, "://" * 1300, "u:" * 2000 + "@",
+], ids=range(10))
+def test_reading_a_hostile_string_is_fast(text):
+    import time
+
+    start = time.perf_counter()
+    secrets = secrets_in(text)
+    redact_connection_string(text)
+    redact(text, secrets)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_an_unquoted_value_is_read_to_the_next_key():
+    from r2g.security import _unquoted_runs
+
+    assert list(_unquoted_runs("password=a b=c d  e=f\ng user='q r' pwd=")) == [
+        ("password", "a "), ("b", "c d  "), ("e", "f\ng "), ("pwd", "")]
+    assert list(_unquoted_runs("password=x=y z=1")) == [("password", "x=y "), ("x", "y "), ("z", "1")]
+
+
+@pytest.mark.parametrize("conn", [SECRET, f"/{SECRET}", f"{SECRET},b"])
+def test_a_password_given_as_a_postgresql_string_is_masked(conn):
+    from r2g.cdc.pg_listener import PGReplicationListener, tables_without_full_replica_identity
+    from r2g.connectors.postgres import PostgresConnector, PostgresSession, preview_table_rows
+    from r2g.fk_inference import PostgresValueSampler
+
+    for call in (
+        lambda: PostgresConnector(conn).get_schema(), lambda: PostgresSession(conn).connection,
+        lambda: preview_table_rows(conn, "public", "t", 1),
+        lambda: PGReplicationListener(conn, MagicMock())._connect(),
+        lambda: tables_without_full_replica_identity(conn, []),
+    ):
+        with pytest.raises(RuntimeError) as err:
+            call()
+        assert SECRET not in str(err.value)
+    with capture_logs() as logs:
+        PostgresValueSampler(conn).sample_values("t", "c")
+    assert logs and SECRET not in str(logs)
+
+
+def test_dump_tables_masks_a_bare_password(monkeypatch, no_wait):
+    from r2g.types import Schema, Table
+
+    schema = Schema(tables={"t": Table(name="t", columns=[])})
+    monkeypatch.setattr("r2g.connectors.base.create_source_connector",
+                        lambda *a, **k: SimpleNamespace(get_schema=lambda: schema))
+    from r2g.main import app
+
+    monkeypatch.setenv("COLUMNS", "300")
+    out = CliRunner().invoke(app, ["dump-tables", "--conn", SECRET]).output
+    assert "Failed to connect" in out and SECRET not in out
+
+
+@pytest.mark.parametrize("module", [
+    "connectors/postgres", "connectors/mysql", "connectors/mssql", "connectors/clickhouse",
+    "connectors/snowflake", "cdc/snowflake_streams", "cdc/pg_listener",
+])
+def test_every_connector_names_its_type_to_the_masker(module):
+    """Without the type, a schemeless string reads as a host name and is not masked."""
+    source = (Path(sys.modules["r2g"].__file__).parent / f"{module}.py").read_text()
+    calls = re.findall(r"secrets_in\((?:[^()]|\([^()]*\))*\)", source)
+    assert calls and all("source_type=" in c for c in calls if "conn" in c)
+
+
+@pytest.mark.parametrize("root", [
+    f"s3://KEY:pa/{SECRET}@b/x", f"s3:/KEY:{SECRET}@b/x", f"abfss:/c@a:{SECRET}/x", f"S3A:KEY:{SECRET}@b",
+])
+def test_a_delta_root_with_a_split_secret_or_a_missing_slash_is_refused(root):
+    from r2g.cdc.delta_listener import DeltaCaptureError, resolve_root
+
+    with pytest.raises(DeltaCaptureError) as err:
+        resolve_root(root)
+    assert SECRET not in str(err.value)
+    for good in ("s3://bucket/a@b/c", "abfss://c@acct.dfs.core.windows.net/x@y", "s3://b/t=10:00/x"):
+        assert resolve_root(good) == good
+
+
+@pytest.mark.parametrize("damage", [
+    lambda t: t.update(password=[SECRET]), lambda t: t.update(endpoint={"x": SECRET}),
+])
+def test_a_damaged_catalog_file_is_named_without_its_values(catalog, tmp_path, damage):
+    catalog.add_target("t", "http://h:1", "d", "root", "pw")
+    path = tmp_path / "catalog.json"
+    data = json.loads(path.read_text())
+    damage(data["targets"]["t"])
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=r"cannot be read: targets\.t\.") as err:
+        CatalogManager(str(tmp_path)).list_targets()
+    assert SECRET not in "".join(traceback.format_exception(err.value))
+    path.write_text('{"targets": "' + SECRET)
+    with pytest.raises(ValueError, match="cannot be read: file: Invalid JSON") as err:
+        CatalogManager(str(tmp_path)).list_targets()
+    assert SECRET not in "".join(traceback.format_exception(err.value))
+
+
+def test_browsing_a_catalog_shows_a_service_name_with_a_space():
+    from r2g.security import redact_asset_dump
+
+    hint = {"service": "Prod Postgres", "host": f"u:{SECRET}@h"}
+    assert redact_asset_dump({"connection_hint": hint})["connection_hint"] == {
+        "service": "Prod Postgres", "host": "***"}
+
+
+@pytest.mark.parametrize("name", ["key_passphrase", "credential", "gcp_credentials", "aws_access_key",
+                                  "access-key", "private_key", "authorization", "pwd"])
+def test_a_log_field_named_as_a_secret_is_masked(name):
+    from r2g.log import _redact_secrets
+
+    assert SECRET not in str(_redact_secrets(None, "info", {name: SECRET, "n": {name: SECRET}}))
+
+
+class TestMcpLog:
+    """The MCP SDK logs a request it refuses through ``logging``."""
+
+    @pytest.mark.parametrize("line", [
+        {"arguments": json.dumps({"connection_string": f"postgresql://u:{SECRET}@h/d"})},
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "add_target", "arguments": {"password": SECRET}}})[:-1],
+    ], ids=["arguments as a string", "cut short"])
+    def test_a_malformed_request_over_stdio(self, tmp_path, line):
+        import os
+        import subprocess
+
+        if isinstance(line, dict):
+            line = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                               "params": {"name": "add_source", **line}})
+        start = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "x", "version": "1"}}})
+        ready = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        env = {**os.environ, "HOME": str(tmp_path), "R2G_CATALOG_DIR": str(tmp_path),
+               "COLUMNS": "2000", "FASTMCP_LOG_LEVEL": "DEBUG",
+               "PYTHONPATH": str(Path(sys.modules["r2g"].__file__).parents[1])}
+        p = subprocess.run([sys.executable, "-c", "from r2g.main import app; app()", "mcp"],
+                           input="\n".join((start, ready, line)) + "\n", env=env, cwd=tmp_path,
+                           capture_output=True, text=True, timeout=60)
+        assert '"id":1' in p.stdout, p.stderr
+        assert "input_value=***" in p.stderr and SECRET not in p.stderr + p.stdout
+
+    def test_every_form_a_record_takes(self):
+        from r2g.log import _MaskLibraryLogs, mask_library_logs
+
+        said = f"1 error [type=x, input_value='{SECRET}, input_type=no', input_type=str]\n  more"
+        try:
+            raise ValueError(said)
+        except ValueError:
+            info = sys.exc_info()
+
+        def record(level=logging.WARNING, name="root", msg="m: %s", args=(said,), exc=None):
+            return logging.LogRecord(name, level, "f", 1, msg, args, exc)
+
+        mask = _MaskLibraryLogs().filter
+        for r in (record(), record(args=(ValueError(said),)), record(msg="m", args=(), exc=info),
+                  record(msg=f"postgresql://u:{SECRET}@h/d", args=()),
+                  record(msg=f"bad input_value='{SECRET}", args=())):
+            assert mask(r)
+            text = logging.Formatter().format(r)
+            assert SECRET not in text and "***" in text
+        assert "more" in (r := record()).getMessage() and mask(r) and "more" in r.getMessage()
+        assert not mask(record(logging.DEBUG, "mcp.server.lowlevel.server", SECRET, ()))
+        assert not mask(record(logging.DEBUG, msg=f"Message that failed validation: {SECRET}", args=()))
+        assert mask(record(logging.DEBUG, "other"))
+        root = logging.getLogger()
+        handler = logging.StreamHandler()
+        before = list(root.filters)
+        root.addHandler(handler)
+        try:
+            mask_library_logs()
+            mask_library_logs()
+            for target in (root, handler):
+                assert sum(isinstance(f, _MaskLibraryLogs) for f in target.filters) == 1
+        finally:
+            root.removeHandler(handler)
+            root.filters[:] = before

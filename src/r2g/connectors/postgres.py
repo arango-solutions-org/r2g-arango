@@ -122,7 +122,7 @@ def preview_table_rows(
         conn = psycopg.connect(connection_string, row_factory=dict_row)
     except Exception as err:
         raise connection_error(
-            "Failed to connect to PostgreSQL", err, secrets_in(connection_string)
+            "Failed to connect to PostgreSQL", err, secrets_in(connection_string, source_type="postgresql")
         ) from None
     with conn:
         with conn.cursor() as cur:
@@ -187,7 +187,8 @@ class PostgresConnector:
             # ``from None``: the driver's exception would otherwise print in any traceback,
             # unmasked (#118). Without it the raise also chained implicitly.
             raise connection_error(
-                "Failed to fetch schema from PostgreSQL", e, secrets_in(self.connection_string)
+                "Failed to fetch schema from PostgreSQL", e,
+                secrets_in(self.connection_string, source_type="postgresql"),
             ) from None
 
         annotate_partition_metadata(schema, partition_rows)
@@ -309,7 +310,7 @@ class PostgresSession:
                 )
             except Exception as err:
                 raise connection_error(
-                    "Failed to connect to PostgreSQL", err, secrets_in(self.connection_string)
+                    "Failed to connect to PostgreSQL", err, secrets_in(self.connection_string, source_type="postgresql")
                 ) from None
             self._conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         return self._conn

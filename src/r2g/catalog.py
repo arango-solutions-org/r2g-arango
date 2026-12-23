@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Concatenate, Optional, ParamSpec, TypeVar
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator, model_serializer
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer
 
 from r2g.log import get_logger
 from r2g.security import CredentialCipher, load_secret_key, refuse_masked
@@ -420,7 +420,14 @@ class CatalogManager:
     def _read(self) -> Catalog:
         if not self._path.exists():
             return Catalog(snapshot_pins=SNAPSHOT_PINS)
-        catalog = Catalog.model_validate_json(self._path.read_text(encoding="utf-8"))
+        try:
+            catalog = Catalog.model_validate_json(self._path.read_text(encoding="utf-8"))
+        except ValidationError as err:  # its own text repeats the values, secrets included
+            wrong = "; ".join(
+                f"{'.'.join(map(str, e['loc'])) or 'file'}: {e['msg']}"
+                for e in err.errors(include_input=False, include_context=False, include_url=False)
+            )
+            raise ValueError(f"The catalog {self._path} cannot be read: {wrong}") from None
         for src in catalog.sources.values():
             if self._cipher.is_encrypted(src.connection_string):
                 src.connection_string = self._cipher.decrypt(src.connection_string)

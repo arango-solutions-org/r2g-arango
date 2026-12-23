@@ -146,6 +146,13 @@ class DeltaTarget:
         return shown_location(self.location)
 
 
+#: Schemes that never name a local directory, even with a slash missing.
+_OBJECT_STORES = frozenset({
+    "s3", "s3a", "gs", "gcs", "az", "azure", "adl", "abfs", "abfss", "wasb", "wasbs", "hdfs",
+    "http", "https",
+})
+
+
 def resolve_root(root: str) -> str:
     """The root a listener reads under, spelled one way, since it names each table's state.
 
@@ -173,8 +180,10 @@ def resolve_root(root: str) -> str:
         text = unquote(parts.path)
     elif "://" in text:
         user, at, _ = parts.netloc.rpartition("@")
+        # A secret may hold an unencoded "/", which ends the host before the "@".
+        split_secret = ":" in parts.netloc and "@" in parts.path
         container = parts.scheme.lower() in ("abfs", "abfss", "wasb", "wasbs")
-        if (at and (":" in user or not container)) or parts.query or parts.fragment:
+        if (at and (":" in user or not container)) or split_secret or parts.query or parts.fragment:
             # The location names the table's state in ArangoDB, so nothing secret may be in it.
             raise DeltaCaptureError(
                 "The Delta root holds a credential or a query. Give the location alone; "
@@ -182,6 +191,11 @@ def resolve_root(root: str) -> str:
                 "(AWS_* for S3, AZURE_STORAGE_* for Azure)."
             )
         return text.rstrip("/") or text
+    elif parts.scheme.lower() in _OBJECT_STORES:
+        raise DeltaCaptureError(
+            f"The Delta root is not a location r2g can read: write {parts.scheme.lower()}:// "
+            "with two slashes."
+        )
     return os.path.realpath(os.path.expanduser(text))
 
 

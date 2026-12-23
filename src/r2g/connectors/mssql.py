@@ -152,7 +152,7 @@ class SQLServerConnector:
             raise connection_error(
                 "Failed to connect to SQL Server",
                 err,
-                secrets_in(self._connect_params, self.connection_string),
+                secrets_in(self._connect_params, self.connection_string, source_type="sqlserver"),
             ) from None
 
     def open_session(self) -> "SQLServerSession":
@@ -322,7 +322,7 @@ class SQLServerSession:
                 raise connection_error(
                     "Failed to connect to SQL Server",
                     err,
-                    secrets_in(self._connect_params, self.connection_string),
+                    secrets_in(self._connect_params, self.connection_string, source_type="sqlserver"),
                 ) from None
         return self._conn
 

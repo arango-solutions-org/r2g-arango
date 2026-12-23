@@ -78,7 +78,8 @@ def _masked(sampler: Any, err: BaseException) -> str:
     from r2g.security import redact, secrets_in
 
     return redact(str(err), secrets_in(
-        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None)
+        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None),
+        source_type="csv" if isinstance(sampler, _RsaCsvValueSampler) else "postgresql",
     ))
 
 
@@ -498,7 +499,9 @@ def source_value_sampler(source: Any, pg_schema: str, limit: int):
         # cannot read; the caller logs the message.
         from r2g.security import redact, secrets_in
 
-        raise RuntimeError(redact(str(err), secrets_in(source.connection_string))) from None
+        raise RuntimeError(redact(str(err), secrets_in(
+            source.connection_string, source_type=source.source_type or "postgresql"
+        ))) from None
 
 
 @contextmanager

@@ -158,7 +158,7 @@ class MySQLConnector:
             raise connection_error(
                 "Failed to connect to MySQL",
                 err,
-                secrets_in(self._connect_params, self.connection_string),
+                secrets_in(self._connect_params, self.connection_string, source_type="mysql"),
             ) from None
 
     def open_session(self) -> "MySQLSession":
@@ -308,7 +308,7 @@ class MySQLSession:
                 raise connection_error(
                     "Failed to connect to MySQL",
                     err,
-                    secrets_in(self._connect_params, self.connection_string),
+                    secrets_in(self._connect_params, self.connection_string, source_type="mysql"),
                 ) from None
             with self._conn.cursor() as cur:
                 cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
