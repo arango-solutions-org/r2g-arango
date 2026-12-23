@@ -56,7 +56,13 @@ from r2g.ontology_import import (
     load_normalized_ontology,
     remove_ontology_bundle,
 )
-from r2g.security import LOOPBACK_HOSTS, redact_project_dump, resolve_env_ref
+from r2g.security import (
+    LOOPBACK_HOSTS,
+    redact,
+    redact_project_dump,
+    resolve_env_ref,
+    secrets_in,
+)
 from r2g.security import redact_source_dump as _redact_source
 from r2g.security import redact_target_dump as _redact_target
 from r2g.streaming.pipeline import StreamingPipeline
@@ -87,9 +93,14 @@ def _graph_state(endpoint: str, database: str, username: str, password: str,
     from arango import ArangoClient
     from arango.exceptions import ArangoServerError
 
+    from r2g.connectors.arango_client import open_client
     from r2g.mapping_changes import GraphState
 
-    client = ArangoClient(hosts=endpoint)
+    try:
+        client = open_client(ArangoClient, endpoint, password)
+    except Exception as exc:
+        logger.warning("load_target_unreadable", error_type=type(exc).__name__)
+        return None
     try:
         db = client.db(database, username=username, password=password)
         try:
@@ -2658,15 +2669,22 @@ def create_app(
                 import traceback as _tb
 
                 err_type = type(exc).__name__
-                err_msg = str(exc) or err_type
-                # Keep the full traceback server-side only; never stream it to
-                # clients (it leaks paths/internals). Clients get type + message.
+                # Shown to clients and kept in the load history: the endpoint and the
+                # source's connection string stay out of it.
+                err_msg = redact(str(exc), [
+                    *secrets_in(arango_endpoint, {"password": arango_password}),
+                    *secrets_in(source.connection_string,
+                                source_type=source.source_type or "postgresql"),
+                ]) or err_type
+                # Keep the call stack server-side only; never stream it to clients (it
+                # leaks paths/internals), who get type + message. The stack alone, not
+                # format_exc(): that repeats every chained exception's message unmasked.
                 logger.error(
                     "load_pipeline_failed",
                     load_id=load_id,
                     error_type=err_type,
                     error=err_msg,
-                    traceback=_tb.format_exc(),
+                    traceback="".join(_tb.format_tb(exc.__traceback__)),
                 )
                 progress_queue.put(
                     {
@@ -2819,10 +2837,18 @@ def create_app(
 
     @app.post("/api/targets", status_code=201)
     async def add_target(body: TargetCreateRequest):
+        endpoint = body.endpoint
+        if body.endpoint_from:
+            # The form shows another target's endpoint masked, so it names that target.
+            other = catalog.get_target(body.endpoint_from)
+            if other is None:
+                raise HTTPException(status_code=404,
+                                    detail=f"Target '{body.endpoint_from}' not found")
+            endpoint = other.endpoint
         try:
             target = catalog.add_target(
                 name=body.name,
-                endpoint=body.endpoint,
+                endpoint=endpoint,
                 database=body.database,
                 username=body.username,
                 password=body.password,
@@ -3090,6 +3116,8 @@ class ApplyOntologyRequest(BaseModel):
 class TargetCreateRequest(BaseModel):
     name: str
     endpoint: str = "http://localhost:8529"
+    #: A registered target to take the endpoint from, in place of ``endpoint``.
+    endpoint_from: str | None = None
     database: str = "_system"
     username: str = "root"
     password: str = ""

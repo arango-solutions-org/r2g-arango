@@ -178,8 +178,25 @@ def _scrub_word(word: str) -> str:
     return word[:start] + "***:***@" + word[at + 1:]
 
 
+#: ``scheme://user:`` then a password with a space in it, up to its ``@``. Not when a port
+#: follows the colon (``http://h:8529 failed ... a@b``). The run is capped, so a text with
+#: many ``://`` and no ``@`` stays linear.
+_SPACED_PASSWORD_RE = re.compile(
+    r"(://)[^\s/@:'\"]{1,256}:(?!\d{1,5}(?:[/\s'\",;)]|$))[^@\n]{0,256}@"
+)
+#: A parameter whose name says its value is a secret, in a URL's query or a ``key=value`` list.
+_SECRET_PARAM_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,32}[-_.]){0,4}(?:password|passwd|pwd|passphrase|"
+    r"sslpassword|secret|token|sig|signature|credential|api[-_]?key|accesskey|private[-_]key|"
+    r"access[-_]key|account[-_]key)=)"
+    r"('(?:[^'\\]|\\.)*'|[^\s&;,'\")\]}]+)",
+    re.IGNORECASE,
+)
+
+
 def scrub_dsn_credentials(text: str) -> str:
-    """Replace ``user:pass@`` credential pairs anywhere in ``text``.
+    """Replace ``user:pass@`` credential pairs anywhere in ``text``, and the values of
+    parameters named as secrets (``?password=``, ``sig=``, ``token=``).
 
     Used to sanitize free-form strings (log fields, error messages) that may
     have a connection string embedded in them. Leaves the rest of the text
@@ -189,8 +206,14 @@ def scrub_dsn_credentials(text: str) -> str:
     ``/``, quotes or ``@`` goes with it. Linear in the length of ``text``.
     """
 
-    if not text or "@" not in text:
+    if not text:
         return text
+    if "=" in text:
+        text = _SECRET_PARAM_RE.sub(lambda m: m.group(1) + "***", text)
+    if "@" not in text:
+        return text
+    if "://" in text:
+        text = _SPACED_PASSWORD_RE.sub(r"\1***:***@", text)
     return "".join(_scrub_word(w) if "@" in w else w for w in _SPACES_RE.split(text))
 
 
@@ -308,7 +331,7 @@ def _words(text: str) -> list[str]:
     return [w.casefold() for w in _WORD_RE.findall(text)]
 
 
-def secrets_in(*sources: Any) -> list[str]:
+def secrets_in(*sources: Any, source_type: str | None = None) -> list[str]:
     """Every credential in ``sources``, longest first.
 
     A source is a connection string (URL or libpq ``key=value`` form), a mapping of
@@ -320,7 +343,8 @@ def secrets_in(*sources: Any) -> list[str]:
     (:func:`redact_connection_string`) does not show is returned as a :class:`_Word`, so a
     driver that echoes part of the string in another case, split at another character or
     cut shorter than any reading above still has it masked. A string r2g cannot parse is
-    displayed as ``***``, so all its words are masked.
+    displayed as ``***``, so all its words are masked. ``source_type`` is what
+    :func:`redact_connection_string` takes.
     """
     from relational_schema_analyzer.redact import secrets_in as rsa_secrets_in
 
@@ -333,7 +357,7 @@ def secrets_in(*sources: Any) -> list[str]:
         if isinstance(source, str) and source:
             if len(source) <= MAX_PARSED_DSN:
                 found |= _more_secrets_in(source)
-            shown = set(_words(redact_connection_string(source)))
+            shown = set(_words(redact_connection_string(source, source_type=source_type)))
             scheme = _SCHEME_RE.match(source.strip())
             if scheme:  # an engine's name is never a secret
                 shown |= set(_words(scheme.group(0)))
@@ -344,7 +368,8 @@ def secrets_in(*sources: Any) -> list[str]:
     # As a driver or Python may print a secret: escaped (repr) and as UTF-8 bytes.
     found |= {
         form
-        for s in list(found) if not isinstance(s, _Word) and not s.isascii()
+        for s in list(found)
+        if not isinstance(s, _Word) and not (s.isascii() and s.isprintable() and "\\" not in s)
         for form in (s.encode("unicode_escape").decode("ascii"), str(s.encode("utf-8"))[2:-1])
     }
     return sorted((s for s in found if s), key=len, reverse=True)
@@ -361,24 +386,40 @@ def redact(text: str, secrets: Iterable[str]) -> str:
 
     secrets = list(secrets)
     if len(text) > MAX_MASKED_TEXT:
-        text = text[:MAX_MASKED_TEXT] + " [truncated]"
+        # Scrubbed before it is cut: the cut could drop the "@" that marks a credential.
+        text = scrub_dsn_credentials(text)[:MAX_MASKED_TEXT] + " [truncated]"
     # A secret shorter than four characters is masked as a word only: replaced wherever
-    # it occurs, a one-letter password would cut every word holding that letter.
+    # it occurs, a one-letter password would cut every word holding that letter. One that
+    # is not a word (``!!``, ``#1``) is masked where it stands alone.
     exact = [s for s in secrets if not isinstance(s, _Word) and len(s) >= 4]
-    masked = scrub_dsn_credentials(rsa_redact(text, exact))
+    short = [s for s in secrets if not isinstance(s, _Word) and len(s) < 4 and not s.isalnum()]
+    masked = rsa_redact(text, exact)
+    if short:
+        masked = re.sub(
+            r"(?<![^\s'\"`:=(@/,])(?:" + "|".join(map(re.escape, short)) + r")(?![^\s'\"`:,;)@/&.])",
+            SECRET_MASK, masked,
+        )
+    masked = scrub_dsn_credentials(masked)
     words = {w for s in secrets for w in _words(s)}
     if not words:
         return masked
     haystack = "\x00".join(w for w in words if len(w) >= 3)
     every_long_word = len(haystack) > _MAX_WORD_SEARCH
 
+    def secret(word: str) -> bool:
+        w = word.casefold()
+        return w in words or (len(w) >= 3 and (every_long_word or w in haystack))
+
     def mask(m: re.Match[str]) -> str:
         token = m.group(0)
         if token.startswith("\\"):
             return token
-        w = token.casefold()
-        if w in words or (len(w) >= 3 and (every_long_word or w in haystack)):
+        if secret(token):
             return SECRET_MASK
+        # After a backslash the first letter may be an escape's (``\\nTr0ub``), not the word's.
+        if token[0] in "abfnrtv" and m.string[m.start() - 1:m.start()] == "\\" \
+                and token[1:] and secret(token[1:]):
+            return token[0] + SECRET_MASK
         return token
 
     return _TEXT_WORD_RE.sub(mask, masked)
@@ -392,6 +433,63 @@ def connection_error(what: str, err: BaseException, secrets: Iterable[str]) -> R
     unmasked.
     """
     return RuntimeError(f"{what}: {type(err).__name__}: {redact(str(err), secrets)}")
+
+
+def same_type_error(err: Exception, secrets: Iterable[str]) -> Exception:
+    """``err`` again with its text masked, to raise **``from None``**: the same type, so a
+    caller that retries on it still does, or a ``RuntimeError`` where that cannot be built."""
+    text = redact(str(err), secrets)
+    try:
+        again = type(err)(text)
+        if str(again) == text:
+            return again
+    except Exception:  # a type whose constructor wants more than a message
+        pass
+    return RuntimeError(f"{type(err).__name__}: {text}")
+
+
+def header_secret(value: str | None, what: str) -> str:
+    """A token or API key as it can be sent in an HTTP header: without the line break a
+    file or a copied line leaves at its end.
+
+    Raises:
+        ValueError: it holds a control character. The message does not repeat it; the
+            HTTP client's would.
+    """
+    text = (value or "").strip()
+    if any(unicodedata.category(c) == "Cc" for c in text):
+        raise ValueError(f"{what} holds a line break or another control character")
+    return text
+
+
+def without_userinfo(url: str) -> tuple[str, tuple[str, str] | None]:
+    """``url`` without its ``user:pass@``, and that user and password (decoded), or ``None``.
+
+    HTTP clients log and report the URL they were given, so credentials are passed beside
+    it. A URL that cannot be parsed is returned as written.
+    """
+    try:
+        parts = urlsplit(url)
+        user, password = parts.username, parts.password
+    except ValueError:
+        return url, None
+    if "@" not in parts.netloc:
+        return url, None
+    bare = urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+    return bare, (unquote(user or ""), unquote(password or ""))
+
+
+def refuse_masked(**values: Any) -> None:
+    """Refuse to store a value that r2g itself masked: ``***`` shown by the Studio, MCP or
+    the CLI and sent back would replace the credential it stands for."""
+    for name, value in values.items():
+        if isinstance(value, dict):
+            refuse_masked(**{f"{name}.{k}": v for k, v in value.items()})
+        elif isinstance(value, str) and (SECRET_MASK in value or _MASKED_IN_QUERY in value):
+            raise ValueError(
+                f"{name.replace('_', ' ')} holds '***', r2g's mask for a hidden credential; "
+                "enter the real value"
+            )
 
 
 def resolve_env_ref(value: str) -> str:
@@ -435,7 +533,8 @@ def _redact_params(params: dict) -> dict:
 def redact_source_dump(dump: dict) -> dict:
     """Return a copy of a serialized ``SourceConfig`` with its DSN and secret parameters masked."""
     out = dict(dump)
-    out["connection_string"] = redact_connection_string(out.get("connection_string") or "")
+    out["connection_string"] = redact_connection_string(
+        out.get("connection_string") or "", source_type=out.get("source_type"))
     if out.get("source_params"):
         out["source_params"] = _redact_params(out["source_params"])
     return out
@@ -460,8 +559,11 @@ def redact_project_dump(dump: dict) -> dict:
 
 
 def redact_catalog_dump(dump: dict) -> dict:
-    """Return a copy of a serialized ``CatalogConfig`` with its token and endpoint masked."""
+    """Return a copy of a serialized ``CatalogConfig`` with its token, endpoint and every
+    provider parameter's value masked."""
     out = dict(dump)
+    if out.get("params"):
+        out["params"] = {k: SECRET_MASK for k in out["params"]}
     out["token"] = redact_for_display(out.get("token") or "")
     if out.get("endpoint"):
         out["endpoint"] = redact_connection_string(str(out["endpoint"]))
@@ -519,7 +621,7 @@ _SAFE_PG_USER_RE = re.compile(r"[\w.\-$%+@]*")
 _SAFE_PG_DB_RE = re.compile(r"[\w.\-$%+ ]*")
 _SOCKET_DIR_RE = re.compile(r"/[\w.\-/]*")
 _WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^@:]*")
-_SAFE_HOST_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.\-$%]+)(?::\d*)?")
+_SAFE_HOST_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.\-$%]+)(?::(\d*))?")
 _SAFE_PATH_RE = re.compile(r"/?[\w.\-$%]*(?:/[\w.\-$%]*)*")
 _SAFE_VALUE_RE = re.compile(r"[\w.\-$:/,%+]*")
 _SAFE_ODBC_VALUE_RE = re.compile(r"[\w.\-$:/,% ]*")
@@ -527,8 +629,31 @@ _LIBPQ_PAIR_RE = re.compile(r"\s*(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|(?:[^\s'\\]|\\.)
 _ODBC_PAIR_RE = re.compile(r"\s*([A-Za-z][A-Za-z ]*?)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;{}=]*?)\s*(?:;|$)")
 
 
+#: Characters that separate a URL's parts. Percent-encoded in a user, host or path they are
+#: a credential in the wrong part (``user%3Apass@``), which a reader decodes at sight.
+_ENCODED_SEPARATOR_RE = re.compile(r"[:@/?#\s]")
+
+
+def _hides_a_separator(part: str) -> bool:
+    """Whether decoding ``part`` (as often as it was encoded) uncovers a URL separator."""
+    decoded = unquote(part)
+    while decoded != part:
+        if _ENCODED_SEPARATOR_RE.search(decoded):
+            return True
+        part, decoded = decoded, unquote(decoded)
+    return False
+
+
 def _hosts_ok(hosts: str) -> bool:
-    return all(_SAFE_HOST_RE.fullmatch(h) for h in hosts.split(","))
+    """Whether every one is a host with, at most, a port a host can have: the digits after
+    ``root:`` may be a password."""
+    for host in hosts.split(","):
+        m = _SAFE_HOST_RE.fullmatch(host)
+        if not m or _hides_a_separator(host):
+            return False
+        if m.group(1) and (len(m.group(1)) > 5 or int(m.group(1)) > 65535):
+            return False
+    return True
 
 
 def _value_shown(key: str, value: str) -> bool:
@@ -579,7 +704,7 @@ def _show_postgres_url(scheme: str, reading: dict[str, str]) -> str:
         elif ":" in host and not host.startswith("["):
             host = f"[{host}]"
         shown = f"{host}:{port}" if port else host
-        if shown and not _SAFE_HOST_RE.fullmatch(shown):
+        if shown and not (_SAFE_HOST_RE.fullmatch(shown) if host.startswith("%2F") else _hosts_ok(shown)):
             return SECRET_MASK
         netloc_hosts.append(shown)
     netloc = ",".join(netloc_hosts)
@@ -590,7 +715,7 @@ def _show_postgres_url(scheme: str, reading: dict[str, str]) -> str:
     return f"{scheme}://{netloc}" + (f"/{dbname}" if dbname else "") + (f"?{query}" if query else "")
 
 
-def _show_url(text: str) -> str:
+def _show_url(text: str, safe_path: re.Pattern[str] = _SAFE_PATH_RE) -> str:
     scheme = text.split(":", 1)[0]
     if scheme.lower() in ("postgres", "postgresql"):
         reading = _libpq_reading(text)
@@ -609,12 +734,12 @@ def _show_url(text: str) -> str:
     userinfo, at, hosts = parts.netloc.rpartition("@")
     if hosts and not _hosts_ok(hosts):
         return SECRET_MASK
-    if not _SAFE_PATH_RE.fullmatch(parts.path):
+    if not safe_path.fullmatch(parts.path) or any(map(_hides_a_separator, parts.path.split("/"))):
         return SECRET_MASK
     netloc = hosts
     if at:
         user, colon, _ = userinfo.partition(":")
-        if not _SAFE_USER_RE.fullmatch(user):
+        if not _SAFE_USER_RE.fullmatch(user) or _hides_a_separator(user):
             return SECRET_MASK
         netloc = f"{user}:{SECRET_MASK}@{hosts}" if colon else f"{user}@{hosts}"
     return urlunsplit((parts.scheme, netloc, parts.path, _show_query(query, _SHOWN_QUERY_KEYS), ""))
@@ -660,16 +785,27 @@ def _show_odbc(text: str) -> str:
     return ";".join(shown)
 
 
-def _show_plain(text: str) -> str:
-    """A string with no scheme or ``=``: a broker or host list, or a path, is shown."""
-    if _hosts_ok(text) or _WINDOWS_PATH_RE.fullmatch(text):
+#: Source types whose connection string is a directory or a table location, not a DSN.
+_PATH_SOURCES = frozenset({"csv", "delta"})
+_PLAIN_PATH_RE = re.compile(r"(?:~|\.{0,2})/[^@:]*")
+#: A storage location's path: what a table directory's name may hold as well.
+_SAFE_LOCATION_RE = re.compile(r"[\w.\-$%=+, /]*")
+
+
+def _show_plain(text: str, source_type: str | None = None) -> str:
+    """A string with no scheme or ``=``: shown when it reads as a path or a broker or host
+    list. Anything else (``root:12345678``, ``password hunter2``) may be a password."""
+    if source_type in _PATH_SOURCES:
+        rooted = _PLAIN_PATH_RE.match(text) or _WINDOWS_PATH_RE.match(text)
+        return SECRET_MASK if re.search(r":[^/\\]*@" if rooted else r"[@:]", text) else text
+    if source_type not in (None, "kafka"):
+        return SECRET_MASK  # a database's connection string is a URL or key=value pairs
+    if _hosts_ok(text) or _WINDOWS_PATH_RE.fullmatch(text) or _PLAIN_PATH_RE.fullmatch(text):
         return text
-    if "@" in text or ":" in text:
-        return SECRET_MASK  # may be a mistyped ``user:password``
-    return text
+    return SECRET_MASK
 
 
-def redact_connection_string(url: str) -> str:
+def redact_connection_string(url: str, *, source_type: str | None = None) -> str:
     """A connection string as callers are shown it: rebuilt from host, port, database,
     user and named non-secret parameters, every other value masked.
 
@@ -678,6 +814,9 @@ def redact_connection_string(url: str) -> str:
     source. A ``$VAR`` reference, a path or a broker list holds no credential and is shown
     as written. A part holding characters it should not, or anything r2g cannot parse
     completely, makes the whole string ``***``.
+
+    ``source_type``, where the caller knows it, says what a string with no scheme is: a
+    directory (``csv``, ``delta``), a broker list (``kafka``), or, for a database, a mistake.
     """
 
     if not url:
@@ -688,7 +827,9 @@ def redact_connection_string(url: str) -> str:
     if _ENV_REF_RE.fullmatch(text):
         return text
     if _SCHEME_RE.match(text) and ("//" in text or "?" in text or "@" in text):
-        return _show_url(text)
+        return _show_url(text, _SAFE_LOCATION_RE if source_type in _PATH_SOURCES else _SAFE_PATH_RE)
+    if source_type in _PATH_SOURCES:
+        return _show_plain(text, source_type)
     if "=" in text:
         pairs = _libpq_pairs(text)
         if pairs is not None:
@@ -697,7 +838,7 @@ def redact_connection_string(url: str) -> str:
                 for k, v in pairs
             )
         return _show_odbc(text) if ";" in text else SECRET_MASK
-    return _show_plain(text)
+    return _show_plain(text, source_type)
 
 
 #: Bind addresses that listen only on this machine, where the Studio and the MCP server

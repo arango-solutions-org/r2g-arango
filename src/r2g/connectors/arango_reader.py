@@ -7,6 +7,7 @@ from typing import Any, cast
 from arango import ArangoClient
 from arango.database import StandardDatabase
 
+from r2g.connectors.arango_client import open_client
 from r2g.log import get_logger
 
 logger = get_logger(__name__)
@@ -35,7 +36,7 @@ class ArangoIntrospector:
         - edge_collections: list of {name, count, properties: list[str]}
         - graphs: list of {name, edge_definitions}
         """
-        client = ArangoClient(hosts=self.endpoint)
+        client = open_client(ArangoClient, self.endpoint, self.password)
         db = client.db(self.database_name, username=self.username, password=self.password)
         try:
             return self._build_schema(db)

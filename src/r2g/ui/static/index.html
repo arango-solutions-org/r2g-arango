@@ -1890,6 +1890,14 @@ function _normalizeEndpoint(ep) {
   return String(ep || '').trim().toLowerCase().replace(/\/+$/, '').replace('127.0.0.1', 'localhost');
 }
 
+// The server masks a credential in an endpoint as ***: such an endpoint can be read, not
+// used or copied, and one masked whole does not say which cluster it is.
+function _isMasked(ep) { return String(ep || '').includes('***'); }
+
+function _sameEndpoint(a, b) {
+  return _normalizeEndpoint(a) === _normalizeEndpoint(b) && String(a || '').trim() !== '***';
+}
+
 // Friendly cluster label: drop the scheme, keep host:port.
 function _clusterLabel(ep) {
   return String(ep || '').replace(/^https?:\/\//, '').replace(/\/+$/, '') || '(unknown endpoint)';
@@ -1899,11 +1907,10 @@ function _clusterLabel(ep) {
 // or by matching endpoint + database (the same fallback the loader uses).
 function _linkedProjects(t) {
   const projs = window._projectsCache || [];
-  const tEp = _normalizeEndpoint(t.endpoint);
   return projs
     .filter(p =>
       p.target_name === t.name ||
-      (!p.target_name && _normalizeEndpoint(p.arango_endpoint) === tEp && (p.arango_database || '') === (t.database || '')))
+      (!p.target_name && _sameEndpoint(p.arango_endpoint, t.endpoint) && (p.arango_database || '') === (t.database || '')))
     .map(p => p.name);
 }
 
@@ -1936,7 +1943,7 @@ function renderTargets(targets) {
   }
   const groups = new Map();
   for (const t of targets) {
-    const key = _normalizeEndpoint(t.endpoint);
+    const key = t.endpoint === '***' ? '***' + t.name : _normalizeEndpoint(t.endpoint);
     if (!groups.has(key)) groups.set(key, { endpoint: t.endpoint, targets: [] });
     groups.get(key).targets.push(t);
   }
@@ -1956,7 +1963,7 @@ function renderTargets(targets) {
         </div>`;
     }).join('');
     return `
-      <div class="target-cluster${isCollapsed ? ' collapsed' : ''}" data-endpoint="${_htmlEscape(g.endpoint)}" data-key="${_htmlEscape(key)}">
+      <div class="target-cluster${isCollapsed ? ' collapsed' : ''}" data-endpoint="${_htmlEscape(g.endpoint)}" data-target="${_htmlEscape(g.targets[0].name)}" data-key="${_htmlEscape(key)}">
         <div class="target-cluster-header" onclick="toggleCluster(this.closest('.target-cluster').dataset.key)" title="${_htmlEscape(g.endpoint)}">
           <span class="tree-caret">\u25BE</span>
           <span class="cluster-name">${_htmlEscape(_clusterLabel(g.endpoint))}</span>
@@ -2502,6 +2509,8 @@ function openNewTargetForm(prefill) {
             method: 'POST',
             body: JSON.stringify({
               name, endpoint, database,
+              // The endpoint is shown masked: the server copies the real one from its target.
+              endpoint_from: (_isMasked(endpoint) && endpoint === prefill.endpoint && prefill.endpointFrom) || undefined,
               username: document.getElementById('nt-user').value.trim(),
               password: document.getElementById('nt-pass').value,
               description: document.getElementById('nt-desc').value.trim(),
@@ -2804,7 +2813,9 @@ function _resolveProjectTarget(name) {
 function openProjectDatabase(name) {
   const tgt = _resolveProjectTarget(name);
   if (!tgt) { toast('No target database is configured for this project', 'error'); return; }
-  const url = `${tgt.endpoint}/_db/${encodeURIComponent(tgt.database)}/_admin/aardvark/index.html#collections`;
+  if (tgt.endpoint === '***') { toast('The target endpoint is hidden because it may hold a credential', 'error'); return; }
+  // user:***@ is the server's mask, not a login.
+  const url = `${tgt.endpoint.replace(/^(\w+:\/\/)[^/@]*@/, '$1')}/_db/${encodeURIComponent(tgt.database)}/_admin/aardvark/index.html#collections`;
   window.open(url, '_blank', 'noopener');
   toast('Opening ' + tgt.database + ' in ArangoDB\u2026', 'info');
 }
@@ -7012,12 +7023,14 @@ function _menuTargetsPanel() {
   ];
 }
 
-function _menuTargetCluster(endpoint) {
+function _menuTargetCluster(endpoint, targetName) {
   return [
-    { label: 'Add database here\u2026', icon: '\u002B', onClick: () => openNewTargetForm({ endpoint }),
+    { label: 'Add database here\u2026', icon: '\u002B', onClick: () => openNewTargetForm({ endpoint, endpointFrom: targetName }),
       hint: 'Register another target database on this same cluster endpoint.' },
     '-',
-    menuCopy('Copy endpoint', endpoint, 'Copy the cluster endpoint URL to the clipboard.'),
+    _isMasked(endpoint)
+      ? { label: 'Copy endpoint', disabled: true, hint: 'This endpoint holds a credential, which is hidden, so it cannot be copied.' }
+      : menuCopy('Copy endpoint', endpoint, 'Copy the cluster endpoint URL to the clipboard.'),
   ];
 }
 
@@ -7079,8 +7092,9 @@ document.addEventListener('contextmenu', e => {
       if (ck) openContextMenu(_menuTargetCollection(ck), e.clientX, e.clientY, { header: 'Collection: ' + (editState.collections[ck]?.targetCollection || ck) });
     }],
     ['.target-cluster-header', el => {
-      const ep = el.closest('.target-cluster')?.dataset.endpoint;
-      openContextMenu(_menuTargetCluster(ep), e.clientX, e.clientY, { header: 'Cluster: ' + _clusterLabel(ep) });
+      const cluster = el.closest('.target-cluster');
+      const ep = cluster?.dataset.endpoint;
+      openContextMenu(_menuTargetCluster(ep, cluster?.dataset.target), e.clientX, e.clientY, { header: 'Cluster: ' + _clusterLabel(ep) });
     }],
     ['.source-item[data-target]', el => {
       const name = el.dataset.target;
