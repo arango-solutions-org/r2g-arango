@@ -1410,7 +1410,7 @@ def stream(
             source_connector = create_source_connector(
                 "postgresql", pg_conn, schema_name=namespace
             )
-            source_label = pg_conn.split("@")[-1] if "@" in pg_conn else pg_conn
+            source_label = redact_connection_string(pg_conn, source_type="postgresql")
 
         pipeline = StreamingPipeline(
             source_connector=source_connector,
@@ -1439,7 +1439,7 @@ def stream(
         console.print(
             f"{mode_label}[green]Streaming from source → ArangoDB[/green]\n"
             f"  Source: {source_label}\n"
-            f"  ArangoDB: {endpoint}/{database}\n"
+            f"  ArangoDB: {redact_connection_string(endpoint)}/{database}\n"
             f"  Batch size: {batch_size:,}"
         )
 
@@ -2214,6 +2214,7 @@ def _run_delta_cdc(
     from ``<root>/T``. Object-store credentials come from the environment variables
     delta-rs reads (``AWS_*`` for S3, ``AZURE_STORAGE_*`` for Azure), never the catalog.
     """
+    from r2g.cdc.delta_lake import shown_location
     from r2g.cdc.delta_listener import DeltaLakeListener
 
     listener = DeltaLakeListener(
@@ -2230,10 +2231,10 @@ def _run_delta_cdc(
         listener.close()  # run() closes the reader; a refusal before it must too
         raise
     for t in targets:
-        console.print(f"  delta table {t.source_object} -> {t.location}")
+        console.print(f"  delta table {t.source_object} -> {t.shown}")
     console.print(
         f"[green]Delta Lake CDC {'cycle' if once else 'listener'} starting[/green] "
-        f"({len(targets)} table(s) under {listener.root}"
+        f"({len(targets)} table(s) under {shown_location(listener.root)}"
         + ("" if once else f", poll={poll_interval}s") + ")"
     )
     if not once:

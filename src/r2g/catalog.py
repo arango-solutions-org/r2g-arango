@@ -14,7 +14,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator, model_serializer
 
 from r2g.log import get_logger
-from r2g.security import CredentialCipher, load_secret_key
+from r2g.security import CredentialCipher, load_secret_key, refuse_masked
 from r2g.types import Classification, Schema
 
 logger = get_logger(__name__)
@@ -509,6 +509,7 @@ class CatalogManager:
         catalog = self._load()
         if name in catalog.sources:
             raise ValueError(f"Source '{name}' already exists")
+        refuse_masked(connection_string=connection_string, source_params=source_params)
         now = _now()
         source = SourceConfig(
             name=name,
@@ -545,6 +546,8 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.sources:
             raise ValueError(f"Source '{name}' not found")
+        refuse_masked(connection_string=kwargs.get("connection_string"),
+                      source_params=kwargs.get("source_params"))
         source = catalog.sources[name]
         update_data = source.model_dump()
         update_data.update(kwargs)
@@ -618,6 +621,7 @@ class CatalogManager:
         catalog = self._load()
         if name in catalog.catalog_providers:
             raise ValueError(f"Catalog provider '{name}' already exists")
+        refuse_masked(endpoint=endpoint, token=token, params=params)
         now = _now()
         provider = CatalogProviderConfig(
             name=name,
@@ -779,6 +783,8 @@ class CatalogManager:
             arango_endpoint = target.endpoint
             arango_database = target.database
             arango_username = target.username
+        else:
+            refuse_masked(arango_endpoint=arango_endpoint)
         now = _now()
         project = Project(
             name=name,
@@ -883,6 +889,8 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.projects:
             raise ValueError(f"Project '{name}' not found")
+        if "target_name" not in kwargs:
+            refuse_masked(arango_endpoint=kwargs.get("arango_endpoint"))
         project = catalog.projects[name]
         update_data = project.model_dump()
         kwargs.pop("name", None)
@@ -1003,6 +1011,7 @@ class CatalogManager:
         catalog = self._load()
         if name in catalog.targets:
             raise ValueError(f"Target '{name}' already exists")
+        refuse_masked(endpoint=endpoint, password=password)
         now = _now()
         target = TargetConfig(
             name=name,
@@ -1032,6 +1041,7 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.targets:
             raise ValueError(f"Target '{name}' not found")
+        refuse_masked(endpoint=kwargs.get("endpoint"), password=kwargs.get("password"))
         target = catalog.targets[name]
         update_data = target.model_dump()
         update_data.update(kwargs)

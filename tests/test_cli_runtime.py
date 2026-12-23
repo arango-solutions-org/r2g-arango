@@ -797,6 +797,7 @@ class TestCdcStartFromCatalogSource:
         listener.coverage.unchecked = ()
         listener.hashed = frozenset()
         listener.discover.return_value = []
+        listener.root = "/lake"
         return listener
 
     def test_the_delta_listener_receives_the_root_and_the_r2rml(

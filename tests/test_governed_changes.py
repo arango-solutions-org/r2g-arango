@@ -1211,7 +1211,7 @@ class _Client:
     def __init__(self, fails: Exception | None, graph: list[dict[str, Any]] | None):
         self.fails, self.graph, self.closed = fails, graph, False
 
-    def __call__(self, hosts: str) -> "_Client":
+    def __call__(self, hosts: str, http_client: Any = None) -> "_Client":
         return self
 
     def db(self, *args: Any, **kwargs: Any) -> Any:

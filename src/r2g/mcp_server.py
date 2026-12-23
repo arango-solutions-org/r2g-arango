@@ -18,9 +18,13 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from r2g import control_plane
+from r2g.log import ensure_logging
 
 if control_plane.mode():
     raise RuntimeError(control_plane.MCP_REFUSED)
+
+# For a host that imports this module without the CLI. stdio carries the protocol on stdout.
+ensure_logging(stream="stderr")
 
 mcp = FastMCP(
     "r2g",

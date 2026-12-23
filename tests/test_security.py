@@ -545,10 +545,13 @@ class TestRedaction:
         assert "Zq4Secret9" not in out
 
     def test_connect_log_lines_show_the_masked_source(self, monkeypatch):
+        import structlog
         from structlog.testing import capture_logs
 
         from r2g.connectors.mysql import MySQLConnector
 
+        # Module loggers are cached on first use, on whatever configuration was then in force.
+        monkeypatch.setattr("r2g.connectors.mysql.logger", structlog.get_logger("test"))
         connector = MySQLConnector("mysql://app:x7@lm/Zq4Secret9@db.invalid/shop")
         monkeypatch.setattr(connector, "_connect", lambda: (_ for _ in ()).throw(OSError("no")))
         with capture_logs() as logs, pytest.raises(Exception):

@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from r2g.llm.base import OntologyProposal, OntologyRequest
 from r2g.llm.prompt import SYSTEM_PROMPT, build_user_prompt
+from r2g.security import connection_error, header_secret, secrets_in, without_userinfo
 
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -64,7 +65,8 @@ class OpenAIProvider:
         self.temperature = float(self.params.get("temperature", 0.0))
         # Resolve the key lazily so constructing a provider never requires one
         # (e.g. listing supported types); calls without a key fail clearly.
-        self._api_key = api_key or (os.environ.get("OPENAI_API_KEY") if key_from_env else None)
+        key = api_key or (os.environ.get("OPENAI_API_KEY") if key_from_env else None)
+        self._api_key = (key or "").strip() or None
 
     def propose_ontology(self, request: OntologyRequest) -> OntologyProposal:
         if self.require_key and not self._api_key:
@@ -96,15 +98,25 @@ class OpenAIProvider:
             ],
         }
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        resp = httpx.post(
-            f"{self.base_url}/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
+        key = header_secret(self._api_key, "the API key")
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        # httpx logs the URL of every request, so a base URL's user:pass@ goes beside it.
+        base_url, auth = without_userinfo(self.base_url)
+        try:
+            resp = httpx.post(
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+                auth=auth,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+        except Exception as err:
+            raise connection_error(
+                "OpenAI request failed", err,
+                secrets_in(self.base_url, {"api_key": self._api_key or ""}),
+            ) from None
         data = resp.json()
         return self._parse_response(data)
 

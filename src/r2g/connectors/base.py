@@ -227,7 +227,9 @@ def create_source_connector(
         from r2g.security import redact, secrets_in
 
         conn = connection_string or ""
-        raise ValueError(redact(str(e), secrets_in(conn, expand_env_vars(conn)))) from None
+        raise ValueError(redact(str(e), secrets_in(
+            conn, expand_env_vars(conn), source_type=normalize_source_type(source_type),
+        ))) from None
 
 
 def _create_source_connector(
