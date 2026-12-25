@@ -205,6 +205,7 @@ class TestSnowflakeCustomer360Preset:
             "SNOWFLAKE_PRIVATE_KEY_FILE": str(key_path),
             "SNOWFLAKE_WAREHOUSE": "DEMO_WH",
             "SNOWFLAKE_ROLE": "CDF_RO",
+            "R2G_ENV_REFS": "SNOWFLAKE_*",
         }
         for name, value in values.items():
             monkeypatch.setenv(name, value)
@@ -284,6 +285,16 @@ class TestSnowflakeCustomer360Preset:
             "SNOWFLAKE_WAREHOUSE",
             "SNOWFLAKE_ROLE",
         }
+
+    def test_names_the_variables_that_are_not_listed(self, client, monkeypatch, tmp_path):
+        self._set_environment(monkeypatch, tmp_path)
+        monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY_FILE_PWD", "Tr0ub4dor")
+        monkeypatch.setenv("R2G_ENV_REFS", "SNOWFLAKE_ACCOUNT,SNOWFLAKE_USER,SNOWFLAKE_ROLE")
+        r = client.post("/api/demo-presets/snowflake-customer-360/install", json={})
+        assert r.status_code == 400 and "Tr0ub4dor" not in r.text
+        assert r.json()["detail"]["message"] == (
+            "Add SNOWFLAKE_PRIVATE_KEY_FILE,SNOWFLAKE_WAREHOUSE,SNOWFLAKE_PRIVATE_KEY_FILE_PWD "
+            "to R2G_ENV_REFS and restart Studio.")
 
     def test_requires_non_system_target(
         self, client, monkeypatch, tmp_path
@@ -1491,11 +1502,11 @@ class TestSecretRedaction:
         })
         assert resp.status_code == 201
         body = resp.json()
-        assert "VERY-SECRET-VALUE" not in body["password"]
-        assert body["password"].startswith("***")
+        # No part of the password is shown, not even its last characters.
+        assert body["password"] == "***"
 
         lst = client.get("/api/targets").json()
-        assert "VERY-SECRET-VALUE" not in lst[0]["password"]
+        assert lst[0]["password"] == "***"
 
 
 class TestExpressionEndpoints:
@@ -1863,7 +1874,7 @@ class TestCatalogEndpoints:
         assert resp.status_code == 201
         listing = client.get("/api/catalogs").json()
         assert listing[0]["name"] == "corp"
-        assert "supersecret" not in listing[0]["token"]  # redacted
+        assert listing[0]["token"] == "***"  # no part of the token is shown
 
     def test_add_unsupported_type_409(self, client):
         resp = client.post("/api/catalogs", json={
@@ -1896,6 +1907,7 @@ class TestCatalogEndpoints:
     ])
     def test_browse_resolves_an_env_reference_token(self, client, monkeypatch, stored, sent):
         monkeypatch.setenv("R2G_CATALOG_TOKEN", "tok-from-env")
+        monkeypatch.setenv("R2G_ENV_REFS", "R2G_CATALOG_TOKEN")
         client.post("/api/catalogs", json={
             "name": "corp", "provider_type": "openmetadata",
             "endpoint": "http://h:8585", "token": stored,

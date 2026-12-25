@@ -39,7 +39,8 @@ class TestConnect:
 
         result = writer.connect()
 
-        mock_client_cls.assert_called_once_with(hosts="http://localhost:8529")
+        mock_client_cls.assert_called_once()
+        assert mock_client_cls.call_args.kwargs["hosts"] == "http://localhost:8529"
         mock_client.db.assert_called_once_with("test_db", username="root", password="secret")
         assert result is mock_db
         assert writer._db is mock_db

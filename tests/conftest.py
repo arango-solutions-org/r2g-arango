@@ -48,6 +48,22 @@ def _control_plane_sdk_policy(monkeypatch):
         monkeypatch.setitem(sys.modules, "control_plane_sdk.policy", policy)
 
 
+@pytest.fixture(autouse=True)
+def _unscrubbed_log_handlers():
+    """Undo ``scrub_root_handlers()`` after each test. ``r2g mcp`` calls it for a process of
+    its own; under ``CliRunner`` it reaches pytest's log handlers, which last the whole run,
+    and would rewrite what every later test reads from ``caplog``.
+    """
+    import logging
+
+    from r2g.log import _ScrubCredentials
+
+    yield
+    for handler in logging.getLogger().handlers:
+        for log_filter in [f for f in handler.filters if isinstance(f, _ScrubCredentials)]:
+            handler.removeFilter(log_filter)
+
+
 #: The developer's own ``.env``. CI has none, so no unit test may depend on it.
 REPO_DOTENV = Path(__file__).resolve().parents[1] / ".env"
 

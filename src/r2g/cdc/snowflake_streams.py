@@ -145,7 +145,7 @@ from r2g.mapping_provenance import (
     MappingProvenanceError,
     R2RMLReference,
 )
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, redact, secrets_in
 from r2g.types import MappingConfig, Schema
 
 logger = get_logger(__name__)
@@ -422,7 +422,11 @@ class SnowflakeStreamListener:
         r2rml: R2RMLReference | None = None,
         changes_objects: Iterable[str] = (),
     ) -> None:
-        params = _parse_snowflake_url(connection_string)
+        try:
+            params = _parse_snowflake_url(connection_string)
+        except ValueError as err:
+            raise ValueError(redact(str(err), secrets_in(connection_string, source_type="snowflake"))) from None
+        self._connection_string = connection_string
         url_schema = params.pop("_url_schema", None)
         params.pop("_include_views", None)
         self.database = str(params["database"]).upper()
@@ -509,7 +513,8 @@ class SnowflakeStreamListener:
                 self._conn = connect(**self._connect_params)
             except Exception as err:
                 raise connection_error(
-                    "Failed to connect to Snowflake", err, secrets_in(self._connect_params)
+                    "Failed to connect to Snowflake", err,
+                    secrets_in(self._connect_params, self._connection_string, source_type="snowflake"),
                 ) from None
             self._sink_ready = False
         return self._conn

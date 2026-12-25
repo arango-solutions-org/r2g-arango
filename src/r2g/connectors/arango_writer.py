@@ -17,7 +17,9 @@ from arango.exceptions import (
     ServerConnectionError,
 )
 
+from r2g.connectors.arango_client import open_client
 from r2g.log import get_logger
+from r2g.security import redact_connection_string
 
 logger = get_logger(__name__)
 
@@ -76,7 +78,7 @@ class ArangoWriter:
         """
         if not self.database_name or self.database_name == "_system":
             return
-        client = ArangoClient(hosts=self.endpoint)
+        client = open_client(ArangoClient, self.endpoint, self.password)
         try:
             sys_db = client.db(
                 "_system",
@@ -90,7 +92,7 @@ class ArangoWriter:
             client.close()
 
     def connect(self) -> StandardDatabase:
-        self._client = ArangoClient(hosts=self.endpoint)
+        self._client = open_client(ArangoClient, self.endpoint, self.password)
         self._db = self._client.db(
             self.database_name,
             username=self.username,
@@ -98,7 +100,7 @@ class ArangoWriter:
         )
         logger.info(
             "arango_connected",
-            endpoint=self.endpoint,
+            endpoint=redact_connection_string(self.endpoint),
             database=self.database_name,
         )
         return self._db

@@ -73,6 +73,7 @@ def build_sampler_for_source(
     raising) if the source type is unsupported or the optional driver is missing,
     so callers can degrade to a metadata-only prompt.
     """
+    from r2g.env_refs import EnvRefError
     from r2g.fk_inference import create_value_sampler
 
     try:
@@ -83,5 +84,7 @@ def build_sampler_for_source(
             source_params=getattr(source, "source_params", None) or {},
             limit=limit,
         )
+    except EnvRefError:  # the operator has to list the variable
+        raise
     except Exception:  # noqa: BLE001 - missing driver / bad DSN → metadata-only
         return None

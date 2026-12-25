@@ -35,9 +35,11 @@ from typing import Any, Iterator, Optional, Sequence
 
 import polars as pl
 
+from r2g.env_refs import shown
 from r2g.input.dump_reader import DumpReader, header_renames, text_overrides, wide_integer_columns
 from r2g.log import get_logger
 from r2g.naming import singularize
+from r2g.security import masked_errors, redact, redact_connection_string, secrets_in
 from r2g.types import Column, Schema, Table
 
 logger = get_logger(__name__)
@@ -50,6 +52,12 @@ CSV_BASE_DIR_ENV = "R2G_CSV_BASE_DIR"
 
 class CsvSourceError(RuntimeError):
     """Raised when a CSV source directory is invalid or outside the jail."""
+
+
+def _shown_path(connection_string: str, path: Path) -> str:
+    """How an error names a source's path. A database's connection string saved as a CSV
+    source by mistake is masked."""
+    return redact_connection_string(shown(connection_string, path), source_type="csv")
 
 
 def resolve_source_directory(connection_string: str) -> Path:
@@ -68,7 +76,7 @@ def resolve_source_directory(connection_string: str) -> Path:
     target_resolved = directory.resolve()
     if target_resolved != base_resolved and base_resolved not in target_resolved.parents:
         raise CsvSourceError(
-            f"CSV source directory '{target_resolved}' is outside the allowed "
+            f"CSV source directory '{_shown_path(connection_string, target_resolved)}' is outside the allowed "
             f"base directory '{base_resolved}' (set by {CSV_BASE_DIR_ENV})."
         )
     return directory
@@ -165,19 +173,23 @@ class CsvConnector:
 
     def _table_files(self) -> dict[str, Path]:
         if not self.directory.is_dir():
-            raise RuntimeError(f"CSV source directory not found: {self.directory}")
+            raise RuntimeError(f"CSV source directory not found: {_shown_path(self.connection_string, self.directory)}")
         files: dict[str, Path] = {}
         for path in sorted(self.directory.iterdir()):
             if path.is_file() and path.suffix.lower() in CSV_EXTENSIONS:
                 files[path.stem] = path
         if not files:
             raise RuntimeError(
-                f"No CSV/TSV files found in {self.directory} "
+                f"No CSV/TSV files found in {_shown_path(self.connection_string, self.directory)} "
                 f"(looked for {', '.join(CSV_EXTENSIONS)})"
             )
         return files
 
     def get_schema(self) -> Schema:
+        with masked_errors(self.connection_string, source_type="csv"):
+            return self._read_schema()
+
+    def _read_schema(self) -> Schema:
         schema = Schema()
         for table_name, path in self._table_files().items():
             schema.tables[table_name] = self._process_file(table_name, path)
@@ -235,8 +247,9 @@ class CsvConnector:
                 file_schema = pl.Schema({renames.get(n, n): t for n, t in file_schema.items()})
             pk = self._detect_primary_key(table_name, lazy, file_schema)
         except Exception as e:  # noqa: BLE001
-            logger.error("csv_introspect_failed", path=str(path), error=str(e))
-            raise RuntimeError(f"Failed to read CSV file for '{table_name}': {e}")
+            error = redact(str(e), secrets_in(self.connection_string, source_type="csv"))
+            logger.error("csv_introspect_failed", file=path.name, error=error)
+            raise RuntimeError(f"Failed to read CSV file for '{table_name}': {error}") from None
 
         pk_set = set(pk)
 
@@ -412,7 +425,10 @@ class CsvSession:
     def _resolve(self, table: str) -> Path:
         path = resolve_csv_table_path(self.directory, table)
         if path is None:
-            raise RuntimeError(f"No CSV file for table '{table}' in {self.directory}")
+            raise RuntimeError(
+                f"No CSV file for table '{table}' in "
+                f"{_shown_path(self.connection_string, self.directory)}"
+            )
         return path
 
     def _reader(self, table: str) -> DumpReader:
@@ -421,6 +437,7 @@ class CsvSession:
             delimiter=self.delimiter,
             has_header=self.has_header,
             null_values=self.null_values,
+            secrets=secrets_in(self.connection_string, source_type="csv"),
         )
 
     def count_rows(
@@ -430,9 +447,10 @@ class CsvSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> int:
-        if since_column and since_value is not None:
-            return int(self._frame_since(table, since_column, since_value).height)
-        return self._reader(table).row_count()
+        with masked_errors(self.connection_string, source_type="csv"):
+            if since_column and since_value is not None:
+                return int(self._frame_since(table, since_column, since_value).height)
+            return self._reader(table).row_count()
 
     def stream_rows(
         self,
@@ -441,6 +459,12 @@ class CsvSession:
         batch_size: int = 10_000,
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
+    ) -> Iterator[dict[str, Any]]:
+        with masked_errors(self.connection_string, source_type="csv"):
+            yield from self._stream(table, since_column, since_value)
+
+    def _stream(
+        self, table: str, since_column: Optional[str], since_value: Optional[str]
     ) -> Iterator[dict[str, Any]]:
         if since_column and since_value is not None:
             frame = self._frame_since(table, since_column, since_value)
@@ -457,6 +481,10 @@ class CsvSession:
         *,
         header: bool = True,
     ) -> int:
+        with masked_errors(self.connection_string, source_type="csv"):
+            return self._dump(table, out_path)
+
+    def _dump(self, table: str, out_path: Path) -> int:
         src = self._resolve(table)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)

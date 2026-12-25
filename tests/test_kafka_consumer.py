@@ -8,6 +8,9 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
+# Loaded before the fixture below, which would otherwise unload it on the way out and leave
+# later tests patching a stale copy (Python 3.10).
+import r2g.cdc.kafka_consumer  # noqa: F401
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeOperation
 from r2g.connectors.arango_writer import ArangoWriter

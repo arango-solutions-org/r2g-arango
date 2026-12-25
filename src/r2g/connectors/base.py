@@ -44,7 +44,6 @@ from typing import Any, Protocol, runtime_checkable
 # Source-agnostic helpers are shared with RSA (byte-identical; verified by the
 # connector test suite). Re-exported here so the historical
 # ``from r2g.connectors.base import ...`` import path is unchanged.
-from relational_schema_analyzer.connectors.base import expand_env_vars as expand_env_vars
 from relational_schema_analyzer.connectors.base import is_mysql as is_mysql
 from relational_schema_analyzer.connectors.base import is_postgresql as is_postgresql
 from relational_schema_analyzer.connectors.base import is_sqlserver as is_sqlserver
@@ -52,6 +51,10 @@ from relational_schema_analyzer.connectors.base import normalize_source_type as 
 from relational_schema_analyzer.connectors.base import serialize_rows as serialize_rows
 
 from r2g.connectors.session import SourceSession
+
+# r2g's own, not relational-schema-analyzer's, which reads any variable (GHSA-x2gx-2jrj-249f).
+from r2g.env_refs import EnvRefError
+from r2g.env_refs import expand_env_vars as expand_env_vars
 from r2g.types import Schema
 
 
@@ -211,6 +214,31 @@ def create_source_connector(
 
     A ``delta`` source raises :class:`SourceNotLoadable`: only change capture reads it.
     """
+    try:
+        return _create_source_connector(
+            source_type, connection_string, schema_name, source_params=source_params
+        )
+    except (SourceNotLoadable, EnvRefError):  # neither repeats a value
+        raise
+    except ValueError as e:
+        # A connector parses its connection string as it is built (a URL's port, say), and
+        # Python's parser repeats what it cannot read: a mistyped password would reach the
+        # message, the log and the Studio's and MCP's error responses.
+        from r2g.security import redact, secrets_in
+
+        conn = connection_string or ""
+        raise ValueError(redact(str(e), secrets_in(
+            conn, expand_env_vars(conn), source_type=normalize_source_type(source_type),
+        ))) from None
+
+
+def _create_source_connector(
+    source_type: str,
+    connection_string: str,
+    schema_name: str = "public",
+    *,
+    source_params: dict | None = None,
+) -> SourceConnector:
 
     key = normalize_source_type(source_type)
     params = source_params or {}
@@ -221,7 +249,7 @@ def create_source_connector(
             "dumping its tables are not built yet (r2g-arango#145)."
         )
     require_connection_string(connection_string, key)
-    # Resolve $VAR / ${VAR} credential references (env / r2g secrets) so the
+    # Resolve the $VAR / ${VAR} references R2G_ENV_REFS lists, so the
     # catalog never has to store secrets and imported sources connect cleanly.
     connection_string = expand_env_vars(connection_string)
     if key == "postgresql":

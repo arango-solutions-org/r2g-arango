@@ -525,7 +525,10 @@ def _distinct_ratio(sampler: Any, table: str, column: str) -> Optional[float]:
     try:
         return sampler.distinct_ratio(table, column)
     except Exception as err:  # noqa: BLE001
-        logger.warning("xsk_distinct_ratio_failed", table=table, column=column, error=str(err))
+        from r2g.fk_inference import _masked
+
+        logger.warning("xsk_distinct_ratio_failed", table=table, column=column,
+                       error=_masked(sampler, err))
         return None
 
 
@@ -565,7 +568,10 @@ def _sample_values(sampler: Any, table: str, column: str, limit: int) -> Optiona
     try:
         values = sampler.sample_values(table, column, limit=limit)
     except Exception as err:  # noqa: BLE001
-        logger.warning("xsk_sample_values_failed", table=table, column=column, error=str(err))
+        from r2g.fk_inference import _masked
+
+        logger.warning("xsk_sample_values_failed", table=table, column=column,
+                       error=_masked(sampler, err))
         return None
     # Compare as text: the two sides come from different engines, so a
     # ClickHouse String and a PostgreSQL varchar must compare equal.

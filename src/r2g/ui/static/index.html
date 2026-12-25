@@ -1890,6 +1890,14 @@ function _normalizeEndpoint(ep) {
   return String(ep || '').trim().toLowerCase().replace(/\/+$/, '').replace('127.0.0.1', 'localhost');
 }
 
+// The server masks a credential in an endpoint as ***: such an endpoint can be read, not
+// used or copied, and one masked whole does not say which cluster it is.
+function _isMasked(ep) { return /\*{3}|%2A%2A%2A/.test(String(ep || '')); }
+
+function _sameEndpoint(a, b) {
+  return _normalizeEndpoint(a) === _normalizeEndpoint(b) && String(a || '').trim() !== '***';
+}
+
 // Friendly cluster label: drop the scheme, keep host:port.
 function _clusterLabel(ep) {
   return String(ep || '').replace(/^https?:\/\//, '').replace(/\/+$/, '') || '(unknown endpoint)';
@@ -1899,11 +1907,10 @@ function _clusterLabel(ep) {
 // or by matching endpoint + database (the same fallback the loader uses).
 function _linkedProjects(t) {
   const projs = window._projectsCache || [];
-  const tEp = _normalizeEndpoint(t.endpoint);
   return projs
     .filter(p =>
       p.target_name === t.name ||
-      (!p.target_name && _normalizeEndpoint(p.arango_endpoint) === tEp && (p.arango_database || '') === (t.database || '')))
+      (!p.target_name && _sameEndpoint(p.arango_endpoint, t.endpoint) && (p.arango_database || '') === (t.database || '')))
     .map(p => p.name);
 }
 
@@ -1936,7 +1943,7 @@ function renderTargets(targets) {
   }
   const groups = new Map();
   for (const t of targets) {
-    const key = _normalizeEndpoint(t.endpoint);
+    const key = t.endpoint === '***' ? '***' + t.name : _normalizeEndpoint(t.endpoint);
     if (!groups.has(key)) groups.set(key, { endpoint: t.endpoint, targets: [] });
     groups.get(key).targets.push(t);
   }
@@ -1956,7 +1963,7 @@ function renderTargets(targets) {
         </div>`;
     }).join('');
     return `
-      <div class="target-cluster${isCollapsed ? ' collapsed' : ''}" data-endpoint="${_htmlEscape(g.endpoint)}" data-key="${_htmlEscape(key)}">
+      <div class="target-cluster${isCollapsed ? ' collapsed' : ''}" data-endpoint="${_htmlEscape(g.endpoint)}" data-target="${_htmlEscape(g.targets[0].name)}" data-key="${_htmlEscape(key)}">
         <div class="target-cluster-header" onclick="toggleCluster(this.closest('.target-cluster').dataset.key)" title="${_htmlEscape(g.endpoint)}">
           <span class="tree-caret">\u25BE</span>
           <span class="cluster-name">${_htmlEscape(_clusterLabel(g.endpoint))}</span>
@@ -1997,27 +2004,27 @@ const NS_CONN_META = {
   postgresql: {
     label: 'Connection string',
     placeholder: 'postgresql://user:pass@host:5432/db',
-    hint: 'PostgreSQL: <code>postgresql://user:pass@host:5432/db</code>. Use <code>$ENV_VAR</code> to reference an environment variable.',
+    hint: 'PostgreSQL: <code>postgresql://user:pass@host:5432/db</code>. <code>$ENV_VAR</code> reads an environment variable the server lists in <code>R2G_ENV_REFS</code>.',
   },
   mysql: {
     label: 'Connection string',
     placeholder: 'mysql://user:pass@host:3306/db',
-    hint: 'MySQL / MariaDB: <code>mysql://user:pass@host:3306/db</code> (the database in the path is the namespace). Use <code>$ENV_VAR</code> to reference an environment variable.',
+    hint: 'MySQL / MariaDB: <code>mysql://user:pass@host:3306/db</code> (the database in the path is the namespace). <code>$ENV_VAR</code> reads an environment variable the server lists in <code>R2G_ENV_REFS</code>.',
   },
   sqlserver: {
     label: 'Connection string',
     placeholder: 'mssql://user:pass@host:1433/db',
-    hint: 'SQL Server: <code>mssql://user:pass@host:1433/db</code>. The schema (default <code>dbo</code>) is set per-snapshot. Use <code>$ENV_VAR</code> to reference an environment variable.',
+    hint: 'SQL Server: <code>mssql://user:pass@host:1433/db</code>. The schema (default <code>dbo</code>) is set per-snapshot. <code>$ENV_VAR</code> reads an environment variable the server lists in <code>R2G_ENV_REFS</code>.',
   },
   snowflake: {
     label: 'Connection string',
     placeholder: 'snowflake://user:pass@account/DATABASE[/SCHEMA]?warehouse=WH&role=R',
-    hint: 'Snowflake supports snapshots, CSV dumps, and streaming loads. Use password auth or leave the password empty and add <code>private_key_file=$SNOWFLAKE_PRIVATE_KEY_FILE</code>.',
+    hint: 'Snowflake supports snapshots, CSV dumps, and streaming loads. Use password auth or leave the password empty and add <code>private_key_file=$SNOWFLAKE_PRIVATE_KEY_FILE</code> (list the variable in <code>R2G_ENV_REFS</code> on the server).',
   },
   clickhouse: {
     label: 'Connection string',
     placeholder: 'clickhouse://user:pass@host:8123/database',
-    hint: 'ClickHouse: <code>clickhouse://user:pass@host:8123/database</code>. Use <code>$ENV_VAR</code> to reference an environment variable.',
+    hint: 'ClickHouse: <code>clickhouse://user:pass@host:8123/database</code>. <code>$ENV_VAR</code> reads an environment variable the server lists in <code>R2G_ENV_REFS</code>.',
   },
   csv: {
     label: 'Directory path',
@@ -2070,7 +2077,7 @@ function openNewSourceForm() {
         <input id="ns-conn" placeholder="postgresql://user:pass@host:5432/db" autocomplete="off" />
         <span class="hint" id="ns-conn-hint">
           PostgreSQL: <code>postgresql://user:pass@host:5432/db</code>.
-          Use <code>$ENV_VAR</code> to reference an environment variable.
+          <code>$ENV_VAR</code> reads an environment variable the server lists in <code>R2G_ENV_REFS</code>.
         </span>
       </label>
       <div id="ns-csv-params" style="display:none">
@@ -2351,7 +2358,7 @@ async function removeCatalogUi(name) {
 
 function _renderCatalogAddForm() {
   document.getElementById('cat-import-body').innerHTML = `
-    <div class="hint">Register an OpenMetadata catalog. The token is stored encrypted; use <code>$ENV_VAR</code> to keep it in the environment.</div>
+    <div class="hint">Register an OpenMetadata catalog. The token is stored encrypted; use <code>$ENV_VAR</code> to keep it in the environment (the server must list the variable in <code>R2G_ENV_REFS</code>).</div>
     <label>Name <input id="cat-add-name" placeholder="corp_om" autocomplete="off" /></label>
     <label>Endpoint <input id="cat-add-endpoint" placeholder="http://localhost:8585" autocomplete="off" /></label>
     <label>API token (optional) <input id="cat-add-token" placeholder="$OM_TOKEN or a JWT" autocomplete="off" /></label>
@@ -2502,6 +2509,8 @@ function openNewTargetForm(prefill) {
             method: 'POST',
             body: JSON.stringify({
               name, endpoint, database,
+              // The endpoint is shown masked: the server copies the real one from its target.
+              endpoint_from: (_isMasked(endpoint) && endpoint === prefill.endpoint && prefill.endpointFrom) || undefined,
               username: document.getElementById('nt-user').value.trim(),
               password: document.getElementById('nt-pass').value,
               description: document.getElementById('nt-desc').value.trim(),
@@ -2804,7 +2813,9 @@ function _resolveProjectTarget(name) {
 function openProjectDatabase(name) {
   const tgt = _resolveProjectTarget(name);
   if (!tgt) { toast('No target database is configured for this project', 'error'); return; }
-  const url = `${tgt.endpoint}/_db/${encodeURIComponent(tgt.database)}/_admin/aardvark/index.html#collections`;
+  if (tgt.endpoint === '***') { toast('The target endpoint is hidden because it may hold a credential', 'error'); return; }
+  // user:***@ is the server's mask, not a login.
+  const url = `${tgt.endpoint.split(',')[0].replace(/^(\w+:\/\/)[^/@]*@/, '$1')}/_db/${encodeURIComponent(tgt.database)}/_admin/aardvark/index.html#collections`;
   window.open(url, '_blank', 'noopener');
   toast('Opening ' + tgt.database + ' in ArangoDB\u2026', 'info');
 }
@@ -7012,12 +7023,14 @@ function _menuTargetsPanel() {
   ];
 }
 
-function _menuTargetCluster(endpoint) {
+function _menuTargetCluster(endpoint, targetName) {
   return [
-    { label: 'Add database here\u2026', icon: '\u002B', onClick: () => openNewTargetForm({ endpoint }),
+    { label: 'Add database here\u2026', icon: '\u002B', onClick: () => openNewTargetForm({ endpoint, endpointFrom: targetName }),
       hint: 'Register another target database on this same cluster endpoint.' },
     '-',
-    menuCopy('Copy endpoint', endpoint, 'Copy the cluster endpoint URL to the clipboard.'),
+    _isMasked(endpoint)
+      ? { label: 'Copy endpoint', disabled: true, hint: 'This endpoint holds a credential, which is hidden, so it cannot be copied.' }
+      : menuCopy('Copy endpoint', endpoint, 'Copy the cluster endpoint URL to the clipboard.'),
   ];
 }
 
@@ -7079,8 +7092,9 @@ document.addEventListener('contextmenu', e => {
       if (ck) openContextMenu(_menuTargetCollection(ck), e.clientX, e.clientY, { header: 'Collection: ' + (editState.collections[ck]?.targetCollection || ck) });
     }],
     ['.target-cluster-header', el => {
-      const ep = el.closest('.target-cluster')?.dataset.endpoint;
-      openContextMenu(_menuTargetCluster(ep), e.clientX, e.clientY, { header: 'Cluster: ' + _clusterLabel(ep) });
+      const cluster = el.closest('.target-cluster');
+      const ep = cluster?.dataset.endpoint;
+      openContextMenu(_menuTargetCluster(ep, cluster?.dataset.target), e.clientX, e.clientY, { header: 'Cluster: ' + _clusterLabel(ep) });
     }],
     ['.source-item[data-target]', el => {
       const name = el.dataset.target;

@@ -352,7 +352,8 @@ use `SNOWFLAKE_JWT`; missing/unreadable key files fail before the driver is
 called, and credentials are scrubbed from API errors. The private key must exist
 on the machine or container running r2g at the path resolved from
 `SNOWFLAKE_PRIVATE_KEY_FILE`; an environment reference does not upload or copy
-the key.
+the key. r2g fills in a `$VAR` only when `R2G_ENV_REFS` lists it, so list
+the ones your URL names (see [environment references](#environment-references)).
 
 A snapshot lists base tables only (dynamic tables included). Add
 `&include_views=true` to also list the schema's views and materialized views,
@@ -365,6 +366,7 @@ Install the connector, register the source, and capture its schema:
 
 ```bash
 pip install 'r2g-arango[snowflake,ui]'
+export R2G_ENV_REFS='SNOWFLAKE_USER,SNOWFLAKE_ACCOUNT,SNOWFLAKE_WAREHOUSE,SNOWFLAKE_ROLE,SNOWFLAKE_PRIVATE_KEY_FILE'
 r2g source add \
   --name customer360 \
   --type snowflake \
@@ -750,7 +752,8 @@ The load API also accepts `emit_governance` / `tier_layout` to drop the artifact
 Connect to an external enterprise data catalog (OpenMetadata today) and use it
 to discover and import migration sources ("discover-then-connect"). Credentials
 are **not** read from the catalog — imported sources use `$ENV_VAR` placeholders
-you resolve at connect time.
+you resolve at connect time, after listing them in
+[`R2G_ENV_REFS`](#environment-references) (`R2G_DB_USER,R2G_DB_PASSWORD`).
 
 | Command | Description |
 |---|---|
@@ -1028,12 +1031,13 @@ the case above that a stream resync does not correct cannot happen here.
 
 `cdc-start --source <name>` with a `delta` catalog source keeps the copy current from Delta Lake
 tables through their change data feed. The source's connection string is a root (a directory,
-`file://…`, `s3://…` or `abfss://…`; `$VAR` is read from the environment), and mapped table `T` is
+`file://…`, `s3://…` or `abfss://…`; `$VAR` is read from the environment if [`R2G_ENV_REFS`](#environment-references) lists it), and mapped table `T` is
 read from `<root>/T`. Install the `delta` extra (`pip install 'r2g-arango[delta]'`). Object-store
 credentials come from the environment variables delta-rs reads (`AWS_*` for S3, `AZURE_STORAGE_*`
 for Azure), never from the catalog.
 
-Each table's state is named by its location under the root, so the root is resolved first: a local
+Each table's state is named by its location under the root (with any `$VAR` filled in, so the name
+stored in ArangoDB holds the value), so the root is resolved first: a local
 directory, however it is written (relative, `~`, `file://`, `//` or `.` in it, or through a symbolic
 link), becomes its one real path. An object-store URL is kept as written, less a trailing `/`. Changing the root, or how a URL
 is written, starts a fresh first sync.
@@ -1132,7 +1136,7 @@ r2g is a reference application (see the Status note near the top): well-tested, 
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
 - **Self-referential FKs** -- these work but produce edges within the same collection (e.g., `orders.referrer_id -> customers.id` creates `orders_to_customers_referrer_id`). This is correct but may be unexpected.
 - **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport`, or `arangox` with `--loader arangox`, installed separately.
-- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
+- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Credentials written into an ArangoDB endpoint (`http://user:pass@host`), a source's parameters (a schema-registry URL, say) or an external catalog's endpoint and parameters are not encrypted there. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
 
 ## Testing
 
@@ -1195,8 +1199,46 @@ environment variables (see [.env.example](https://github.com/arango-solutions-or
 | `R2G_API_TOKEN` | Require `Authorization: Bearer <token>` on the UI API and the MCP SSE transport. A token is auto-generated and printed when binding to a non-loopback address. |
 | `R2G_CORS_ORIGINS` | Comma-separated allow-list of CORS origins for the UI (default: same-origin only). |
 | `R2G_CATALOG_DIR` | Directory holding the catalog (`catalog.json`), its `secret.key` and the dead-letter queue (default: `~/.r2g`). |
+| `R2G_ENV_REFS` | Variables a stored connection string or catalog token may name as `$VAR`, comma-separated (`PG_CONN,DB_PASSWORD`). Also `PGPASSWORD`, if libpq is to use it. Default: none. See [environment references](#environment-references). |
 | `R2G_CSV_BASE_DIR` | Confine CSV sources to a trusted directory tree; paths outside it (including via symlinks/`..`) are rejected. |
 | `R2G_SECRET_KEY` | Fernet key for encrypting catalog credentials at rest (else `secret.key` in the catalog directory). |
+
+#### Environment references
+
+A source's connection string (or CSV path) and a catalog's token can name an environment
+variable instead of holding the secret: `$PG_CONN`, or `postgresql://$DB_USER:$DB_PASSWORD@host/db`.
+r2g reads only the variables you list where it runs:
+
+```bash
+export R2G_ENV_REFS='PG_CONN,DB_USER,DB_PASSWORD'
+```
+
+`PREFIX_*` lists every name with that prefix. A variable that is set but not listed is refused, and
+the error names it. `R2G_SECRET_KEY` and `R2G_API_TOKEN` are never read this way. List only what
+your sources use: anyone who can add a source or catalog can have r2g send a listed value to a host
+they choose, so prefer exact names to a prefix. The values are masked in connection errors.
+
+A `$` that is part of a password is written `%24` in a URL; left as `$`, it is read as a reference
+when a variable of that name is set. ClickHouse's driver does not decode `%24`: there, choose a
+password without a `$`, or put it in a listed variable.
+
+`PGPASSWORD` follows the same rule. libpq sends it to whatever host a PostgreSQL connection string
+without a password names, so r2g withholds it unless `R2G_ENV_REFS` lists `PGPASSWORD`; an error
+says so. The password file (`~/.pgpass`, `PGPASSFILE`) still works, by the host r2g connects to. A string
+without a password that sets `hostaddr` or `passfile` is refused, since either could send an entry to
+another server. If its login needs no password (a client certificate, say), add any text as one:
+`password=unused`. Name the host in every entry: one for any host (`*`) goes to whatever host a source
+names. While `PGPASSWORD` is withheld, so is a password in a `pg_service.conf` service.
+
+A PostgreSQL string without a password that names both a service (`service=prod`) and a server
+(`host`, `hostaddr` or `port`) is refused, since the service's password would go to that server.
+A service set with `PGSERVICE` gives no password to a string that names its own server.
+libpq also reads settings such as `PGUSER`, `PGDATABASE`, `PGOPTIONS` and `PGAPPNAME`, whatever
+`R2G_ENV_REFS` says, and sends them to the server: keep secrets out of them.
+
+The Studio uses `ARANGO_PASSWORD` for a project with no registered target only when the project's
+endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`), written the same way. For any other
+endpoint, add a target with its own password.
 
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
 token; only the network-exposed SSE transport is gated.

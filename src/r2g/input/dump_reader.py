@@ -85,7 +85,7 @@ def header_renames(path: str | Path, separator: str = ",", has_header: bool = Tr
     names = [renames.get(name, name) for name in polars_names]
     if len(set(names)) != len(names):
         # Polars cannot hold two columns with one name; its own names stand.
-        logger.warning("csv_header_names_collide", path=str(path))
+        logger.warning("csv_header_names_collide", file=Path(path).name)
         return {}
     return renames
 
@@ -106,8 +106,11 @@ class DumpReader:
         has_header: bool = True,
         null_values: Optional[Sequence[str]] = None,
         table: Optional[Table] = None,
+        secrets: Sequence[str] = (),
     ):
         self.file_path = Path(file_path)
+        #: Masked in what is logged: a CSV source's path may hold a filled-in value.
+        self._secrets = tuple(secrets)
         self.delimiter = delimiter
         self.has_header = has_header
         # The source's text columns are read as text: inferred, a text zip ``00789`` became
@@ -122,6 +125,14 @@ class DumpReader:
         # Text that reads as null besides an unquoted empty field, which Polars
         # already reads as null. None or empty adds nothing.
         self.null_values = tuple(null_values or ())
+
+    def _logged(self, err: Exception) -> dict[str, str]:
+        from r2g.security import redact
+
+        return {
+            "path": redact(str(self.file_path), self._secrets) if self._secrets else str(self.file_path),
+            "error": redact(str(err), self._secrets) if self._secrets else str(err),
+        }
 
     def _csv_path(self) -> str:
         return str(self.file_path)
@@ -175,7 +186,7 @@ class DumpReader:
                 frame = pl.read_csv(path, **self._with_text(kwargs, wide))
             return frame.rename(renames) if renames else frame
         except Exception as e:
-            logger.error("error_reading_dump", path=str(self.file_path), error=str(e))
+            logger.error("error_reading_dump", **self._logged(e))
             raise
 
     def row_count(self) -> int:
@@ -185,7 +196,7 @@ class DumpReader:
             lf = pl.scan_csv(self._csv_path(), **self._polars_csv_kwargs(self._header_renames()))
             return int(lf.select(pl.len()).collect().item())
         except Exception as e:
-            logger.error("error_counting_rows", path=str(self.file_path), error=str(e))
+            logger.error("error_counting_rows", **self._logged(e))
             raise
 
     def read_chunks(self, chunk_size: int) -> Iterator[pl.DataFrame]:
@@ -204,7 +215,7 @@ class DumpReader:
                 lf = lf.rename(renames)
             yield from lf.collect_batches(chunk_size=chunk_size)
         except Exception as e:
-            logger.error("error_reading_chunks", path=str(self.file_path), error=str(e))
+            logger.error("error_reading_chunks", **self._logged(e))
             raise
 
     def read_rows(self) -> Generator[Dict[str, Any], None, None]:

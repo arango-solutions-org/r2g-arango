@@ -7,6 +7,150 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-25
+
+### Security
+
+- **Breaking: `$VAR` in a connection string or catalog token is read only if you list it.** r2g
+  filled in any variable of its own environment that a source's connection string, a CSV path or a
+  catalog's token named. A Studio or MCP caller who could add one could read a variable back from
+  the connection error (`$R2G_SECRET_KEY`, which decrypts the catalog) or have r2g send it to a
+  host they chose. Set `R2G_ENV_REFS` to the names in use, comma-separated (`PG_CONN,DB_PASSWORD`);
+  a variable that is set but not listed is refused with an error that names it and the setting.
+  `R2G_SECRET_KEY` and `R2G_API_TOKEN` are refused even when listed. A `$` in a literal password
+  still works when it names no variable that is set. A filled-in value is masked in the errors of
+  the connection it was used for, wherever in the string it stood. Applies to the CLI, the Studio,
+  the MCP server and `cdc-start --source`; an API key given to the ontology suggester is unchanged.
+  The CLI prints the refusal without a traceback, the Studio answers 400 (sampling and migration used
+  to carry on without the source, and a refused load stayed "running" in the history), the Studio's
+  table preview fills in `$VAR` like every other route, and a catalog token may also be written `${VAR}`.
+- **Breaking: `PGPASSWORD` is used only if `R2G_ENV_REFS` lists it.** libpq sends that variable to the
+  host a connection string names when the string gives no password, so whoever added a PostgreSQL
+  source could receive it. It is now withheld unless listed, on every PostgreSQL connection r2g
+  makes, and the error says so. `~/.pgpass` and `PGPASSFILE` still work.
+- **Breaking: a PostgreSQL string without a password may not set `hostaddr` or `passfile`.** libpq
+  looks a `~/.pgpass` password up by `host` but sends it to `hostaddr`, so a source could name one
+  server and collect its password on another; `passfile` could name any password file. A string whose
+  login needs no password (a client certificate, say) can carry any text as one: `password=unused`.
+- **Breaking: the Studio sends `ARANGO_PASSWORD` only to `ARANGO_ENDPOINT`.** A project with no
+  registered target used it for whatever endpoint the project named. Such a project is now refused
+  unless its endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`); register a target.
+- **Breaking: a `pg_service.conf` password goes only to the service's own server.** A PostgreSQL
+  string without a password that names both a service and a host or port is refused, and a service
+  set with `PGSERVICE` gives no password to a string that names its own server.
+- **A CSV source's errors and logs no longer repeat its path unmasked.** A database's connection
+  string saved as a CSV source by mistake was printed whole, and so was a path filled in from a
+  variable. ClickHouse errors after connecting, and Delta Lake locations, are masked the same way.
+- **Logged errors no longer print the values of local variables.** With the default console log
+  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
+  frame's local variables, so a failing command printed its `password` argument, a source DSN or
+  a credential just decrypted from the catalog, and the log redaction never saw those values.
+  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
+  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
+  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
+  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
+  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
+  default renderer, locals included, and printed the target password from a failed ArangoDB
+  request; it now configures logging itself unless the process already has. The JSON log was not
+  affected.
+- **Masked connection strings no longer show any part of the password.** `GET /api/sources` and
+  the MCP `list_sources`/`get_source` tools masked a connection string without a `scheme://host`
+  part by keeping its last six characters, usually the end of the password and often all of it
+  (`host=... password=Tr0ub4` read `***Tr0ub4`). URLs were masked in place, so a password that
+  Python's URL parser reads differently from libpq (one holding `#`, `?` or `/`) was shown whole,
+  as were libpq's `sslpassword` and passwords with escaped quotes or spaces. A connection string is
+  now shown rebuilt from the parts that tell sources apart (scheme, user, hosts, database and named
+  non-secret parameters, with libpq's own parser where psycopg is installed), every other value
+  masked; one r2g cannot parse completely, with a part holding characters it should not (a user or
+  database with `:` or `@`, a path with a space), or longer than 4096 characters, is shown as `***`. A
+  `$VAR` reference, a path or a broker list is shown as written. A source's `source_params` show
+  only the CSV, Kafka topic and subject, and Snowflake view settings, with a schema-registry URL
+  masked like a connection string; any other parameter's value is masked, since a name such as
+  `basic.auth.user.info` does not say it holds a secret. A target's endpoint is masked as well
+  (`GET /api/targets` showed `https://root:pass@host` as written), and so is the copy a project
+  takes from its target (`GET /api/projects`, MCP `get_project`, `list_projects` and
+  `r2g://projects`, `r2g project list` and `status`), a data catalog's endpoint (Studio, MCP,
+  `r2g catalog list`), the endpoint `r2g target add` and `target list` print, the connection
+  `r2g catalog import-source` prints and the brokers `r2g kafka-start` prints.
+- **Target passwords and catalog tokens are shown as `***`.** They were masked by keeping their
+  last three characters (`***0rd`) in `GET /api/targets`, `GET /api/catalogs`, the MCP
+  `list_targets`, `add_target` and `list_catalogs` tools, `r2g://targets`, and any log field
+  named like a secret (`password`, `token`, `api_key`). No part of the value is shown now.
+- **A malformed connection string's password stays out of error messages.** Drivers repeat a
+  connection string they cannot parse, and r2g masked only the password it read itself and
+  `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
+  quote, a space or an unencoded `@`, or an unquoted libpq value split by a space reached the CLI's
+  error line, the log and Studio's and MCP's error responses. So did a password a connector's URL
+  parser could not read (`Port could not be cast to integer value as '<piece>'`, raised before any
+  masking), a piece of one echoed as a lowercased host name or split at a non-ASCII character, and
+  the Kafka schema-registry URL, which went into its error message as written (and into the
+  client's own `Invalid url` error, raised before r2g's handling). A password split by a tab or a
+  line break reached the error whole, since Python's URL parser deletes them before it quotes the
+  rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
+  `name`, say), connection string and password included; they now report only what was wrong.
+  The MCP server also logged such a request to stderr, through the MCP SDK. The SDK's lines now
+  say where in the SDK they were logged and leave the message out, and its DEBUG lines are dropped.
+  This holds in a program that imports `r2g.mcp_server` too, whose own log lines are left alone.
+  `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
+  now mask the password however libpq or the driver reads it and, failing closed, every word of
+  the connection string that its masked display does not show, in any case; a string r2g cannot
+  parse has all its words masked. Errors raised while a connector reads its connection string are
+  masked the same way, as are the warnings of the value samplers behind `infer-fks --sample` and
+  `analyze-denorm --sample` (relational-schema-analyzer's own masking is replaced with r2g's) and
+  Snowflake change capture's; the MySQL, SQL Server and Snowflake connectors log the masked
+  source instead of the host and database they parsed from it; the Kafka message shows the
+  registry URL masked; and any `user:pass@` starting a word or a quoted string is masked
+  whatever it holds. Masking reads a piece of a secret Python printed escaped (`\xad`,
+  `\xc3\xa9`) and keeps the engine's name. The credential scrubber is now linear in the length
+  of its input and masking is bounded (error text past 8192 characters is cut): a connection
+  string built to backtrack took 18 to 42 seconds to mask at 128 KB, holding the Studio's event
+  loop.
+- **A damaged `catalog.json` is reported without its values.** The error repeated them, a stored
+  password or token included. It now names the entry and what is wrong with it.
+- **A catalog token or LLM API key with a line break at its end no longer appears in the error.**
+  A token read from a file often ends in one; the HTTP client refused it and repeated it whole
+  (`Illegal header value b'Bearer ...'`) in the Studio, MCP, the CLI and the log. The line end is now
+  removed, a token or key holding any other control character is refused without repeating it, and
+  every OpenMetadata, OpenAI and Anthropic request error has the credentials masked.
+- **An ArangoDB or catalog endpoint's password stays out of errors, logs and output.** A mistyped
+  endpoint (`root:pass@host`, or a password with an unencoded `/` or `#`) was repeated by the
+  driver's error in the Studio's load status and load history, target introspection, MCP
+  `start_load` and the streaming, CDC and Kafka commands. All of r2g's ArangoDB connections now
+  mask their errors, keep the error's type for retries, and refuse such an endpoint before the
+  driver sees it. An endpoint with an empty user (`http://@host`) still sends the catalog's token. `r2g stream` printed the endpoint as written, and its `--pg-conn` when that was a
+  `key=value` string; both are masked. Credentials in a catalog's or an LLM's URL are passed beside
+  it, so the HTTP client's request log, which `r2g mcp` turns on, no longer holds them. The Studio's
+  log of a failed load holds the call stack, without the text of the exceptions behind it.
+- **The mask `***` is refused where a real value belongs.** The Studio's "Add database here" copied
+  an endpoint as displayed, so masking it would have saved `https://root:***@host` as the new
+  target's endpoint. The form now names the target to copy from (`endpoint_from` in
+  `POST /api/targets`), and a source, target, project or catalog cannot be saved with `***` in its
+  connection string, endpoint, password, token or parameters (a real password may contain `***`). "Copy endpoint" is off for a masked one.
+- **A password in the wrong part of a connection string is not shown.** A string that is not a URL,
+  a path or a broker list (`password hunter2`), a "port" no host can have (`root:12345678`), and a
+  user, host or path hiding an encoded separator (`user%3Apass@host`) are shown as `***`; for a
+  database source, so is anything but a URL or `key=value` string. A Delta source's location shows
+  `s3://KEY:***@bucket` and no signature (`?sig=`) in errors, logs and `cdc-start` output, and a data
+  catalog's `params` show their names only. A database string saved as a CSV or Delta source by
+  mistake is shown as `***`. Several coordinators or brokers, each with a scheme, are masked one by one.
+- **Browsing a data catalog no longer returns its services' credentials.** MCP `catalog_browse` and the
+  Studio's catalog browser returned a service's broker list, schema-registry URL and host as the
+  catalog holds them, `user:pass@` included.
+- **The Studio's arangoimport script never holds an endpoint credential.** It is written with the
+  endpoint less its `user:pass@` (it held `***:***@`, which cannot work); where the endpoint is not a
+  plain URL, the script asks for `ARANGO_ENDPOINT`.
+- **Breaking: addresses with credentials where none belong are refused.** A Delta source's root with a
+  user, password or query, or a mistyped scheme (`s3:/…`, `s3//…`): it named the table's state in ArangoDB, credential included, and
+  object-store credentials are read from the environment. An ArangoDB endpoint with a query. A Kafka
+  broker list with an `@`: Kafka takes none, and its C client printed the list to stderr.
+- **`r2g mcp` over stdio logs to stderr.** stdout carries the protocol.
+- **Log redaction covers more.** Nested values, credentials without a `scheme://`, passwords with
+  spaces, parameters named as secrets (`?password=`, `sig=`, `token=`) and the messages in a logged
+  traceback are scrubbed; tracebacks are plain text, since colour codes split a password from what
+  marks it. Importing `r2g.mcp_server` without the CLI now configures logging, on stderr. Masked
+  error text also covers a secret after an escape such as `\n`, one cut off at the length limit,
+  and a password of one to three symbols.
+
 ## [0.21.1] — 2026-12-22
 
 ### Fixed
@@ -2136,7 +2280,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...v0.21.0
 [0.20.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.0...v0.20.1

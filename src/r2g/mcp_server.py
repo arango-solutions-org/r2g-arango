@@ -18,9 +18,13 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from r2g import control_plane
+from r2g.log import ensure_logging, omit_mcp_contents
 
 if control_plane.mode():
     raise RuntimeError(control_plane.MCP_REFUSED)
+
+# For a host that imports this module without the CLI. stdio carries the protocol on stdout.
+ensure_logging(stream="stderr")
 
 mcp = FastMCP(
     "r2g",
@@ -81,9 +85,10 @@ def _jailed_save_path(catalog_root: Path, save_path: str) -> Path:
     return target
 
 
+from r2g.env_refs import resolve_token  # noqa: E402
+from r2g.security import redact_asset_dump, redact_project_dump  # noqa: E402
 from r2g.security import redact_source_dump as _redact_source  # noqa: E402
 from r2g.security import redact_target_dump as _redact_target  # noqa: E402
-from r2g.security import resolve_env_ref  # noqa: E402
 
 # ── Catalog: Sources ─────────────────────────────────────────────────
 
@@ -117,6 +122,7 @@ def add_source(
     Args:
         name: Unique name for the source (e.g. "prod_ecommerce")
         connection_string: Database connection URI or env var reference like "$PG_CONN"
+            (read only if R2G_ENV_REFS lists it where the server runs)
         source_type: One of "postgresql", "mysql", "sqlserver", "snowflake", "csv", "kafka"
         description: Human-readable description
     """
@@ -152,7 +158,7 @@ def remove_source(name: str, cascade: bool = False) -> dict[str, Any]:
 def list_projects() -> list[dict[str, Any]]:
     """List all R2G projects in the catalog."""
     mgr = _get_catalog()
-    return [p.model_dump(mode="json") for p in mgr.list_projects()]
+    return [redact_project_dump(p.model_dump(mode="json")) for p in mgr.list_projects()]
 
 
 @mcp.tool()
@@ -162,7 +168,7 @@ def get_project(name: str) -> dict[str, Any]:
     project = mgr.get_project(name)
     if project is None:
         return {"error": f"Project '{name}' not found"}
-    return project.model_dump(mode="json")
+    return redact_project_dump(project.model_dump(mode="json"))
 
 
 @mcp.tool()
@@ -188,7 +194,7 @@ def create_project(
             name, source_name, mapping_config_path,
             arango_endpoint=arango_endpoint, arango_database=arango_database,
         )
-        return {"status": "created", "project": project.model_dump(mode="json")}
+        return {"status": "created", "project": redact_project_dump(project.model_dump(mode="json"))}
     except ValueError as e:
         return {"error": _safe_error(e)}
 
@@ -234,12 +240,10 @@ def add_target(
 
 
 def _redact_catalog(dump: dict[str, Any]) -> dict[str, Any]:
-    """Redact the stored token before returning a catalog config to an agent."""
-    from r2g.security import redact_for_display
+    """Redact the stored token and endpoint before returning a catalog config to an agent."""
+    from r2g.security import redact_catalog_dump
 
-    out = dict(dump)
-    out["token"] = redact_for_display(out.get("token") or "")
-    return out
+    return redact_catalog_dump(dump)
 
 
 def _build_catalog_provider(mgr: Any, name: str) -> Any:
@@ -254,7 +258,7 @@ def _build_catalog_provider(mgr: Any, name: str) -> Any:
     cfg = mgr.get_catalog(name)
     if cfg is None:
         raise ValueError(f"Catalog '{name}' not found. Register it with add_catalog.")
-    token = resolve_env_ref(cfg.token) if cfg.token else None
+    token = resolve_token(cfg.token) if cfg.token else None
     return create_catalog_provider(
         cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
     )
@@ -281,7 +285,8 @@ def add_catalog(
         name: Unique local name for this catalog connection
         endpoint: Catalog base URL, e.g. "http://localhost:8585"
         provider_type: Catalog type (currently "openmetadata")
-        token: API token, or a "$ENV_VAR" reference; stored encrypted at rest
+        token: API token, or a "$ENV_VAR" reference to a variable R2G_ENV_REFS lists;
+            stored encrypted at rest
         description: Human-readable description
     """
     mgr = _get_catalog()
@@ -342,7 +347,7 @@ def catalog_browse(
     return {
         "catalog": name,
         "count": len(assets),
-        "assets": [a.model_dump(mode="json") for a in assets],
+        "assets": [redact_asset_dump(a.model_dump(mode="json")) for a in assets],
     }
 
 
@@ -357,7 +362,7 @@ def catalog_import_source(
 
     Credentials are NOT taken from the catalog: the generated connection string
     uses "$R2G_DB_USER" / "$R2G_DB_PASSWORD" placeholders that r2g resolves from
-    the environment at connect time.
+    the environment at connect time; list both in R2G_ENV_REFS.
 
     Args:
         name: Registered catalog name
@@ -818,7 +823,9 @@ def resource_projects() -> str:
     """All registered projects."""
     mgr = _get_catalog()
     projects = mgr.list_projects()
-    return json.dumps([p.model_dump(mode="json") for p in projects], indent=2, default=str)
+    return json.dumps(
+        [redact_project_dump(p.model_dump(mode="json")) for p in projects], indent=2, default=str
+    )
 
 
 @mcp.resource("r2g://targets")
@@ -893,3 +900,19 @@ def _schema_summary(schema) -> dict[str, Any]:
         }
     return {"tables": tables_summary, "table_count": len(tables_summary)}
 
+
+
+def _hide_inputs_in_errors() -> None:
+    """Keep a tool's arguments out of its validation errors.
+
+    pydantic repeats the arguments a call failed on (``input_value={...}``), connection
+    strings and passwords included, and the error goes back to the agent and its transcript.
+    """
+    for tool in mcp._tool_manager.list_tools():
+        model = tool.fn_metadata.arg_model
+        model.model_config["hide_input_in_errors"] = True
+        model.model_rebuild(force=True)
+
+
+_hide_inputs_in_errors()  # last: after every tool above is registered
+omit_mcp_contents()

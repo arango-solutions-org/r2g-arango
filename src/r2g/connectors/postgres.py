@@ -21,6 +21,7 @@ PG has two fast paths we care about:
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -29,7 +30,8 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row, tuple_row
 
-from r2g.security import connection_error, secrets_in
+from r2g.env_refs import ENV_REFS_ENV, may_read
+from r2g.security import connection_error, same_type_error, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 
@@ -95,6 +97,69 @@ def annotate_partition_metadata(
                 parent.foreign_keys.append(fk)
 
 
+#: What names a server in a PostgreSQL connection string.
+_PG_SERVER_KEYS = frozenset({"host", "hostaddr", "port"})
+
+
+class RefusedByR2g(psycopg.OperationalError):
+    """r2g refused the connection string. The text repeats none of it, so it is not masked."""
+
+    masked = True
+
+
+def pg_connect(connection_string: str, **kwargs: Any) -> "psycopg.Connection[Any]":
+    """``psycopg.connect``, except that a string without a password that names its own
+    server is not given one meant for another.
+
+    Whoever adds a source chooses the server, and libpq fills in a missing password from:
+
+    - ``PGPASSWORD``: used only when ``R2G_ENV_REFS`` lists it.
+    - a ``pg_service.conf`` service: a string that names both a service and a server is
+      refused, and a service from ``PGSERVICE`` gives no password to a string's own server.
+    - the password file: libpq looks a password up by ``host`` and sends it to
+      ``hostaddr``, and ``passfile`` names any file, so a string with either is refused.
+
+    An empty password makes libpq skip the first two and still read the operator's password
+    file, by the host it connects to. An entry for any host (``*``) goes to any host.
+    """
+    try:
+        given = psycopg.conninfo.conninfo_to_dict(connection_string)
+    except psycopg.Error:
+        return psycopg.connect(connection_string, **kwargs)  # refuses it in the same way
+    env_password = os.environ.get("PGPASSWORD")
+    withheld = False
+    if not given.get("password"):  # an empty one still reads the password file
+        own_server = bool(_PG_SERVER_KEYS & given.keys())
+        if own_server and "service" in given:
+            raise RefusedByR2g(
+                "The connection string names both a service and a server (host, hostaddr or "
+                "port), so the service's password could go to another server. Give one of "
+                "them, or a password."
+            )
+        if by_address := sorted({"hostaddr", "passfile"} & given.keys()):
+            raise RefusedByR2g(
+                f"The connection string has no password and sets {' and '.join(by_address)}, so "
+                "a password from a password file could go to another server. Give the password "
+                "(it may be a $VAR), or connect by host alone. If the login needs no password "
+                "(a client certificate, say), any text will do: password=unused."
+            )
+        withheld = bool(env_password) and not may_read("PGPASSWORD")
+        if withheld:
+            kwargs["password"] = ""
+        elif own_server and os.environ.get("PGSERVICE"):
+            kwargs["password"] = env_password or ""
+    try:
+        return psycopg.connect(connection_string, **kwargs)
+    except psycopg.Error as err:
+        if not withheld or "password" not in str(err):
+            raise
+        raise same_type_error(
+            type(err)(f"{str(err).strip()} (PGPASSWORD is set but was not used: "
+                      f"{ENV_REFS_ENV} does not list it)"),
+            secrets_in(connection_string, source_type="postgresql"),
+        ) from None
+
+
 def preview_table_rows(
     connection_string: str,
     schema_name: str,
@@ -119,10 +184,10 @@ def preview_table_rows(
         sql.Identifier(table_name),
     )
     try:
-        conn = psycopg.connect(connection_string, row_factory=dict_row)
+        conn = pg_connect(connection_string, row_factory=dict_row)
     except Exception as err:
         raise connection_error(
-            "Failed to connect to PostgreSQL", err, secrets_in(connection_string)
+            "Failed to connect to PostgreSQL", err, secrets_in(connection_string, source_type="postgresql")
         ) from None
     with conn:
         with conn.cursor() as cur:
@@ -149,7 +214,7 @@ class PostgresConnector:
         schema = Schema()
 
         try:
-            with psycopg.connect(self.connection_string, row_factory=dict_row) as conn:
+            with pg_connect(self.connection_string, row_factory=dict_row) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -187,7 +252,8 @@ class PostgresConnector:
             # ``from None``: the driver's exception would otherwise print in any traceback,
             # unmasked (#118). Without it the raise also chained implicitly.
             raise connection_error(
-                "Failed to fetch schema from PostgreSQL", e, secrets_in(self.connection_string)
+                "Failed to fetch schema from PostgreSQL", e,
+                secrets_in(self.connection_string, source_type="postgresql"),
             ) from None
 
         annotate_partition_metadata(schema, partition_rows)
@@ -302,14 +368,14 @@ class PostgresSession:
     def connection(self) -> "psycopg.Connection[dict[str, Any]]":
         if self._conn is None:
             try:
-                self._conn = psycopg.connect(
+                self._conn = pg_connect(
                     self.connection_string,
                     row_factory=dict_row,
                     autocommit=False,
                 )
             except Exception as err:
                 raise connection_error(
-                    "Failed to connect to PostgreSQL", err, secrets_in(self.connection_string)
+                    "Failed to connect to PostgreSQL", err, secrets_in(self.connection_string, source_type="postgresql")
                 ) from None
             self._conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         return self._conn

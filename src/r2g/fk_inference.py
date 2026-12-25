@@ -39,6 +39,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, Optional, Sequence
 
+import relational_schema_analyzer.fk_inference as _rsa_fk_module
+
 # The heuristic engine, options, the InferredForeignKey model, and the concrete
 # value samplers are shared with ``relational-schema-analyzer`` (RSA extracted them
 # from r2g). r2g keeps only: a thin InferredForeignKey subclass that adds the
@@ -53,13 +55,37 @@ from relational_schema_analyzer.fk_inference import MySQLValueSampler as _RsaMyS
 from relational_schema_analyzer.fk_inference import PostgresValueSampler as _RsaPostgresValueSampler
 from relational_schema_analyzer.fk_inference import Sampler as Sampler  # noqa: F401
 from relational_schema_analyzer.fk_inference import SamplerResult as SamplerResult  # noqa: F401
+from relational_schema_analyzer.fk_inference import (  # noqa: F401
+    SnowflakeValueSampler as SnowflakeValueSampler,
+)
 from relational_schema_analyzer.fk_inference import SQLServerValueSampler as _RsaSQLServerValueSampler
 from relational_schema_analyzer.fk_inference import infer_foreign_keys as _rsa_infer_foreign_keys
 from relational_schema_analyzer.overlay import OVERLAY_CONSTRAINT_PREFIX as OVERLAY_CONSTRAINT_PREFIX
 
+from r2g.env_refs import EnvRefError, expand_env_vars
 from r2g.log import get_logger
 from r2g.naming import edge_collection_name as _edge_name
 from r2g.types import EdgeDefinition, ForeignKey, Schema
+
+
+def _masked(sampler: Any, err: BaseException) -> str:
+    """``str(err)`` with the sampler's credentials masked as r2g masks a connection error.
+
+    A workaround: relational-schema-analyzer's samplers mask their connect and query errors
+    with its own ``_masked``, which finds the password only as RSA parses the connection
+    string, so a malformed one's password reaches the warning. RSA's module function is
+    replaced with this one; remove it when RSA masks as r2g does.
+    """
+    from r2g.security import redact, secrets_in
+
+    return redact(str(err), secrets_in(
+        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None),
+        source_type="csv" if isinstance(sampler, _RsaCsvValueSampler) else "postgresql",
+    ))
+
+
+_rsa_fk_module._masked = _masked
+
 
 #: Name prefix for a foreign key a person accepted from inference
 #: (``source infer-fks --accept``). Kept beside RSA's overlay prefix because the two
@@ -272,6 +298,13 @@ def gated_sampler(
 class PostgresValueSampler(_RsaPostgresValueSampler):
     """RSA's PostgreSQL FK/denorm sampler plus r2g's ``sample_values`` probe."""
 
+    def _conn_lazy(self):
+        if self._conn is None:  # RSA's own connect would let libpq read PGPASSWORD
+            from r2g.connectors.postgres import pg_connect
+
+            self._conn = pg_connect(self.connection_string)
+        return super()._conn_lazy()
+
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""
         n = max(1, int(limit))
@@ -287,7 +320,9 @@ class PostgresValueSampler(_RsaPostgresValueSampler):
                 cur.execute(q, (n,))
                 return [r[0] for r in cur.fetchall()]
         except Exception as err:  # noqa: BLE001
-            logger.warning("sample_values_failed", table=table, column=column, error=str(err))
+            logger.warning(
+                "sample_values_failed", table=table, column=column, error=_masked(self, err)
+            )
             try:
                 if self._conn is not None:
                     self._conn.rollback()
@@ -315,7 +350,9 @@ class MySQLValueSampler(_RsaMySQLValueSampler):
                 cur.execute(q, (n,))
                 return [r[0] for r in cur.fetchall()]
         except Exception as err:  # noqa: BLE001
-            logger.warning("sample_values_failed", table=table, column=column, error=str(err))
+            logger.warning(
+                "sample_values_failed", table=table, column=column, error=_masked(self, err)
+            )
             return []
 
 
@@ -340,7 +377,9 @@ class SQLServerValueSampler(_RsaSQLServerValueSampler):
             finally:
                 cur.close()
         except Exception as err:  # noqa: BLE001
-            logger.warning("sample_values_failed", table=table, column=column, error=str(err))
+            logger.warning(
+                "sample_values_failed", table=table, column=column, error=_masked(self, err)
+            )
             return []
 
 
@@ -419,7 +458,6 @@ def create_value_sampler(
     whether to log-and-continue.
     """
     from r2g.connectors.base import (
-        expand_env_vars,
         is_mysql,
         is_postgresql,
         is_sqlserver,
@@ -455,13 +493,25 @@ def source_value_sampler(source: Any, pg_schema: str, limit: int):
 
     ``pg_schema`` is the snapshot's namespace, so probes read the tables it describes.
     """
-    return create_value_sampler(
-        source.source_type,
-        source.connection_string,
-        pg_schema=pg_schema,
-        source_params=source.source_params,
-        limit=limit,
-    )
+    try:
+        return create_value_sampler(
+            source.source_type,
+            source.connection_string,
+            pg_schema=pg_schema,
+            source_params=source.source_params,
+            limit=limit,
+        )
+    except EnvRefError:  # names a variable, never a value
+        raise
+    except Exception as err:
+        # Building a sampler parses the connection string, and a parser repeats what it
+        # cannot read; the caller logs the message.
+        from r2g.security import redact, secrets_in
+
+        raise RuntimeError(redact(str(err), secrets_in(
+            source.connection_string, expand_env_vars(source.connection_string),
+            source_type=source.source_type or "postgresql",
+        ))) from None
 
 
 @contextmanager

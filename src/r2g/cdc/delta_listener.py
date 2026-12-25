@@ -53,6 +53,7 @@ table's schema for the mapping, and the Databricks SQL backend.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -72,6 +73,7 @@ from r2g.cdc.delta_lake import (
     DeltaTableInfo,
     DeltaTableMissing,
     DeltaTableReader,
+    shown_location,
 )
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeEvent, ChangeOperation
@@ -89,6 +91,7 @@ from r2g.cdc.polled_capture import (
     why_not_resyncable,
 )
 from r2g.config import selected_keys
+from r2g.env_refs import with_text
 from r2g.log import get_logger
 from r2g.mapping_provenance import Coverage, R2RMLReference
 from r2g.types import MappingConfig, Schema
@@ -137,7 +140,30 @@ class DeltaTarget:
     @property
     def stream_name(self) -> str:
         """The name the table's state is kept under: its location."""
-        return self.location
+        return str(self.location)
+
+    @property
+    def shown(self) -> str:
+        """Its location with any credential masked, for errors, logs and the CLI."""
+        return shown_location(self.location)
+
+
+#: Schemes that never name a local directory, even with a slash missing.
+_OBJECT_STORES = frozenset({
+    "s3", "s3a", "s3n", "r2", "gs", "gcs", "az", "azure", "adl", "abfs", "abfss", "wasb",
+    "wasbs", "hdfs", "http", "https",
+})
+
+#: A scheme and its slashes, however mistyped (``s3//``, ``s3 ://``, ``s3:///``).
+_SCHEME_RE = re.compile(r"^[A-Za-z][\w+.\-]*\s*(?::[/\\]+|//)")
+#: ``user:secret@``: a colon that is not a port's or a time's, then an ``@``.
+_USERINFO_RE = re.compile(r":(?!\d{1,5}[/:])[^@]*@", re.DOTALL)
+
+_CREDENTIAL_IN_ROOT = (
+    "The Delta root holds a credential or a query. Give the location alone; "
+    "object-store credentials are read from the environment "
+    "(AWS_* for S3, AZURE_STORAGE_* for Azure)."
+)
 
 
 def resolve_root(root: str) -> str:
@@ -150,23 +176,57 @@ def resolve_root(root: str) -> str:
     object-store URL (``s3://``, ``abfss://``, …) is kept as written, less a trailing
     ``/``: changing how it is written starts a fresh first sync.
 
+    A root whose ``$VAR`` references were filled in is shown as it was written and its
+    values are masked in errors, but the state's name holds the location itself.
+
     Raises:
-        DeltaCaptureError: the root is empty, or a ``file://`` URL names a host.
+        DeltaCaptureError: the root is empty, a ``file://`` URL names a host, or an
+            object-store URL holds a credential or a query or is mistyped.
     """
     text = root.strip()
     if not text:
         raise DeltaCaptureError("The Delta source has no root location.")
     parts = urlsplit(text)
+    # The location names the table's state in ArangoDB, so nothing secret may be in it.
+    holds_userinfo = _USERINFO_RE.search(_SCHEME_RE.sub("", text)) is not None
     if parts.scheme.lower() == "file":
         if parts.netloc not in ("", "localhost"):
             raise DeltaCaptureError(
-                f"The Delta root {root!r} names a host ({parts.netloc}); a file:// root must "
+                f"The Delta root {shown_location(root)!r} names a host; a file:// root must "
                 "be a local path, such as file:///data/lake."
             )
         text = unquote(parts.path)
     elif "://" in text:
-        return text.rstrip("/") or text
-    return os.path.realpath(os.path.expanduser(text))
+        user, at, _ = parts.netloc.rpartition("@")
+        # A secret may hold an unencoded "/", which ends the host before the "@".
+        split_secret = (":" in parts.netloc and "@" in parts.path
+                        and parts.scheme.lower() != "hdfs")  # it has a port
+        container = parts.scheme.lower() in ("abfs", "abfss", "wasb", "wasbs")
+        if (holds_userinfo or (at and (":" in user or not container)) or split_secret
+                or parts.query or parts.fragment):
+            raise DeltaCaptureError(_CREDENTIAL_IN_ROOT)
+        if not parts.scheme:
+            raise DeltaCaptureError(
+                "The Delta root is not a location r2g can read: what comes before :// is not "
+                "a scheme, such as s3."
+            )
+        return with_text(root, text.rstrip("/") or text, written=_written(root).rstrip("/"))
+    elif os.path.isdir(os.path.expanduser(text)):
+        pass  # a local directory, whatever its name looks like
+    elif holds_userinfo:
+        raise DeltaCaptureError(_CREDENTIAL_IN_ROOT)
+    elif parts.scheme.lower() in _OBJECT_STORES:
+        raise DeltaCaptureError(
+            f"The Delta root is not a location r2g can read: write {parts.scheme.lower()}:// "
+            "with two slashes."
+        )
+    path = os.path.realpath(os.path.expanduser(text))
+    # The real path may spell a filled-in value otherwise, so all of it is masked.
+    return with_text(root, path, written=_written(root), values=(path,))
+
+
+def _written(root: str) -> str:
+    return getattr(root, "written", root).strip()
 
 
 def table_location(root: str, table: str) -> str:
@@ -182,7 +242,9 @@ def table_location(root: str, table: str) -> str:
             f"Table {table!r} cannot be read under a Delta root: its name is not one "
             "path segment."
         )
-    return f"{root.rstrip('/')}/{table}"
+    return with_text(
+        root, f"{root.rstrip('/')}/{table}", written=f"{_written(root).rstrip('/')}/{table}",
+    )
 
 
 def changes_to_events(
@@ -361,20 +423,20 @@ class DeltaLakeListener:
         except DeltaTableMissing as err:
             if discovering:
                 raise DeltaCaptureError(
-                    f"{target.source_object}: no Delta table at {target.location} ({err})"
+                    f"{target.source_object}: no Delta table at {target.shown} ({err})"
                 ) from None
             raise TableReadFailed(
-                f"{target.source_object}: the Delta table at {target.location} is gone; "
+                f"{target.source_object}: the Delta table at {target.shown} is gone; "
                 f"nothing was applied and it is looked for again next cycle. {err}"
             ) from None
         except DeltaReadError as err:
             raise TableReadFailed(
                 f"{target.source_object}: cannot read the Delta table at "
-                f"{target.location}; nothing was applied. {err}"
+                f"{target.shown}; nothing was applied. {err}"
             ) from None
         if not info.change_feed_enabled:
             raise DeltaCaptureError(
-                f"{target.source_object}: the Delta table at {target.location} does not have "
+                f"{target.source_object}: the Delta table at {target.shown} does not have "
                 "delta.enableChangeDataFeed set, so its changes cannot be read. Set it with "
                 "ALTER TABLE … SET TBLPROPERTIES (delta.enableChangeDataFeed = true) and "
                 "reload the table."
@@ -402,7 +464,7 @@ class DeltaLakeListener:
             except Exception as err:  # noqa: BLE001 - one table must not stop the others
                 logger.error(
                     "delta_cdc_table_cycle_failed", table=t.source_object,
-                    location=t.location, error=str(err), error_type=type(err).__name__,
+                    location=t.shown, error=str(err), error_type=type(err).__name__,
                 )
                 errors.append(err)
         result.collections_stamped = self.recorder.record(targets, result.watermarks)
@@ -505,7 +567,7 @@ class DeltaLakeListener:
         if latest > saved:
             self._save_cursor(target, latest, info)
         logger.info(
-            "delta_cdc_versions_applied", table=obj, location=target.location,
+            "delta_cdc_versions_applied", table=obj, location=target.shown,
             first=cursor + 1, last=latest, rows=rows,
         )
         return events, rows
@@ -520,7 +582,7 @@ class DeltaLakeListener:
     ) -> StreamWatermark:
         if not self.recover:
             raise DeltaCaptureError(
-                f"{target.source_object}: the change feed at {target.location} cannot serve "
+                f"{target.source_object}: the change feed at {target.shown} cannot serve "
                 f"the changes since the last cycle ({reason}). It is not resynced: recovery "
                 "is off. Reload the table's collections."
             )
@@ -545,7 +607,7 @@ class DeltaLakeListener:
                 f"{obj}: its copy must be rebuilt from a snapshot ({reason}), but {refusal}"
             )
         logger.warning(
-            "delta_cdc_resyncing", table=obj, location=target.location,
+            "delta_cdc_resyncing", table=obj, location=target.shown,
             version=info.version, reason=reason,
         )
         self.recorder.mark_resync_pending(target, reason)
@@ -573,7 +635,7 @@ class DeltaLakeListener:
         )
         self._save_cursor(target, info.version, info)
         logger.info(
-            "delta_cdc_resynced", table=obj, location=target.location,
+            "delta_cdc_resynced", table=obj, location=target.shown,
             version=info.version, rows=rows_read, swept=swept, not_swept=not_swept,
         )
         return StreamWatermark(

@@ -512,7 +512,9 @@ def _safe_probe(call: Callable[..., Optional[float]], *args: object) -> Optional
     try:
         return call(*args)
     except Exception as err:  # noqa: BLE001
-        logger.warning("denorm_probe_failed", error=str(err))
+        from r2g.fk_inference import _masked
+
+        logger.warning("denorm_probe_failed", error=_masked(getattr(call, "__self__", None), err))
         return None
 
 

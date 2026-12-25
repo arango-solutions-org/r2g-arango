@@ -154,6 +154,7 @@ class TestCatalogBrowse:
             monkeypatch.delenv("R2G_CATALOG_TOKEN", raising=False)
         else:
             monkeypatch.setenv("R2G_CATALOG_TOKEN", env)
+        monkeypatch.setenv("R2G_ENV_REFS", "R2G_CATALOG_TOKEN")
         mgr.add_catalog("corp", "openmetadata", "http://localhost:8585", token=stored)
         with _patch_provider() as create:
             r = runner.invoke(app, ["catalog", "browse", "corp"])
