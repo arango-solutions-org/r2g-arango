@@ -7,6 +7,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-25
+
 ### Security
 
 - **Breaking: `$VAR` in a connection string or catalog token is read only if you list it.** r2g
@@ -89,8 +91,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The MCP server also logged such a request to stderr, through the MCP SDK. The SDK's lines now
   say where in the SDK they were logged and leave the message out, and its DEBUG lines are dropped.
   This holds in a program that imports `r2g.mcp_server` too, whose own log lines are left alone.
-- **A damaged `catalog.json` is reported without its values.** The error repeated them, a stored
-  password or token included. It now names the entry and what is wrong with it.
   `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
   now mask the password however libpq or the driver reads it and, failing closed, every word of
   the connection string that its masked display does not show, in any case; a string r2g cannot
@@ -105,6 +105,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of its input and masking is bounded (error text past 8192 characters is cut): a connection
   string built to backtrack took 18 to 42 seconds to mask at 128 KB, holding the Studio's event
   loop.
+- **A damaged `catalog.json` is reported without its values.** The error repeated them, a stored
+  password or token included. It now names the entry and what is wrong with it.
 - **A catalog token or LLM API key with a line break at its end no longer appears in the error.**
   A token read from a file often ends in one; the HTTP client refused it and repeated it whole
   (`Illegal header value b'Bearer ...'`) in the Studio, MCP, the CLI and the log. The line end is now
@@ -2278,7 +2280,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...v0.21.0
 [0.20.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.0...v0.20.1
