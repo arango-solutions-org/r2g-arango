@@ -54,3 +54,18 @@ forge-out/
 # enforcement. Editor-local, like `.claude/`; the `.cursor/rules/` files are tracked.
 .cursor/hooks/
 .cursor/hooks.json
+.cursor/hooks/shared_memory_*.py
+.claude/hooks/session_recall.py
+.claude/hooks/drift_queue.py
+.claude/hooks/drift_stop_gate.sh
+.claude/hooks/pattern_apply_tracker.py
+.claude/hooks/dismiss_surfaced.py
+.claude/hooks/reconcile_drift_queue.py
+.claude/hooks/capture_candidates.py
+.claude/hooks/hook_paths.py
+.claude/skills/prd-sync/SKILL.md
+.claude/skills/prd-sync/check_evidence.py
+.claude/skills/pattern-save/SKILL.md
+.claude/skills/pattern-search/SKILL.md
+.claude/skills/arangodb-visualizer-customizer/SKILL.md
+.claude/skills/arangodb-visualizer-customizer/examples.md
