@@ -14,6 +14,7 @@ from r2g.expressions import (
 )
 from r2g.keys import row_key
 from r2g.log import get_logger
+from r2g.pg_arrays import parse_pg_array
 from r2g.types import CollectionMapping, Column, FieldExpression, LpgLayout, Table
 
 logger = get_logger(__name__)
@@ -176,13 +177,8 @@ class NodeTransformer:
                     return json.loads(value)
                 except json.JSONDecodeError:
                     pass
-                pg = value.strip()
-                if pg.startswith("{") and pg.endswith("}"):
-                    inner = pg[1:-1]
-                    if inner == "":
-                        return []
-                    return [elem.strip('"') for elem in inner.split(",")]
-                return value
+                items = parse_pg_array(value)
+                return value if items is None else items
             return value
 
         return str(value)

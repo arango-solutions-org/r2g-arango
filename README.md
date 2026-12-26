@@ -870,7 +870,9 @@ r2g cdc-teardown --pg-conn "postgresql://user:pass@localhost/mydb"
 
 The listener supports two PostgreSQL output plugins:
 - **`test_decoding`** (default) -- built-in to PostgreSQL, no extensions needed
-- **`wal2json`** -- requires the [wal2json](https://github.com/eulerto/wal2json) extension; provides cleaner JSON output
+- **`wal2json`** -- requires the [wal2json](https://github.com/eulerto/wal2json) extension; provides cleaner JSON output. If PostgreSQL answers `library "wal2json" may not be used as an output plugin`, add it to the server's `output_plugin_libraries` setting
+
+A `TRUNCATE` is not captured: r2g logs `cdc_truncate_not_carried` (with `test_decoding`), and the table's documents stay until you reload it.
 
 ### Conflict resolution
 
