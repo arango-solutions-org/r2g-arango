@@ -565,6 +565,28 @@ def require_database(name: str | None) -> str:
     return name
 
 
+def is_system_database(name: str | None) -> bool:
+    """Whether ``name`` reaches ArangoDB's own ``_system`` database (PRD §5).
+
+    The client puts the name into the URL as it is, so ``%5Fsystem`` and
+    ``x/../_system`` reach it too: any part of the path that decodes to it counts.
+    """
+    path = name or ""
+    while (decoded := unquote(path)) != path:
+        path = decoded
+    return any(part.strip().lower() == "_system" for part in re.split(r"[/\\?#]", path))
+
+
+def refuse_system_database(name: str) -> str:
+    """Refuse ``_system`` as the database to load into (PRD §5)."""
+    if is_system_database(name):
+        raise ValueError(
+            "r2g does not load into _system, where ArangoDB keeps its own accounts and "
+            "settings; name a dedicated database"
+        )
+    return name
+
+
 def refuse_broker_credentials(brokers: str) -> None:
     """Refuse a broker list with ``user:pass@`` in it. Kafka takes none there, and its C
     client prints the list to stderr, where r2g cannot mask it."""

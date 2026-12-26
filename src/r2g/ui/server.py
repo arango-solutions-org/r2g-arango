@@ -66,6 +66,7 @@ from r2g.ontology_import import (
 )
 from r2g.security import (
     LOOPBACK_HOSTS,
+    is_system_database,
     redact,
     redact_asset_dump,
     redact_project_dump,
@@ -738,7 +739,7 @@ def create_app(
                     "targets": [t.name for t in catalog.list_targets()],
                 },
             )
-        if target.database.strip().lower() == "_system":
+        if is_system_database(target.database):
             raise HTTPException(
                 status_code=400,
                 detail="The Customer 360 demo requires a dedicated ArangoDB database, not _system.",
@@ -1722,7 +1723,7 @@ def create_app(
                     status_code=404,
                     detail=f"Target '{fields['target_name']}' not found",
                 )
-            if target.database.lower() == "_system":
+            if is_system_database(target.database):
                 raise HTTPException(
                     status_code=400,
                     detail="Projects require a dedicated target database, not '_system'",
@@ -2103,7 +2104,7 @@ def create_app(
 
         arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(
             project, connect=not body.dry_run)
-        if (arango_database or "").strip().lower() == "_system":
+        if is_system_database(arango_database):
             raise HTTPException(status_code=400, detail="Refusing to migrate the '_system' database.")
 
         writer = ArangoWriter(
@@ -2635,7 +2636,7 @@ def create_app(
         arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(project)
 
         # Never load into the ArangoDB system database; it is not a data graph.
-        if (arango_database or "").strip().lower() == "_system":
+        if is_system_database(arango_database):
             raise HTTPException(
                 status_code=400,
                 detail=(
