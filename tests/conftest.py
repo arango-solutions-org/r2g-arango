@@ -21,6 +21,12 @@ def _testclient_host(monkeypatch):
     monkeypatch.setenv("R2G_ALLOWED_HOSTS", "testserver")
 
 
+@pytest.fixture
+def named_database(monkeypatch):
+    """Name the ArangoDB database, which has no default, for CLI tests about something else."""
+    monkeypatch.setenv("ARANGO_DB", "graphdb")
+
+
 @pytest.fixture(autouse=True)
 def _wide_terminal(monkeypatch):
     """Pin a wide terminal for the whole suite.

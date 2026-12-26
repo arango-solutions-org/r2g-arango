@@ -16,6 +16,8 @@ from unittest.mock import create_autospec, patch
 import pytest
 from arango.exceptions import DocumentInsertError
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 pa = pytest.importorskip("pyarrow")
 deltalake = pytest.importorskip("deltalake")
 

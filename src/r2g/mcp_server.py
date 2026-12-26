@@ -176,8 +176,8 @@ def create_project(
     name: str,
     source_name: str,
     mapping_config_path: str,
+    arango_database: str,
     arango_endpoint: str = "http://localhost:8529",
-    arango_database: str = "_system",
 ) -> dict[str, Any]:
     """Create a new R2G project linking a source to an ArangoDB target.
 
@@ -185,8 +185,8 @@ def create_project(
         name: Unique project name
         source_name: Name of a registered source
         mapping_config_path: Path to the YAML mapping config file
+        arango_database: Target ArangoDB database name. Use a dedicated database, not _system
         arango_endpoint: ArangoDB server URL
-        arango_database: Target ArangoDB database name
     """
     mgr = _get_catalog()
     try:
@@ -212,8 +212,8 @@ def list_targets() -> list[dict[str, Any]]:
 @mcp.tool()
 def add_target(
     name: str,
+    database: str,
     endpoint: str = "http://localhost:8529",
-    database: str = "_system",
     username: str = "root",
     password: str = "",
     description: str = "",
@@ -222,8 +222,8 @@ def add_target(
 
     Args:
         name: Unique name for the target
+        database: Database name. Use a dedicated database, not _system
         endpoint: ArangoDB HTTP endpoint URL
-        database: Database name
         username: ArangoDB username
         password: ArangoDB password
         description: Human-readable description

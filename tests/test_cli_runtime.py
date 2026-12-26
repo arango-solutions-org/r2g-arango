@@ -17,6 +17,8 @@ from r2g.config import ConfigManager
 from r2g.main import app
 from r2g.types import Column, ForeignKey, Schema, Table
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 runner = CliRunner()
 
 

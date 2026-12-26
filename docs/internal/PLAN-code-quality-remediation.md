@@ -175,8 +175,11 @@ Each landed with tests that fail without its fix, after six independent reviews.
 16. `generate-import --on-duplicate` defaults to `ignore` (`main.py:457`); the library,
     `generate-csv-import`, `stream`, `selective-reload` and the Studio default to
     `replace`. Align, or document why.
-17. Every surface defaults the database to `_system`, which the Studio refuses to load
-    into (`ui/server.py:1668,2577`); the CLI and MCP write there without complaint.
+17. The CLI and the MCP server require a database name (2026-12-26; they defaulted to
+    `_system`). Still defaulting to it: the Studio API's project and target requests
+    (`ui/server.py`: `ProjectCreateRequest`, `TargetCreateRequest`), whose loads the Studio
+    refuses, and the library (`CatalogManager`, `ArangoWriter`, the script generators).
+    Undecided: whether the CLI and MCP refuse `_system` when it is named, as the Studio does.
 18. Repository URLs name `arango-solutions-org/r2g-arango` — done in 0.20.0 (#196); the
     issue templates and marketing pages followed on 2026-12-26.
 19. `CHANGELOG.md:81` says 0.11.1 needs Polars ≥1.41.1; `pyproject.toml:55` allows

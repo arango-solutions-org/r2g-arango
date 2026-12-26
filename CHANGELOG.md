@@ -7,6 +7,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The ArangoDB database is required; nothing defaults to `_system` any more (PRD §5).** `stream`,
+  `cdc-start`, `kafka-start`, `selective-reload`, `generate-import`, `generate-csv-import` and
+  `project create` wrote to, or were set up for, ArangoDB's own `_system` database when no database
+  was named. They now stop and ask for `--database` or `ARANGO_DB`, dry runs included. The MCP tools
+  `create_project` and `add_target` require it too, as the argument before the endpoint.
+  `kafka-start` and `project create` now read `ARANGO_DB`; they ignored it. **To upgrade:** name the
+  database in any script that relied on the default. `_system` is still accepted when named, and an
+  `.env` copied from an earlier `.env.example` still names it: change `ARANGO_DB` there.
+  `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
+  not, so create it before running one.
+
 ### Documentation
 
 - **The README and guides match 0.23.0 again.** The CLI reference lists every command, with
