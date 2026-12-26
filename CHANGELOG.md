@@ -16,7 +16,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create_project` and `add_target` require it too, as the argument before the endpoint.
   `kafka-start` and `project create` now read `ARANGO_DB`; they ignored it. **To upgrade:** name the
   database in any script that relied on the default. An `.env` copied from an earlier `.env.example`
-  still names `_system`, which is now refused (next entry but one): change `ARANGO_DB` there.
+  still names `_system`, which is now refused (see below): change `ARANGO_DB` there.
   `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
   not, so create it before running one.
 - **The Studio API and the Python library require it too.** `POST /api/targets` without `database`
