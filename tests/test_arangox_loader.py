@@ -2,7 +2,7 @@
 
 arangoimport stays the default; these tests cover what ``loader="arangox"``
 changes. The bash tests run the generated guard against arangox's real output:
-the JSON lines below are copied verbatim from arangox 0.1.1 runs against
+the JSON lines below are copied verbatim from arangox 0.1.4 runs against
 ArangoDB 3.12.12.
 """
 
@@ -19,7 +19,7 @@ from test_csv_import_generator import ecommerce_config, ecommerce_schema  # noqa
 from r2g.generators.arangoimport import (
     ARANGOX_EMPTY_CHECK,
     ARANGOX_GUARD,
-    ARANGOX_NO_OVERWRITE_WARNING,
+    ARANGOX_VERSION_CHECK,
     ArangoImportGenerator,
     CsvImportGenerator,
 )
@@ -92,10 +92,8 @@ class TestCsvCommands:
             assert "baked-pw" not in words
             assert "--password" not in words
 
-    def test_no_overwrite_and_no_ignore_missing(self, csv_arangox):
-        script = csv_arangox.render_script(overwrite_on_initial=True)
-        for words in _invocations(script):
-            assert "--overwrite" not in words or words[:3] == ["arangox", "graph", "create"]
+    def test_a_row_with_the_wrong_field_count_is_never_ignored(self, csv_arangox):
+        for words in _invocations(csv_arangox.render_script()):
             assert "--ignore-missing" not in words
 
     def test_edge_imports_are_edges(self, csv_arangox):
@@ -122,33 +120,72 @@ class TestCsvCommands:
         assert "00789" in warning and "orders.notes" in warning
 
 
-class TestNoTruncation:
-    def test_initial_load_warns_and_checks_the_collections_are_empty(self, csv_arangox):
-        plan = csv_arangox.build_plan(graph_name="shop", overwrite_on_initial=True)
-        assert ARANGOX_NO_OVERWRITE_WARNING in plan.warnings
-        assert f"# WARNING: {ARANGOX_NO_OVERWRITE_WARNING}" in plan.script
-        (call,) = [
-            shlex.split(line) for line in plan.script.splitlines() if line.startswith("require_empty ")
-        ]
-        assert json.loads(call[1]) == {"names": [
-            "customers", "orders", "products", "order_items",
-            "orders_to_customers", "orders_to_customers_referrer_id",
-        ]}
-        assert plan.script.index("\nrequire_empty ") < plan.script.index("\nrun_arangox ")
+def _shared_edges_config() -> MappingConfig:
+    """Two relationships of ``orders`` that load one edge collection."""
+    return MappingConfig(
+        collections={
+            t: CollectionMapping(source_table=t, target_collection=t)
+            for t in ("customers", "orders", "products")
+        },
+        edges=[
+            EdgeDefinition(edge_collection="links", from_collection="orders",
+                           to_collection="customers", from_field="customer_id", to_field="id"),
+            EdgeDefinition(edge_collection="links", from_collection="orders",
+                           to_collection="products", from_field="referrer_id", to_field="id"),
+        ],
+    )
 
-    def test_without_overwrite_neither_the_warning_nor_the_check(self, csv_arangox):
-        plan = csv_arangox.build_plan(graph_name="shop", overwrite_on_initial=False)
-        assert ARANGOX_NO_OVERWRITE_WARNING not in plan.warnings
-        assert "\nrequire_empty " not in plan.script
 
-    def test_jsonl_initial_load_checks_too(self, jsonl_arangox):
-        plan = jsonl_arangox.build_plan(graph_name="shop", overwrite_on_initial=True)
-        assert plan.warnings == (ARANGOX_NO_OVERWRITE_WARNING,)
-        assert "\nrequire_empty '" in plan.script
+class TestOverwrite:
+    @pytest.mark.parametrize("make", ["csv_arangox", "jsonl_arangox"])
+    def test_an_initial_load_empties_every_collection(self, make, request):
+        plan = request.getfixturevalue(make).build_plan(graph_name="shop", overwrite_on_initial=True)
+        runs = [words for words in _invocations(plan.script) if words[0] == "run_arangox"]
+        assert len(runs) == 6
+        assert all(words.count("--overwrite") == 1 for words in runs)
+        assert not any("truncate" in warning for warning in plan.warnings)
+
+    @pytest.mark.parametrize("make", ["csv_arangox", "jsonl_arangox"])
+    def test_without_overwrite_no_import_has_the_flag(self, make, request):
+        plan = request.getfixturevalue(make).build_plan(graph_name="shop", overwrite_on_initial=False)
+        runs = [words for words in _invocations(plan.script) if words[0] == "run_arangox"]
+        assert len(runs) == 6
+        assert not any("--overwrite" in words for words in runs)
+
+    def test_only_the_first_import_into_a_shared_collection_empties_it(
+        self, ecommerce_schema  # noqa: F811
+    ):
+        """A second --overwrite would delete the edges the first import loaded."""
+        generator = CsvImportGenerator(_shared_edges_config(), ecommerce_schema, loader="arangox")
+        edges = generator.build_edge_specs(overwrite=True)
+        assert [spec.target_collection for spec in edges] == ["links", "links"]
+        assert ["--overwrite" in shlex.split(_flat(spec.command)) for spec in edges] == [True, False]
+
+    def test_jsonl_empties_a_shared_collection_every_time(self):
+        """Both imports load the same file, which holds every row; without the flag the
+        second would collide with the first under --on-duplicate error."""
+        edges = ArangoImportGenerator(_shared_edges_config(), loader="arangox").build_edge_specs(
+            overwrite=True
+        )
+        assert len({spec.command for spec in edges}) == 1
+        assert "--overwrite" in shlex.split(edges[0].command)
+
+    def test_two_tables_loading_one_document_collection(self, ecommerce_schema):  # noqa: F811
+        config = MappingConfig(collections={
+            t: CollectionMapping(source_table=t, target_collection="parties")
+            for t in ("customers", "products")
+        })
+        specs = CsvImportGenerator(config, ecommerce_schema, loader="arangox").build_document_specs()
+        assert ["--overwrite" in shlex.split(_flat(spec.command)) for spec in specs] == [True, False]
+
+    @pytest.mark.parametrize("make", ["csv_arangox", "jsonl_arangox"])
+    def test_the_version_is_checked_before_any_import(self, make, request):
+        script = request.getfixturevalue(make).render_script(graph_name="shop")
+        assert script.index("\nrequire_arangox\n") < script.index("\nrun_arangox ")
 
     def test_arangoimport_scripts_are_unchanged(self, ecommerce_config, ecommerce_schema):  # noqa: F811
         script = CsvImportGenerator(ecommerce_config, ecommerce_schema).render_script()
-        assert "require_empty" not in script and "arangox" not in script
+        assert "arangox" not in script and "check_emptied" not in script
         assert "--overwrite true" in _flat(script)
 
 
@@ -167,19 +204,8 @@ class TestGraphStep:
             assert "--overwrite" in create
             assert create[create.index("--password-env") + 1] == "ARANGO_PASSWORD"
 
-    def test_relationships_sharing_a_collection_are_one_definition(self, ecommerce_schema):  # noqa: F811
-        config = MappingConfig(
-            collections={
-                t: CollectionMapping(source_table=t, target_collection=t)
-                for t in ("customers", "orders", "products")
-            },
-            edges=[
-                EdgeDefinition(edge_collection="links", from_collection="orders",
-                               to_collection="customers", from_field="customer_id", to_field="id"),
-                EdgeDefinition(edge_collection="links", from_collection="orders",
-                               to_collection="products", from_field="referrer_id", to_field="id"),
-            ],
-        )
+    def test_relationships_sharing_a_collection_are_one_definition(self):
+        config = _shared_edges_config()
         script = ArangoImportGenerator(config, loader="arangox").render_script(graph_name="g")
         assert "--edge-definition 'links:orders->customers,products'" in _flat(script)
 
@@ -214,28 +240,32 @@ class TestJsonlCommands:
             assert words[words.index("--format") + 1] == "jsonl"
             assert words[words.index("--threads") + 1] == "4"
             assert ("--edge" in words) == (spec.kind == "edge")
-            assert "--overwrite" not in words
+            assert "--overwrite" in words
 
     def test_the_graph_step_goes_in_the_script(self, jsonl_arangox, tmp_path):
         content = jsonl_arangox.generate_script(str(tmp_path / "import.sh"), graph_name="shop")
         assert "arangox graph create" in _flat(content)
 
 
-# arangox 0.1.1, `--output-format json import`, verbatim.
+# arangox 0.1.4, `--output-format json import`, verbatim.
 _CLEAN = (
-    '{"batches":1,"bytes_sent":229,"collection":"customers","created":3,'
-    '"docs_per_sec":1905.7189991926105,"documents_sent":3,"elapsed_secs":0.001574209,'
-    '"empty":0,"errors":0,"ignored":0,"operation":"import","skipped_no_edge":0,'
-    '"status":"ok","updated":0}'
+    '{"batches":1,"bytes_sent":72,"collection":"customers","created":3,"docs_per_sec":1344.31'
+    '18803562427,"documents_sent":3,"elapsed_secs":0.002231625,"empty":0,"errors":0,"ignored"'
+    ':0,"operation":"import","skipped_no_edge":0,"status":"ok","updated":0}'
 )
 _SKIPPED_TWO = (
-    '{"batches":1,"bytes_sent":27,"collection":"orders_to_customers_referrer_id",'
-    '"created":1,"docs_per_sec":1306.7624959163672,"documents_sent":1,'
-    '"elapsed_secs":0.00076525,"empty":0,"errors":0,"ignored":0,"operation":"import",'
-    '"skipped_no_edge":2,"status":"ok","updated":0}'
+    '{"batches":1,"bytes_sent":41,"collection":"orders_to_customers_referrer_id","created":1,'
+    '"docs_per_sec":1035.821826216029,"documents_sent":1,"elapsed_secs":0.000965417,"empty":0'
+    ',"errors":0,"ignored":0,"operation":"import","skipped_no_edge":2,"status":"ok","updated"'
+    ':0}'
+)
+_NOTHING_SENT = (
+    '{"batches":0,"bytes_sent":0,"collection":"orders_to_customers_referrer_id","created":0,"'
+    'docs_per_sec":0.0,"documents_sent":0,"elapsed_secs":0.000150833,"empty":0,"errors":0,"ig'
+    'nored":0,"operation":"import","skipped_no_edge":2,"status":"ok","updated":0}'
 )
 _ERROR = (
-    '{"message":"parse error: column \'is_premium\' value \'t\' is not a valid boolean '
+    '{"message":"parse error at line 3: column \'is_premium\' value \'t\' is not a valid boolean '
     '(requested by --datatype is_premium=boolean)","status":"error"}'
 )
 
@@ -245,9 +275,12 @@ def _run(preamble: str, fake: str, call: str) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
 
 
-def _run_guard(output: str, *, policy: str = "strict", status: int = 0):
-    fake = f"fake_arangox() {{ printf '%s\\n' {shlex.quote(output)}; return {status}; }}"
-    return _run(ARANGOX_GUARD, fake, f"run_arangox demo {policy} fake_arangox")
+def _run_guard(output: str, *, policy: str = "strict", status: int = 0, flags: str = ""):
+    fake = (
+        f"fake_arangox() {{ printf '%s\\n' {shlex.quote(output)}; return {status}; }}\n"
+        'check_emptied() { echo "CHECKED $1"; }'
+    )
+    return _run(ARANGOX_GUARD, fake, f"run_arangox demo {policy} fake_arangox {flags}")
 
 
 @needs_bash
@@ -278,33 +311,45 @@ class TestGuardBehaviour:
         assert result.returncode == 1
         assert "cannot confirm every row loaded" in result.stderr
 
+    @pytest.mark.parametrize("output, flags, checked", [
+        (_NOTHING_SENT, "--overwrite", True),
+        (_NOTHING_SENT, "", False),
+        (_CLEAN, "--overwrite", False),
+    ])
+    def test_an_overwrite_that_sent_nothing_is_checked(self, output, flags, checked):
+        """arangox empties the collection with its first batch, so with none it does not."""
+        result = _run_guard(output, policy="null-fk-ok", flags=flags)
+        assert result.returncode == 0, result.stderr
+        assert ("CHECKED demo" in result.stdout) == checked
+
     def test_a_result_that_is_not_ok_fails(self):
         result = _run_guard(_CLEAN.replace('"status":"ok"', '"status":"completed_with_errors"'))
         assert result.returncode == 1
 
 
-def _run_empty_check(count: str, *, status: int = 0):
-    """``require_empty`` against a stand-in arangox that writes ``count`` to --output."""
+def _run_empty_check(count: str, *, status: int = 0, name: str = "a"):
+    """``check_emptied`` against a stand-in arangox that writes ``count`` to --output."""
     fake = (
         "arangox() { local out=''; while [ $# -gt 0 ]; do "
-        '[ "$1" = --output ] && out="$2"; shift; done; '
+        '[ "$1" = --output ] && out="$2"; [ "$1" = --bind-vars ] && echo "BIND $2" >&2; shift; done; '
         f"printf '%s\\n' {shlex.quote(count)} > \"$out\"; return {status}; }}"
     )
     env = 'ARANGO_ENDPOINT=x ARANGO_DB=x ARANGO_USER=x ARANGO_PASSWORD=x'
-    return _run(env + "\n" + ARANGOX_EMPTY_CHECK, fake, "require_empty '{\"names\":[\"a\"]}'")
+    return _run(env + "\n" + ARANGOX_EMPTY_CHECK, fake, f"check_emptied {shlex.quote(name)}")
 
 
 @needs_bash
 class TestEmptyCheckBehaviour:
-    def test_empty_collections_continue(self):
+    def test_an_empty_collection_continues(self):
         result = _run_empty_check("0")
         assert result.returncode == 0, result.stderr
         assert "SCRIPT CONTINUED" in result.stdout
 
-    def test_documents_already_there_stop_the_script(self):
+    def test_documents_left_from_before_stop_the_script(self):
         result = _run_empty_check("15")
         assert result.returncode == 1
-        assert "already hold 15 document(s)" in result.stderr
+        assert "a had nothing to load" in result.stderr
+        assert "15 document(s) from before" in result.stderr
 
     def test_a_failed_count_stops_the_script(self):
         result = _run_empty_check("0", status=1)
@@ -314,3 +359,38 @@ class TestEmptyCheckBehaviour:
     def test_an_empty_answer_is_not_taken_for_zero(self):
         result = _run_empty_check("")
         assert result.returncode == 1
+
+    def test_the_name_is_valid_json(self):
+        result = _run_empty_check("0", name='we"ird\\name')
+        (bind,) = [line for line in result.stderr.splitlines() if line.startswith("BIND ")]
+        assert json.loads(bind[5:]) == {"name": 'we"ird\\name'}
+
+
+@needs_bash
+class TestVersionCheck:
+    """0.1.3 and earlier keep only the last batch of an --overwrite import and exit 0."""
+
+    @staticmethod
+    def _check(body: str) -> subprocess.CompletedProcess:
+        preamble, call = ARANGOX_VERSION_CHECK.rsplit("require_arangox\n", 1)[0], "require_arangox"
+        return _run(preamble, f"arangox() {{ {body}; }}", call)
+
+    @pytest.mark.parametrize("version", ["0.1.4", "0.1.10", "0.2.0", "1.0.0", "0.1.5-rc.1"])
+    def test_this_release_and_later_are_accepted(self, version):
+        result = self._check(f"echo 'arangox {version}'")
+        assert result.returncode == 0, result.stderr
+        assert "SCRIPT CONTINUED" in result.stdout
+
+    @pytest.mark.parametrize("version", ["0.1.0", "0.1.1", "0.1.3", "0.0.9"])
+    def test_an_earlier_release_stops_the_script(self, version):
+        result = self._check(f"echo 'arangox {version}'")
+        assert result.returncode == 1
+        assert "needs arangox 0.1.4 or later" in result.stderr
+        assert f"found {version}" in result.stderr
+        assert "SCRIPT CONTINUED" not in result.stdout
+
+    @pytest.mark.parametrize("body", ["return 127", "echo unexpected", "true"])
+    def test_a_version_it_cannot_read_stops_the_script(self, body):
+        result = self._check(body)
+        assert result.returncode == 1
+        assert "none it can read" in result.stderr

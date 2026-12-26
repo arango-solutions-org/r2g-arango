@@ -7,6 +7,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`--loader arangox` scripts need arangox 0.1.4 and replace what is there (PRD P1.12).** They now
+  empty each target collection before loading it, as the `arangoimport` scripts do, instead of
+  refusing to run when one already held documents. That refusal worked around a bug in arangox 0.1.3
+  and earlier (`--overwrite` kept only the last batch and reported success), fixed in 0.1.4. The
+  script checks the version first and stops on an older arangox before it loads or deletes anything.
+  Build v0.1.4 and generate the script again; a script generated earlier keeps its old behavior.
+  On the CSV-direct path, where relationships or tables share a collection, only the first import
+  empties it. If a table has nothing to load and its collection still holds documents, the script
+  stops, because arangox leaves that collection as it was. The warning `generate-import`, `generate-csv-import` and the Studio
+  preview gave about this is gone. `arangoimport` scripts are unchanged.
+
 ## [0.22.0] — 2026-12-25
 
 ### Security

@@ -37,32 +37,9 @@ PASSWORD_ENV_REF = "@ARANGO_PASSWORD@"
 #: ``arangox graph create`` rather than arangosh.
 LOADERS: tuple[str, ...] = ("arangoimport", "arangox")
 
-#: The arangox release these scripts are written and tested against. Its CLI is
-#: pre-1.0, so a later release may spell an option differently.
-ARANGOX_VERSION = "v0.1.1"
-
-#: Why an arangox script never truncates a collection.
-#:
-#: A workaround for an arangox defect, not a missing feature: 0.1.1 sends
-#: ``overwrite=true`` on every ``/_api/import`` request rather than only the
-#: first, so ``--overwrite`` truncates the collection before each batch. A
-#: collection larger than one batch (4 MiB or 100,000 documents by default)
-#: keeps only its last batch, while the import reports every document created
-#: and exits 0. Measured on ArangoDB 3.12.12: ten documents in five batches,
-#: ``created=10``, two stored. Lift this once arangox sends it once.
-#:
-#: Not truncating is not enough on its own: a CSV-direct edge has no ``_key``,
-#: so loading on top of an earlier load adds every edge again (measured: a
-#: re-run turned 3 edges into 6). Where the caller asked for overwrite, the
-#: script therefore runs ``require_empty`` first and stops if any target
-#: collection holds documents.
-ARANGOX_NO_OVERWRITE_WARNING = (
-    f"arangox {ARANGOX_VERSION.lstrip('v')} truncates a collection before every "
-    "batch when given --overwrite, so a collection larger than one batch keeps "
-    "only its last batch while the import reports success. This script therefore "
-    "does not truncate: it stops before loading if a target collection already "
-    "holds documents, so empty them first to load again."
-)
+#: The arangox release these scripts are written and tested against, and the
+#: oldest one they accept; see ``ARANGOX_VERSION_CHECK``.
+ARANGOX_VERSION = "v0.1.4"
 
 
 def _check_loader(loader: str) -> None:
@@ -142,6 +119,32 @@ run_import() {
 '''
 
 
+#: Shell function an arangox script runs before anything else.
+#:
+#: arangox before 0.1.4 sent ``--overwrite`` with every batch, so a collection
+#: larger than one batch kept only its last while the import reported every
+#: document created and exited 0. The script passes ``--overwrite``, so it stops
+#: on such a release, and on one whose version it cannot read, before it
+#: deletes anything.
+ARANGOX_VERSION_CHECK = r'''
+# arangox before @MIN@ loses documents when given --overwrite and reports success.
+require_arangox() {
+  local have major=0 minor=0 patch=0
+  have="$(arangox --version 2>/dev/null | sed -n 's|^arangox \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*|\1|p' || true)"
+  IFS=. read -r major minor patch <<< "$have"
+  if [ -z "$have" ] || [ $((major * 1000000 + minor * 1000 + patch)) -lt @MIN_NUMBER@ ]; then
+    echo "FAILED: this script needs arangox @MIN@ or later on your PATH; found ${have:-none it can read}." >&2
+    echo "        Nothing was loaded or deleted." >&2
+    exit 1
+  fi
+}
+require_arangox
+'''.replace("@MIN@", ARANGOX_VERSION.lstrip("v")).replace(
+    "@MIN_NUMBER@",
+    str(sum(int(n) * w for n, w in zip(ARANGOX_VERSION.lstrip("v").split("."), (1000000, 1000, 1)))),
+)
+
+
 #: Shell preamble for an arangox script: its counterpart of ``IMPORT_GUARD``.
 #:
 #: arangox exits non-zero when the server rejects a document, so ``set -e``
@@ -152,9 +155,15 @@ run_import() {
 #: so the policy is the same as ``run_import``'s, decided by the generator
 #: from the schema. A result that is missing, or not ``ok``, fails closed.
 #:
+#: The other is an ``--overwrite`` import with nothing to send (a table with no
+#: rows, or an edge whose foreign key is always NULL): arangox empties the
+#: collection when its first batch is ready, so it leaves an earlier load's
+#: documents there. ``check_emptied`` stops the script if there are any.
+#:
 #: The JSON is read with sed because the script must not need jq or Python.
-#: arangox prints its keys sorted, and ``collection`` (the only free text)
-#: sorts before both keys read here, so the last match is always arangox's own.
+#: arangox prints its keys sorted. ``collection`` (the only free text) sorts
+#: before ``skipped_no_edge`` and ``status``, so their last match is always
+#: arangox's own; a quote inside it is escaped, so it cannot spell ``"batches":``.
 ARANGOX_GUARD = r'''
 # arangox skips an edge row whose foreign key is empty, counts it, and exits 0.
 # That is right for a nullable foreign key and data loss for a NOT NULL one.
@@ -168,13 +177,17 @@ run_arangox() {
     exit 1
   fi
   printf '%s\n' "$result"
-  local status skipped
+  local batches status skipped
+  batches="$(printf '%s\n' "$result" | sed -n 's|.*"batches":\([0-9][0-9]*\).*|\1|p' | tail -1)"
   status="$(printf '%s\n' "$result" | sed -n 's|.*"status":"\([a-z_]*\)".*|\1|p' | tail -1)"
   skipped="$(printf '%s\n' "$result" | sed -n 's|.*"skipped_no_edge":\([0-9][0-9]*\).*|\1|p' | tail -1)"
-  if [ "$status" != "ok" ] || [ -z "$skipped" ]; then
+  if [ "$status" != "ok" ] || [ -z "$skipped" ] || [ -z "$batches" ]; then
     echo "FAILED: $label (no ok result from arangox; cannot confirm every row loaded)" >&2
     exit 1
   fi
+  case " $* " in
+    *" --overwrite "*) [ "$batches" -gt 0 ] || check_emptied "$label" ;;
+  esac
   [ "$skipped" -eq 0 ] && return 0
   if [ "$policy" = "null-fk-ok" ]; then
     echo "NOTE: $label skipped $skipped edge(s) whose foreign key is NULL (nothing to link to)."
@@ -187,33 +200,33 @@ run_arangox() {
 '''
 
 
-#: Shell function an arangox script runs before an initial load, in place of
-#: the truncation it cannot do safely; see ``ARANGOX_NO_OVERWRITE_WARNING``.
+#: Shell function ``run_arangox`` calls when an ``--overwrite`` import had
+#: nothing to send, so arangox did not empty the collection.
 #:
-#: The count comes from one AQL query, which treats a collection that does not
-#: exist yet as empty. ``arangox export`` writes only to a file, so the count
-#: goes through a temporary one.
+#: Stopping only when documents are there lets a first load of an empty table
+#: through. ``arangox export`` writes only to a file, so the count goes through
+#: a temporary one.
 ARANGOX_EMPTY_CHECK = r'''
-# arangox cannot truncate safely, so an initial load stops if a target collection
-# already holds documents, rather than add to them (every edge would load twice).
-#   require_empty '{"names":[...]}'
-require_empty() {
-  local tmp count
+# With nothing to load, `arangox import --overwrite` leaves the collection as it
+# was. Stop if an earlier load's documents are still in it.
+#   check_emptied <collection>
+check_emptied() {
+  local name tmp count
+  name="$(printf '%s' "$1" | sed 's|[\"]|\\&|g')"
   tmp="$(mktemp)"
   if ! arangox export --endpoint "$ARANGO_ENDPOINT" --database "$ARANGO_DB" \
       --username "$ARANGO_USER" --password-env ARANGO_PASSWORD \
-      --query 'RETURN SUM(FOR c IN COLLECTIONS() FILTER c.name IN @names RETURN COLLECTION_COUNT(c.name))' \
-      --bind-vars "$1" --output "$tmp" --format jsonl >/dev/null; then
+      --query 'RETURN COLLECTION_COUNT(@name)' --bind-vars "{\"name\":\"$name\"}" \
+      --output "$tmp" --format jsonl >/dev/null; then
     rm -f "$tmp"
-    echo "FAILED: could not count the documents in the target collections" >&2
+    echo "FAILED: $1 (could not count the documents already in the collection)" >&2
     exit 1
   fi
   count="$(tr -d '[:space:]' < "$tmp")"
   rm -f "$tmp"
   if [ "$count" != "0" ]; then
-    echo "FAILED: the target collections already hold ${count:-an unknown number of} document(s)." >&2
-    echo "        arangox cannot truncate them safely, and loading on top of them would" >&2
-    echo "        add every edge again. Empty them first, then re-run this script." >&2
+    echo "FAILED: $1 had nothing to load, so arangox did not empty it, and it still holds" >&2
+    echo "        ${count:-an unknown number of} document(s) from before. Empty it, then re-run this script." >&2
     exit 1
   fi
 }
@@ -221,19 +234,27 @@ require_empty() {
 
 
 def _guard_preamble(loader: str) -> str:
-    return ARANGOX_GUARD + ARANGOX_EMPTY_CHECK if loader == "arangox" else IMPORT_GUARD
+    return ARANGOX_EMPTY_CHECK + ARANGOX_GUARD if loader == "arangox" else IMPORT_GUARD
 
 
-def _empty_check_lines(loader: str, overwrite: bool, collections: list[str]) -> list[str]:
-    """The ``require_empty`` call an arangox initial load makes before anything else."""
-    if loader != "arangox" or not overwrite or not collections:
-        return []
-    names = json.dumps({"names": list(dict.fromkeys(collections))}, separators=(",", ":"))
-    return [
-        "echo 'Checking that the target collections are empty...'",
-        f"require_empty {shlex.quote(names)}",
-        "",
-    ]
+def _version_check_lines(loader: str) -> list[str]:
+    return [ARANGOX_VERSION_CHECK.strip(), ""] if loader == "arangox" else []
+
+
+def _import_overwrites(loader: str, overwrite: bool, collection: str, emptied: set[str]) -> bool:
+    """Whether the next CSV-direct import into ``collection`` gets ``--overwrite``.
+
+    Several mappings can load one collection, each from its own table's CSV.
+    Under arangox only the first import into it overwrites: another would delete
+    what the first loaded. ``emptied`` holds the collections already seen, and is
+    updated. JSONL mode has no need of this: its one file per collection holds
+    every mapping's rows, so each import of it may overwrite.
+    """
+    if loader != "arangox":
+        return overwrite
+    first = collection not in emptied
+    emptied.add(collection)
+    return overwrite and first
 
 
 def _shell_comment(text: str) -> str:
@@ -440,9 +461,8 @@ def _arangox_import_head(
     """The start of an ``arangox import`` command, up to its format-specific options.
 
     ``--output-format json`` makes arangox print one result line on stdout,
-    which ``run_arangox`` reads. There is never an ``--overwrite``; see
-    ``ARANGOX_NO_OVERWRITE_WARNING``. Nor an ``--ignore-missing``: a row whose
-    field count differs from the header's fails the import, where it would
+    which ``run_arangox`` reads. There is never an ``--ignore-missing``: a row
+    whose field count differs from the header's fails the import, where it would
     otherwise load with attributes missing.
     """
     parts = [
@@ -470,6 +490,7 @@ def _build_jsonl_arangox_command(
     edge: bool,
     create_collection: bool,
     on_duplicate: str,
+    overwrite: bool,
     threads: int,
     environment_credentials: bool,
 ) -> str:
@@ -488,6 +509,8 @@ def _build_jsonl_arangox_command(
         on_duplicate=on_duplicate,
     )
     parts.extend(["--threads", str(threads)])
+    if overwrite:
+        parts.append("--overwrite")
     return " ".join(parts)
 
 
@@ -673,13 +696,6 @@ class ImportPlan:
         return asdict(self)
 
 
-def _loader_warnings(loader: str, *, overwrite: bool) -> tuple[str, ...]:
-    """What a script for ``loader`` cannot do that the caller asked of it."""
-    if loader == "arangox" and overwrite:
-        return (ARANGOX_NO_OVERWRITE_WARNING,)
-    return ()
-
-
 class ArangoImportGenerator:
     """Generates import shell scripts for loading JSONL data into ArangoDB.
 
@@ -710,10 +726,6 @@ class ArangoImportGenerator:
         self.data_dir = data_dir
         self.on_duplicate = on_duplicate
         self.loader = loader
-
-    def loader_warnings(self, *, overwrite: bool) -> tuple[str, ...]:
-        """The script's loader ``# WARNING`` text, also shown by Studio and the CLI."""
-        return _loader_warnings(self.loader, overwrite=overwrite)
 
     def build_document_specs(
         self,
@@ -838,7 +850,6 @@ class ArangoImportGenerator:
         environment_credentials: bool,
     ) -> str:
         if self.loader == "arangox":
-            # No overwrite: see ARANGOX_NO_OVERWRITE_WARNING.
             return _build_jsonl_arangox_command(
                 endpoint=self.endpoint,
                 database=self.database,
@@ -848,6 +859,7 @@ class ArangoImportGenerator:
                 edge=(create_collection_type or collection_type) == "edge",
                 create_collection=create_collection,
                 on_duplicate=self.on_duplicate,
+                overwrite=overwrite,
                 threads=threads,
                 environment_credentials=environment_credentials,
             )
@@ -922,7 +934,6 @@ class ArangoImportGenerator:
             graph_name=graph_name,
             secret_safe=secret_safe,
             generated_at=generated_at,
-            overwrite=overwrite_on_initial,
         )
 
     def _render_script(
@@ -933,10 +944,8 @@ class ArangoImportGenerator:
         graph_name: str | None,
         secret_safe: bool,
         generated_at: str | None = None,
-        overwrite: bool = False,
     ) -> str:
         """Render a JSONL script from already-built command specifications."""
-        warnings = self.loader_warnings(overwrite=overwrite)
         generated_at = generated_at or datetime.now(timezone.utc).isoformat()
         lines: list[str] = [
             "#!/usr/bin/env bash",
@@ -946,6 +955,7 @@ class ArangoImportGenerator:
             "set -euo pipefail",
             _guard_preamble(self.loader),
             "",
+            *_version_check_lines(self.loader),
             *_script_environment(
                 endpoint=self.endpoint,
                 database=self.database,
@@ -955,12 +965,6 @@ class ArangoImportGenerator:
             ),
             "",
         ]
-        if warnings:
-            lines.extend(_shell_comment(f"WARNING: {warning}") for warning in warnings)
-            lines.append("")
-        lines.extend(_empty_check_lines(
-            self.loader, overwrite, [spec.target_collection for spec in (*documents, *edges)]
-        ))
         for spec in documents:
             lines.append(
                 _shell_comment(f"{spec.source_table} -> {spec.target_collection}")
@@ -1011,7 +1015,6 @@ class ArangoImportGenerator:
             )
         documents = self.build_document_specs(overwrite=overwrite_on_initial)
         edges = self.build_edge_specs(overwrite=overwrite_on_initial)
-        warnings = self.loader_warnings(overwrite=overwrite_on_initial)
         return ImportPlan(
             mode="jsonl",
             data_dir=self.data_dir,
@@ -1020,7 +1023,6 @@ class ArangoImportGenerator:
                 edges,
                 graph_name=graph_name,
                 secret_safe=secret_safe,
-                overwrite=overwrite_on_initial,
             ),
             documents=documents,
             edges=edges,
@@ -1034,7 +1036,6 @@ class ArangoImportGenerator:
                 secret_safe=secret_safe,
                 loader=self.loader,
             ),
-            warnings=warnings,
         )
 
     def generate_script(
@@ -1201,7 +1202,7 @@ class CsvImportGenerator:
            ``42``. It rejects a genuinely unconvertible value such as ``abc``
            with an error naming the column, and loads nothing.
 
-        **Under arangox** (``loader="arangox"``, measured at 0.1.1) an empty
+        **Under arangox** (``loader="arangox"``, measured at 0.1.4) an empty
         field in a column typed ``number`` or ``boolean`` is stored as ``null``,
         so nullable columns of those types are typed too. A non-empty value the
         type cannot hold fails the import, naming the column, rather than
@@ -1313,10 +1314,6 @@ class CsvImportGenerator:
         table_output_file(Path(self.data_dir), table_name)
         return f"{self.data_dir.rstrip('/')}/{table_name}.csv"
 
-    def loader_warnings(self, *, overwrite: bool) -> tuple[str, ...]:
-        """The script's loader ``# WARNING`` text, also shown by Studio and the CLI."""
-        return _loader_warnings(self.loader, overwrite=overwrite)
-
     def _command_head(self, file_path: str, collection: str, *, edge: bool) -> list[str]:
         """The loader's command up to the CSV shaping options, which both spell alike."""
         if self.loader == "arangox":
@@ -1342,7 +1339,7 @@ class CsvImportGenerator:
 
     def _overwrite_flags(self, overwrite: bool) -> list[str]:
         if self.loader == "arangox":
-            return []  # see ARANGOX_NO_OVERWRITE_WARNING
+            return ["--overwrite"] if overwrite else []
         return ["--overwrite", "true" if overwrite else "false"]
 
     def _server_flags_for_script(self) -> list[str]:
@@ -1479,6 +1476,7 @@ class CsvImportGenerator:
     ) -> tuple[ImportCommandSpec, ...]:
         """Return direct-CSV document commands with stable identities."""
         specs: list[ImportCommandSpec] = []
+        emptied: set[str] = set()
         for key, mapping in self.config.collections.items():
             if mapping.collection_type != "document":
                 continue
@@ -1492,7 +1490,9 @@ class CsvImportGenerator:
                         mapping.source_table,
                         mapping.target_collection,
                         field_mappings=mapping.field_mappings,
-                        overwrite=overwrite,
+                        overwrite=_import_overwrites(
+                            self.loader, overwrite, mapping.target_collection, emptied
+                        ),
                     ),
                 )
             )
@@ -1505,6 +1505,7 @@ class CsvImportGenerator:
     ) -> tuple[ImportCommandSpec, ...]:
         """Return direct-CSV edge commands with stable mapping metadata."""
         specs: list[ImportCommandSpec] = []
+        emptied: set[str] = set()
         for edge in self.config.edges:
             source_table = _source_table_for_ref(
                 self.config,
@@ -1528,7 +1529,9 @@ class CsvImportGenerator:
                         from_collection=from_collection,
                         to_collection=to_collection,
                         from_fields=edge.from_fields,
-                        overwrite=overwrite,
+                        overwrite=_import_overwrites(
+                            self.loader, overwrite, edge.edge_collection, emptied
+                        ),
                     ),
                 )
             )
@@ -1648,7 +1651,6 @@ class CsvImportGenerator:
             graph_name=graph_name,
             secret_safe=secret_safe,
             generated_at=generated_at,
-            overwrite=overwrite_on_initial,
         )
 
     def _render_script(
@@ -1659,7 +1661,6 @@ class CsvImportGenerator:
         graph_name: str | None,
         secret_safe: bool,
         generated_at: str | None = None,
-        overwrite: bool = False,
     ) -> str:
         """Render a CSV script from already-built command specifications."""
         generated_at = generated_at or datetime.now(timezone.utc).isoformat()
@@ -1677,6 +1678,7 @@ class CsvImportGenerator:
             "set -euo pipefail",
             _guard_preamble(self.loader),
             "",
+            *_version_check_lines(self.loader),
             *_script_environment(
                 endpoint=self.endpoint,
                 database=self.database,
@@ -1686,15 +1688,9 @@ class CsvImportGenerator:
             ),
             "",
         ]
-        for warning in (
-            *self.text_conversion_warnings(),
-            *self.loader_warnings(overwrite=overwrite),
-        ):
+        for warning in self.text_conversion_warnings():
             lines.append(_shell_comment(f"WARNING: {warning}"))
         lines.append("")
-        lines.extend(_empty_check_lines(
-            self.loader, overwrite, [spec.target_collection for spec in (*documents, *edges)]
-        ))
         lines.extend(["# === Document collections ===", ""])
         for spec in documents:
             msg = (
@@ -1757,7 +1753,6 @@ class CsvImportGenerator:
                 edges,
                 graph_name=graph_name,
                 secret_safe=secret_safe,
-                overwrite=overwrite_on_initial,
             ),
             documents=documents,
             edges=edges,
@@ -1771,10 +1766,7 @@ class CsvImportGenerator:
                 secret_safe=secret_safe,
                 loader=self.loader,
             ),
-            warnings=(
-                *self.text_conversion_warnings(),
-                *self.loader_warnings(overwrite=overwrite_on_initial),
-            ),
+            warnings=self.text_conversion_warnings(),
         )
 
     def generate_csv_script(

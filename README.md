@@ -189,7 +189,7 @@ reports that export as malformed instead of merging the tables.
 - **Polars-powered file processing** -- CSV/TSV/GZ dump files processed via Polars for high throughput
 - **`arangoimport` script generation** -- produces executable bash scripts that load documents first, then edges, with configurable connection parameters
 - **Studio batch-script viewer** -- previews the current draft mapping as a secret-safe JSONL or CSV-direct `arangoimport` bundle, or as one focused vertex/edge command, with copy and client-side download; this is an alternative artifact, while Studio **Load** continues to stream directly over HTTP
-- **Opt-in arangox loader** -- `--loader arangox` on `generate-import` and `generate-csv-import` (and `loader` in Studio's preview) writes the same scripts for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs) v0.1.1 instead of `arangoimport`, with no ArangoDB client tools needed
+- **Opt-in arangox loader** -- `--loader arangox` on `generate-import` and `generate-csv-import` (and `loader` in Studio's preview) writes the same scripts for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs) v0.1.4 instead of `arangoimport`, with no ArangoDB client tools needed
 - **Named graph creation** -- generates arangosh JavaScript to create ArangoDB named graph definitions from edge mappings
 - **Structured logging** -- human-readable dev output or JSON for production via structlog
 - **CSV-direct import** -- generate `arangoimport --type csv` scripts that import PG CSV dumps directly with `--translate` for key remapping, `--datatype` for type coercion, and collection prefixes for edge `_from`/`_to` construction; no intermediate JSONL needed
@@ -523,22 +523,26 @@ Both generators can write their script for
 import tool, instead of `arangoimport`: add `--loader arangox`. The script needs no
 ArangoDB client tools, so it also creates the named graph itself (`arangox graph
 create`), where `generate-import` would otherwise write an arangosh file. arangox is
-not on crates.io yet; build the release r2g's scripts are written against:
+not on crates.io yet; build the release r2g's scripts are written against (they stop,
+without touching any data, on an older one):
 
 ```bash
-git clone --branch v0.1.1 https://github.com/arango-solutions-org/arangodb-data-tools-rs
+git clone --branch v0.1.4 https://github.com/arango-solutions-org/arangodb-data-tools-rs
 cd arangodb-data-tools-rs && cargo build --release -p arangodb-tools-cli
 # then put target/release/arangox on your PATH
 ```
 
 What differs from an `arangoimport` script:
 
-- **It does not truncate.** arangox 0.1.1's `--overwrite` truncates the collection
-  before every batch, so a collection larger than one batch would keep only its last
-  batch while the import reports success. The script leaves it out and instead stops
-  before loading if any target collection already holds documents: empty them to load
-  again. (Loading on top would add every CSV-direct edge a second time, since those
-  edges have no key.)
+- **It needs arangox 0.1.4 or later**, and checks before it does anything. Like the
+  `arangoimport` script, it replaces what the target collections hold, and earlier
+  releases lose documents doing that while reporting success.
+- **A table with nothing to load stops the script if its collection still holds
+  documents.** arangox empties a collection just before its first batch, so with no rows
+  (or, for an edge, no foreign key set) the earlier load's documents would stay. Empty
+  that collection yourself, then run the script again.
+- **On the CSV-direct path, relationships that share an edge collection all load.** Only
+  the first import into a collection empties it.
 - **An empty field in a number or boolean column is stored as `null`**, so nullable
   columns of those types are typed too; arangoimport would discard the row. A value the
   type cannot hold fails the load and names the column. Its `boolean` accepts only

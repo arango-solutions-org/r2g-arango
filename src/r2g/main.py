@@ -545,7 +545,7 @@ def generate_import(
         "arangoimport",
         "--loader",
         help="Tool the script calls: arangoimport (default) or arangox "
-        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.1)",
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.4 or later)",
     ),
 ) -> None:
     """Generate an arangoimport shell script (and optional arangosh graph creation script)."""
@@ -566,8 +566,6 @@ def generate_import(
         script_graph = graph_name if loader == "arangox" else None
         gen.generate_script(output, overwrite_on_initial=True, graph_name=script_graph)
         console.print(f"[green]Wrote import script:[/green] [bold]{output}[/bold]")
-        for warning in gen.loader_warnings(overwrite=True):
-            console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
         if script_graph:
             console.print(f"  [dim]Named graph '{script_graph}' will be created after import[/dim]")
         elif graph_name:
@@ -604,7 +602,7 @@ def generate_csv_import(
         "arangoimport",
         "--loader",
         help="Tool the script calls: arangoimport (default) or arangox "
-        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.1)",
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.4 or later)",
     ),
 ) -> None:
     """Generate an arangoimport script that imports PG CSV dumps directly.
@@ -631,7 +629,7 @@ def generate_csv_import(
         )
         gen.generate_csv_script(output, overwrite_on_initial=True, graph_name=graph_name)
         console.print(f"[green]Wrote CSV import script:[/green] [bold]{output}[/bold]")
-        for warning in (*gen.text_conversion_warnings(), *gen.loader_warnings(overwrite=True)):
+        for warning in gen.text_conversion_warnings():
             console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
         console.print(
             f"  [dim]{len(mapping.collections)} document collections, "

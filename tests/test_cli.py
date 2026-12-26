@@ -431,8 +431,7 @@ class TestGenerateImport:
         assert "arangox --output-format json import" in script.replace(" \\\n    ", " ")
         assert "arangox graph create" in script.replace(" \\\n    ", " ")
         assert not list(tmp_path.glob("*.js"))
-        said = " ".join(plain_output(result).split())
-        assert "Warning: arangox 0.1.1 truncates a collection" in said
+        assert "Warning" not in plain_output(result)
 
     def test_unknown_loader_exits_1(self, config_file, dumps_dir, tmp_path, monkeypatch):
         import structlog
@@ -553,7 +552,7 @@ class TestGenerateCsvImport:
         assert "arangoimport --" not in script
         said = " ".join(plain_output(result).split())
         assert "Warning: arangox converts" in said
-        assert "Warning: arangox 0.1.1 truncates a collection" in said
+        assert "truncates" not in said
 
     def test_refuses_a_masked_column_and_writes_no_script(
         self, schema_file, config_file, dumps_dir, tmp_path, monkeypatch

@@ -1157,7 +1157,8 @@ class TestMappingEndpoints:
         assert command[:4] == ["arangox", "--output-format", "json", "import"]
         assert "@ARANGO_PASSWORD@" not in body["script"]
         assert "arangosh" not in body["graph_script"]
-        assert any("truncates a collection" in w for w in body["warnings"])
+        assert "--overwrite" in command
+        assert not any("truncates" in w for w in body["warnings"])
 
     def test_arangoimport_preview_rejects_an_unknown_loader(
         self, client, tmp_path, catalog_dir
