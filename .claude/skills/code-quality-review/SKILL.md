@@ -33,7 +33,7 @@ reading, found all of them. Clear `__pycache__` before trusting a red or a green
 ## Start from the previous audit
 
 `docs/internal/PLAN-code-quality-remediation.md` is the output of the last audit
-(rewritten 2026-11-22, baseline 4022 unit tests / 87% coverage). Before fanning out:
+(rewritten 2026-11-22; documentation units updated 2026-12-26). Before fanning out:
 
 1. Check each of its **open** items against the current code — fixed, still open, or
    moot — and verify, don't assume.
@@ -45,9 +45,9 @@ reading, found all of them. Clear `__pycache__` before trusting a red or a green
 ## Method
 
 Fan out one subagent per dimension in parallel, then verify their headline claims
-yourself before any of it reaches the user. r2g is ~34k lines of Python under
+yourself before any of it reaches the user. r2g is ~46k lines of Python under
 `src/r2g`, a large single-file Studio front end (`src/r2g/ui/static/index.html`), ~7k
-lines of Markdown under `docs/`, and a 1,280-line (259k-character) PRD; serial review in the main thread
+lines of Markdown under `docs/`, and a 1,300-line (336k-character) PRD; serial review in the main thread
 does not fit.
 
 Give each agent the repo context below, and tell it explicitly: rank by consequence,
@@ -101,9 +101,10 @@ Docs-vs-code drift: a documented CLI command, option, env var, path, port, defau
 count that no longer matches the source. `README.md` and `docs/README.md` matter most,
 because users follow them literally; then `CHANGELOG.md` (every entry must describe code
 that exists), `examples/*/README.md`, and the `docs/internal/` plans, whose status lines
-go stale fastest. Unlike contextual-data-fabric, **r2g has almost no automated docs
-checks yet** (`TestPlanCitations` in `tests/test_forge.py` is the only one), so most
-findings here should end as tests — see "Prefer a test over a finding".
+go stale fastest. `tests/test_docs_consistency.py` and
+`tests/test_prd_shape.py` already hold the commands, options, variables, extras, paths,
+links and table shapes, so look for what they cannot see: whether a described behaviour is
+true. Run the documented steps. A finding a test could catch should end as one — see "Prefer a test over a finding".
 
 ### 5. Duplicate content across documents
 Docs repeating *each other*, which produces dimension-4 drift a month later. The unit is
@@ -122,7 +123,7 @@ reconciles it against the code, so do not re-run that here.
   reading the file end to end? Requirements should be atomic and citable by their
   marker (`P13.3`, `P5c.1.4`, …), because the code and the drift ledger cite them that
   way. A requirement that is really three cannot be closed independently, so it never is.
-- **Bloat.** At ~1,280 lines (and 259k characters, so lines are long) the PRD is past the 1,000-line ceiling contextual-data-fabric
+- **Bloat.** At ~1,300 lines (and 336k characters, so lines are long) the PRD is past the 1,000-line ceiling contextual-data-fabric
   holds its own documents to, so length here is a real signal, not just density. Look
   for status narrative and dated history that belongs in `CHANGELOG.md` or a plan,
   implementation detail (file paths, line numbers) that has grown into requirement text,
@@ -139,12 +140,10 @@ be checked mechanically should become an assertion that fails in CI for everyone
 than a paragraph someone has to rediscover. Candidates r2g does not have yet, each worth
 checking on the first run:
 
-- every PRD marker cited in `src/` resolves to a requirement in `docs/PRD.md`;
-- every `r2g …` command and option named in `README.md` / `docs/` exists in the CLI;
-- every env var a document names is read somewhere in `src/` (and the reverse);
+- every env var a document names is read somewhere in `src/` (the reverse is tested);
 - key and secret files (`*.p8`, `*.pem`, `*.key`) are gitignored — Snowflake key-pair
   auth now tells users to create one, and only `.env` is ignored today;
-- version and dependency-band facts quoted in docs match `pyproject.toml`.
+- version facts quoted in docs match `pyproject.toml` (RSA's range is tested).
 
 When you write one, **verify it fails without its fix** — a guard nobody has watched
 fail is not yet a guard. Reserve prose findings for what no assertion can catch: drifted
