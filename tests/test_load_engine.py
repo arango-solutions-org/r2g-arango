@@ -80,7 +80,7 @@ class TestLoadEndpoint:
     def test_load_no_snapshot_returns_conflict(self, client, catalog_dir):
         mgr = CatalogManager(catalog_dir)
         mgr.add_source("src", "postgresql", "postgresql://localhost/db")
-        mgr.create_project("proj", "src", "/fake/path.yaml")
+        mgr.create_project("proj", "src", "/fake/path.yaml", arango_database="graphdb")
         resp = client.post("/api/projects/proj/load", json={})
         assert resp.status_code == 409
 
@@ -135,7 +135,7 @@ class TestLoadEndpoint:
         mgr = CatalogManager(catalog_dir)
         mgr.add_source("src2", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("src2", schema)
-        mgr.create_project("proj_bad", "src2", bad_path)
+        mgr.create_project("proj_bad", "src2", bad_path, arango_database="graphdb")
 
         app = create_app(catalog_dir=catalog_dir)
         client = TestClient(app)
@@ -291,7 +291,7 @@ class TestAutoMapEndpoint:
         mgr.add_source("src", "postgresql", "postgresql://localhost/db")
         mapping_path = str(tmp_path / "m.yaml")
         ConfigManager.save_config(MappingConfig(), mapping_path)
-        mgr.create_project("proj", "src", mapping_path)
+        mgr.create_project("proj", "src", mapping_path, arango_database="graphdb")
         resp = client.post("/api/projects/proj/auto-map")
         assert resp.status_code == 409
 
@@ -314,8 +314,8 @@ class TestTargetEndpoints:
         assert data["endpoint"] == "http://localhost:8529"
 
     def test_add_target_duplicate(self, client):
-        client.post("/api/targets", json={"name": "dup", "endpoint": "http://localhost:8529"})
-        resp = client.post("/api/targets", json={"name": "dup", "endpoint": "http://localhost:8529"})
+        client.post("/api/targets", json={"name": "dup", "database": "graphdb"})
+        resp = client.post("/api/targets", json={"name": "dup", "database": "graphdb"})
         assert resp.status_code == 409
 
     def test_remove_target_not_found(self, client):
@@ -323,7 +323,7 @@ class TestTargetEndpoints:
         assert resp.status_code == 404
 
     def test_remove_target(self, client):
-        client.post("/api/targets", json={"name": "to_delete", "endpoint": "http://localhost:8529"})
+        client.post("/api/targets", json={"name": "to_delete", "database": "graphdb"})
         resp = client.delete("/api/targets/to_delete")
         assert resp.status_code == 200
 

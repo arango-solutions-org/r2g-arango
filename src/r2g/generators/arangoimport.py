@@ -11,7 +11,7 @@ from typing import Literal
 from r2g.config import _base_pg_type_name, edge_end_collection, pg_type_to_json_type
 from r2g.connectors.base import table_output_file
 from r2g.log import get_logger
-from r2g.security import one_line, redact_connection_string, without_userinfo
+from r2g.security import one_line, redact_connection_string, require_database, without_userinfo
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 logger = get_logger(__name__)
@@ -726,7 +726,7 @@ class ArangoImportGenerator:
         self,
         config: MappingConfig,
         endpoint: str = "http://localhost:8529",
-        database: str = "_system",
+        database: str | None = None,
         username: str = "root",
         password: str = "",
         data_dir: str = "./output",
@@ -740,7 +740,7 @@ class ArangoImportGenerator:
         _check_loader(loader)
         self.config = config
         self.endpoint = endpoint
-        self.database = database
+        self.database = require_database(database)
         self.username = username
         self.password = password
         self.data_dir = data_dir
@@ -1150,7 +1150,7 @@ class CsvImportGenerator:
         config: MappingConfig,
         schema: Schema,
         endpoint: str = "http://localhost:8529",
-        database: str = "_system",
+        database: str | None = None,
         username: str = "root",
         password: str = "",
         data_dir: str = "./dumps",
@@ -1166,7 +1166,7 @@ class CsvImportGenerator:
         self.config = config
         self.schema = schema
         self.endpoint = endpoint
-        self.database = database
+        self.database = require_database(database)
         self.username = username
         self.password = password
         self.data_dir = data_dir

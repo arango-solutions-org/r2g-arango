@@ -167,7 +167,7 @@ def project(catalog_dir, tmp_path):
     mapping_path = tmp_path / "mapping.yaml"
     ConfigManager.save_config(ConfigManager.generate_default_config(snap.schema_data),
                               str(mapping_path))
-    mgr.create_project("proj", "shop", str(mapping_path))
+    mgr.create_project("proj", "shop", str(mapping_path), arango_database="graphdb")
     return "proj"
 
 

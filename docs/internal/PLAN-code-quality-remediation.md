@@ -175,10 +175,8 @@ Each landed with tests that fail without its fix, after six independent reviews.
 16. `generate-import --on-duplicate` defaults to `ignore` (`main.py:457`); the library,
     `generate-csv-import`, `stream`, `selective-reload` and the Studio default to
     `replace`. Align, or document why.
-17. The CLI and the MCP server require a database name (2026-12-26; they defaulted to
-    `_system`). Still defaulting to it: the Studio API's project and target requests
-    (`ui/server.py`: `ProjectCreateRequest`, `TargetCreateRequest`), whose loads the Studio
-    refuses, and the library (`CatalogManager`, `ArangoWriter`, the script generators).
+17. Nothing defaults the database to `_system` any more (2026-12-26): the CLI, the MCP
+    server, the Studio API, the library and the Forge's loader scripts require a name.
     Undecided: whether the CLI and MCP refuse `_system` when it is named, as the Studio does.
 18. Repository URLs name `arango-solutions-org/r2g-arango` — done in 0.20.0 (#196); the
     issue templates and marketing pages followed on 2026-12-26.

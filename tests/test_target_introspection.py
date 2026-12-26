@@ -114,7 +114,7 @@ class TestArangoIntrospector:
             MockClient.return_value = mock_client
             mock_client.db.return_value = mock_db
 
-            intro = ArangoIntrospector()
+            intro = ArangoIntrospector(database="graphdb")
             result = intro.introspect()
 
         assert result["document_collections"] == []
@@ -133,7 +133,7 @@ class TestArangoIntrospector:
             MockClient.return_value = mock_client
             mock_client.db.return_value = mock_db
 
-            intro = ArangoIntrospector()
+            intro = ArangoIntrospector(database="graphdb")
             result = intro.introspect()
 
         assert result["document_collections"] == []
@@ -175,7 +175,7 @@ class TestArangoIntrospector:
             MockClient.return_value = mock_client
             mock_client.db.return_value = mock_db
 
-            result = ArangoIntrospector().introspect()
+            result = ArangoIntrospector(database="graphdb").introspect()
 
         assert len(result["graphs"]) == 2
         graph_names = {g["name"] for g in result["graphs"]}

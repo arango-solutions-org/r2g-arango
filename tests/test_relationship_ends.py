@@ -274,7 +274,7 @@ class TestEveryReaderUsesTheNamedCollection:
         from r2g.generators.arangoimport import ArangoImportGenerator, _graph_relations
 
         config = _config(order, to_target_collection=named)
-        (spec,) = ArangoImportGenerator(config).build_edge_specs()
+        (spec,) = ArangoImportGenerator(config, database="graphdb").build_edge_specs()
         assert (spec.from_collection, spec.to_collection) == ("orders", named)
         assert _graph_relations(config) == [
             f'  graph._relation("placed_by", ["orders"], ["{named}"])']

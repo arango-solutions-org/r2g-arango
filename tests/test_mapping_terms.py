@@ -150,7 +150,7 @@ def catalog_dir(tmp_path: Path) -> Path:
     catalog = CatalogManager(tmp_path)
     catalog.add_source("src", "csv", str(tmp_path))
     (tmp_path / "library-catalog.yaml").write_text(yaml.safe_dump(mapping()))
-    catalog.create_project("library-catalog", "src", str(tmp_path / "library-catalog.yaml"))
+    catalog.create_project("library-catalog", "src", str(tmp_path / "library-catalog.yaml"), arango_database="graphdb")
     return tmp_path
 
 

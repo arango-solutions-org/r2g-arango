@@ -217,7 +217,7 @@ def shop(tmp_path, monkeypatch) -> CatalogManager:
     catalog.create_snapshot("src", _shop_schema())
     mapping = tmp_path / "catalog" / "projects" / "shop" / "mapping.yaml"
     ConfigManager.save_config(_shop_mapping(), mapping)
-    catalog.create_project("shop", "src", str(mapping))
+    catalog.create_project("shop", "src", str(mapping), arango_database="graphdb")
     return catalog
 
 
@@ -330,7 +330,7 @@ def test_each_decrypted_field_counts_as_encrypted(shop, section, name, field, va
     doc = json.loads(path.read_text(encoding="utf-8"))
     doc["sources"]["src"]["connection_string"] = "postgresql://plain/shop"
     when = "2026-01-01T00:00:00+00:00"
-    doc[section][name] = {"name": name, "endpoint": "http://db", "created_at": when,
+    doc[section][name] = {"name": name, "endpoint": "http://db", "database": "g", "created_at": when,
                           "updated_at": when, field: value}
     path.write_text(json.dumps(doc), encoding="utf-8")
     (shop.dir / SECRET_FILENAME).unlink()
@@ -522,7 +522,7 @@ def test_a_symlinked_project_directory_is_refused(shop, tmp_path):
 def test_two_projects_on_one_directory_are_refused(shop):
     other = shop.dir / "projects" / "shop2"
     other.symlink_to(shop.dir / "projects" / "shop")
-    shop.create_project("shop2", "src", str(_mapping_path(shop)))
+    shop.create_project("shop2", "src", str(_mapping_path(shop)), arango_database="graphdb")
     with pytest.raises(ProjectExportError, match="share one directory"):
         prepare_export_directory(resolve_project_export("shop"))
 
@@ -1352,7 +1352,7 @@ def test_a_corrupted_artifact_path_reads_as_malformed(tmp_path, directory):
 
 def test_a_name_too_long_for_the_filesystem_is_malformed_through_the_api(shop, api):
     name = "a" * 5000
-    shop.create_project(name, "src", str(_mapping_path(shop)))
+    shop.create_project(name, "src", str(_mapping_path(shop)), arango_database="graphdb")
     response = api.get(f"/api/projects/{name}/exports")
     assert response.status_code == 200
     body = response.json()

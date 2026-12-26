@@ -141,9 +141,8 @@ def test_asa_baseline_reproduces_the_ontology(loaded_federation, entity_strategy
     record_property(f"forge_arango_patterns_{entity_strategy}", sorted(patterns))
 
 #: A second ontology sharing no entity or relationship with the first. The
-#: graph name is a fixed constant and ARANGO_DB defaults to _system, so two
-#: ontologies loaded on one machine land on the same graph — which is the whole
-#: hazard the idempotence fix addresses.
+#: graph name is a fixed constant, so two ontologies loaded into one database
+#: land on the same graph — which is the whole hazard the idempotence fix addresses.
 _SECOND_CONCEPTUAL = {
     "entities": [
         {"name": "Vendor", "properties": [{"name": "vendorName", "type": "string"}]},

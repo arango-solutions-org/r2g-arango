@@ -376,7 +376,7 @@ class TestTheReadStaysAsItWas:
         other = tmp_path / "other.yaml"
         ConfigManager.save_config(exports._shop_mapping(
             collections=_collections(users={"term": "https://ex.org/other#Secret"})), other)
-        shop.create_project("other", "src", str(other))
+        shop.create_project("other", "src", str(other), arango_database="graphdb")
         exports._export_both()
         terms = {r["studio_term"] for r in _parity(api)["rows"]}
         assert "https://ex.org/other#Secret" not in terms

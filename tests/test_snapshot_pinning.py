@@ -44,7 +44,7 @@ def _old_catalog(tmp_path: Path) -> tuple[Path, str, str]:
     mgr.add_source("crm", "csv", str(tmp_path))
     a = mgr.create_snapshot("crm", _schema("customers"))
     (tmp_path / "m.yaml").write_text("collections: {}\nedges: []\n")
-    mgr.create_project("p", "crm", str(tmp_path / "m.yaml"))
+    mgr.create_project("p", "crm", str(tmp_path / "m.yaml"), arango_database="graphdb")
     b = mgr.create_snapshot("crm", _schema("customers", "orders"))
     path = tmp_path / "catalog.json"
     raw = json.loads(path.read_text())
@@ -71,7 +71,7 @@ def test_a_new_catalog_needs_no_migration(tmp_path):
     mgr.add_source("crm", "csv", str(tmp_path))
     a = mgr.create_snapshot("crm", _schema("customers"))
     (tmp_path / "m.yaml").write_text("collections: {}\nedges: []\n")
-    mgr.create_project("p", "crm", str(tmp_path / "m.yaml"))
+    mgr.create_project("p", "crm", str(tmp_path / "m.yaml"), arango_database="graphdb")
     mgr.create_snapshot("crm", _schema("customers", "orders"))
     assert json.loads((tmp_path / "catalog.json").read_text())["snapshot_pins"] == SNAPSHOT_PINS
     assert CatalogManager(tmp_path).get_project("p").schema_snapshot_id == a.id

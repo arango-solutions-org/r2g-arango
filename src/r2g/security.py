@@ -554,6 +554,17 @@ def refuse_masked(**values: Any) -> None:
             )
 
 
+def require_database(name: str | None) -> str:
+    """The ArangoDB database to use, which the caller must name. The default used to be
+    ``_system``, where ArangoDB keeps its own accounts and settings (PRD §5)."""
+    if name is None or not name.strip():
+        raise ValueError(
+            "Name the ArangoDB database to use; there is no default. "
+            "Use a dedicated one, not _system"
+        )
+    return name
+
+
 def refuse_broker_credentials(brokers: str) -> None:
     """Refuse a broker list with ``user:pass@`` in it. Kafka takes none there, and its C
     client prints the list to stderr, where r2g cannot mask it."""
