@@ -5,9 +5,10 @@
 > that audit left open are carried below with their current state.
 > Baseline: **4022 passed, 2 skipped, 18 xfailed; 87% line coverage** on the unit suite
 > (`pytest -m "not integration" --cov=r2g`), 181 integration tests deselected.
-> **Updated 2026-11-30, after 0.12.0:** units 1–7 are done; the security work's
-> follow-ups are units 21–24 (21, 23 and 24 are done). `file:line` references
-> elsewhere are as of `b1f2a56`.
+> **Updated 2026-12-26, after 0.23.0 (documentation audit; the code units were re-checked,
+> not re-audited):** units 1–7, 9, 10, 18, 21, 23 and 24 are done; 8, 11, 12, 13 and 15 are
+> partly done; 14, 16, 17, 19, 20, 22 and 25 are open. `file:line` references are as of
+> `b1f2a56`, except in text dated later.
 
 ## How to read this plan
 
@@ -31,10 +32,10 @@ exist.
 | Python `_resolve_target` vs JS `_resolveProjectTarget` | The two agree. Retired as a duplication item; the Python copy moves to `CatalogManager` in unit 14 for a different reason. |
 | Coverage: `main.py` 46%, `postgres.py` 51%, `mcp_server.py` 59%, `selective_reload.py` 67%, `ui/server.py` 73%, `dump_reader.py` 76%, `node_transformer.py` 77%, `pipeline.py` 78% | Now 69%, 69%, 74%, 67%, 84%, 90%, 79%, 80%; total 87%. No coverage-only unit (see §5). |
 | PRD Phase 5g "Planned"; P5c.1.5 "Not started"; P5c.2.5 preview deferred; `r2g[…]` package name | Fixed. |
-| README test count | Still stale, at a new number ("over 1,000"; actual 4042 unit + 181 integration) → unit 9. |
-| README CLI table stops at `stream`; quick start omits `--source` | Fixed. Residual gaps → unit 9. |
-| README tree lists deleted `transformers/converter.py`; diagram and prerequisites PostgreSQL-only | Still open → unit 9. |
-| CDC section missing `--temporal` / `--ttl-seconds` / `--smart-field` | Mostly fixed; the CDC examples still omit the last two → unit 9. |
+| README test count | Fixed in unit 9: the README no longer quotes a count. |
+| README CLI table stops at `stream`; quick start omits `--source` | Fixed; unit 9's test holds it. |
+| README tree lists deleted `transformers/converter.py`; diagram and prerequisites PostgreSQL-only | Fixed in unit 9. |
+| CDC section missing `--temporal` / `--ttl-seconds` / `--smart-field` | Mostly fixed; the CDC examples still omit the last two. |
 | `PLAN-mapping-ui-catalog-reingest.md` stale | Retired: it carries an ARCHIVED banner. |
 
 ---
@@ -95,8 +96,7 @@ Each landed with tests that fail without its fix, after six independent reviews.
    separator, so a non-default separator gave bulk CSV loads keys that streaming and
    CDC never produce.
 8. **Small surface fixes, one PR each:**
-   - Studio table preview does not expand `$VAR` connection strings (`ui/server.py:1013`);
-     MCP does (`mcp_server.py:635`). Expand inside `preview_table_rows`. *Test.*
+   - Studio table preview does not expand `$VAR` connection strings — done in 0.22.0.
    - `transform-all` / `transform-nodes` / `transform-edges` ignore `graph_layout: lpg`
      (`main.py:271,395,415,827`) and write property-graph keys an LPG load would not;
      refuse LPG there, as `generators/arangoimport.py` does. *Test.*
@@ -106,80 +106,55 @@ Each landed with tests that fail without its fix, after six independent reviews.
    - `LoadRequest` (`ui/server.py:2383-2384`) has no bounds on `workers` / `batch_size`;
      only the browser enforces 1–16 and ≥100. *Test.*
    - `FastAPI(version="0.1.0")` (`ui/server.py:232`) → `r2g.__version__`. *Test.*
-   - `.env.example:6-12` placeholders, once copied to `.env`, override the
-     integration conftest's compose defaults and silently skip the integration suite.
-     *Test* (each uncommented key conftest reads equals conftest's default).
-   - Resolved: one `$NAME` resolver, `security.resolve_env_ref` (`security.py:218`),
-     now reads every catalog token and API key in the CLI (`main.py:3913,4597`), the
-     Studio (`ui/server.py:2260,2862`) and the MCP server (`mcp_server.py:257`). It
-     reads a whole-string `$NAME` only, not `${NAME}` or a reference inside a longer
-     value, on purpose: a key or token is one secret, and inline expansion as
-     `expand_env_vars` does would let it pull other environment variables in.
+   - `.env.example`'s placeholders, once copied to `.env`, override the integration
+     conftest's compose defaults and skip the integration suite. The file now says so and
+     lists the compose values; there is no test.
+   - Resolved, then split in 0.22.0: an LLM key is read by `security.resolve_env_ref`, a
+     catalog token by `env_refs.resolve_token`, which reads `$NAME` or `${NAME}` only if
+     `R2G_ENV_REFS` lists it.
    - `update_source` does not normalise the source type (`catalog.py:543`) and
      `cdc-start` refuses a stored `postgres` alias (`main.py:2253`) → `is_postgresql()`.
      *Test.* Low.
 
 ### C. Documentation and PRD guards (each lands with the fixes its test demands)
 
-9. **`tests/test_docs_consistency.py`**, with the doc fixes that make it pass:
-   - every fenced `r2g …` command in `README.md`, `docs/`, `examples/` parses against
-     the CLI — fails today on `docs/BIGQUERY-TESTING.md:168-170,187-188`
-     (`add-source`, `introspect`, `map` do not exist);
-   - every option named in the README CLI tables exists on its command — fails on
-     `--allow-sensitive` (`README.md:578`) and `--verbose` as a per-command option
-     (`README.md:614`; it is `r2g -v <command>`);
-   - env vars read in `src/` are a subset of those documented in `README.md` ∪
-     `.env.example` — fails on `CONTROL_PLANE_HOME`, `OPENAI_BASE_URL`, `R2G_TENANT`,
-     `CONTROL_PLANE_URL`;
-   - the README extras table equals `[project.optional-dependencies]` — fails on `llm`,
-     `ontology`;
-   - no status banner quotes an RSA band other than `pyproject.toml`'s — fails on
-     `DESIGN-rsa-compat-layer.md:3`, `NOTE-denorm-engine-location.md:3`, and this
-     skill's own `SKILL.md`;
-   - every path in the README project tree exists — fails on `converter.py`.
-   Prose fixes in the same PR: README roadmap (`:814-826`, contradicts `:787`), test
-   counts (`:800`), PostgreSQL-only diagram and prerequisites, "ArangoDB tested with
-   3.11+" (CI and compose run 3.12), `r2g ui` "opens" the page (it starts the server),
-   CDC examples, `CONTRIBUTING.md:67-71` missing ClickHouse, internal plan status
-   banners (`PLAN-denormalization-analysis.md:3`, `PLAN-external-data-catalogs.md:3`,
-   `PLAN-rsa-dependency-reversal.md:3`).
-10. **`tests/test_prd_shape.py`**, with the one PRD edit it demands (the commit subject
-    names it): markers unique; no table row after a blank line — fails today, lines
-    1119 and 1123 split the Phase 13 table so P13.9–P13.13 render as text (the same
-    defect the 0.4.x review found); consistent column counts; every marker cited in
-    the repo resolves; every PRD `file:line` passes `check_evidence.py`. The last three
-    pass today (0 dangling of 54 cited markers; 154 of 154 citations verify) and guard
-    against regression.
-11. **The README's sensitive-data claim** (`README.md:578`) says above-threshold fields
-    are excluded at load unless `--allow-sensitive`. Only the Studio load does that by
-    default; `cdc-start`/`kafka-start` do it with `--govern` (default off); `r2g stream`
-    never does. **Judgment:** add the gate to `stream`, or reword the README per path.
-    Open drift gap P9.5 already tracks the code side.
+9. **`tests/test_docs_consistency.py`** — done 2026-12-26. It checks, against what defines
+   them: every fenced `r2g` command in the guides; the README's command tables (every
+   command listed, every option real); the environment variables the code reads; the
+   extras table; the project tree; quoted RSA versions; and links between documents. The
+   internal plans' banners that quoted an RSA band no longer do; no test reads them.
+10. **`tests/test_prd_shape.py`** — done 2026-12-26, with the PRD formatting it demanded:
+    five blank lines split the Phase 13 and history tables, and P8.9's status had no
+    column. It checks headers, cell counts, unique markers, that markers cited in `src/`
+    and `tests/` resolve, and that cited lines exist. Whether a cited line still holds what
+    the row says stays with `check_evidence.py`, in `/prd-sync`.
+11. **The sensitivity gate on every load path.** The README now says, path by path, which
+    loads leave sensitive fields out. The code side is open as drift gap P9.5: `stream`,
+    `selective-reload` and the MCP server's `start_load` have no gate, and `cdc-start` and
+    `kafka-start` gate only with `--govern`.
 
 ### D. Hardening (one PR)
 
 12. Hardening batch, *test* where noted: DLQ files and the catalog directory created
     0700/0600 (`dlq.py:23,40`, `catalog.py:306`, `governed.keep_version`) *test*;
     `openProjectDatabase` (`index.html:2487-2491`) accepts only `http(s):` *test*;
-    `scrub_dsn_credentials` misses `://:secret@`, `?password=` and passwords containing
-    `@` *test*; MCP `validate_mapping` / `diff_mappings` / `create_project` read any
+    MCP `validate_mapping` / `diff_mappings` / `create_project` read any
     path and echo content in validation errors — jail them like `_jailed_save_path`
     *test*; gitignore `*.p8`, `*.pem`, `*.key`, `secret.key`, `catalog.json` *test*;
     constant-time bearer comparison (`ui/server.py:279`); CI `permissions:` block and
     SHA-pinned actions; delete or bind-parameterise the uncalled
-    `temporal/queries.py:43-47`.
+    `temporal/queries.py:43-47`. (The `scrub_dsn_credentials` gaps listed here were closed
+    in 0.22.0.)
 
 ### E. Consolidations that need design (ordered after the PRs that touch the same code)
 
-13. **One `_key` rule for bulk, streaming and CDC.** The rule is written three times
-    (`node_transformer.py:180`, `edge_transformer.py:114`, `delta_transformer.py:190`)
-    and the copies agree, but their inputs differ: bulk receives psycopg's typed values,
+13. **One `_key` rule for bulk, streaming and CDC.** The rule is now written once
+    (`keys.row_key`, #108, 0.12.0), but its inputs still differ: bulk receives psycopg's typed values,
     CDC the decoder's text. For a numeric + `timestamptz` primary key the same row gets
     `1.50_2020-01-01%2000:00:00+00:00` from bulk and `1.5_2020-01-01%2000:00:00+00`
     from CDC (executed with each path's input types; not yet against a live
     replication slot), so a CDC delete misses and an update duplicates. Canonicalise
-    on the CDC side so existing graphs keep their keys. *Test.* PR #108 (merged) changed
-    the same rule for keyless tables, so this builds on it.
+    on the CDC side so existing graphs keep their keys. *Test.*
 14. **MCP `start_load` shares the Studio's load orchestration.** `mcp_server.py:676-741`
     ignores the project's linked target and credentials, and skips `validate_config`,
     the sensitivity gate and the DLQ, all of which the Studio load applies
@@ -192,7 +167,7 @@ Each landed with tests that fail without its fix, after six independent reviews.
     `authenticator=externalbrowser` without a password and validates `include_views`;
     RSA accepts the first and ignores the second. `suggest-keys` uses RSA's, snapshot /
     stream / cdc-start use r2g's, so an SSO source passes one and fails the other.
-    RSA's `_safe_connection_error` also lacks r2g's URL scrubbing. **RSA work first**,
+    (RSA's `_safe_connection_error` scrubs URLs since RSA 0.16.) **RSA work first**,
     then r2g imports it. *Test* (differential, both parsers on the same URLs) until then.
 
 ### F. Judgment calls (no unit until decided)
@@ -202,14 +177,13 @@ Each landed with tests that fail without its fix, after six independent reviews.
     `replace`. Align, or document why.
 17. Every surface defaults the database to `_system`, which the Studio refuses to load
     into (`ui/server.py:1668,2577`); the CLI and MCP write there without complaint.
-18. Repository URLs name `ArthurKeen/r2g-arango` (CHANGELOG ×18, README badge,
-    `pyproject.toml [project.urls]`) while PRs live on `arango-solutions-org`. The
-    ArthurKeen repo is the PyPI publisher, so this may be deliberate; decide, then
-    guard with a test.
+18. Repository URLs name `arango-solutions-org/r2g-arango` — done in 0.20.0 (#196); the
+    issue templates and marketing pages followed on 2026-12-26.
 19. `CHANGELOG.md:81` says 0.11.1 needs Polars ≥1.41.1; `pyproject.toml:55` allows
     `polars>=1.0.0`. Raise the floor (a dependency move) or reword.
-20. **PRD restructuring**, after the open PRs that edit PRD rows (#104, #106) merge, or
-    each of them conflicts (#105 and #108 have merged):
+20. **PRD restructuring.** The 2026-12-26 audit re-checked the stale prose below and
+    proposed a patch for each item through `/prd-sync`; they await a decision. Line
+    numbers and sizes are from 2026-11-22; the file is now 1,302 lines and 336k characters:
     - stale status prose, proposed via `/prd-sync` as `OUTDATED-PRD` patches, not
       edited directly: header Version 0.1.0 and Status cell (`:8,10`), roadmap overview
       stopping at Phase 6 (`:86`), §6 "P6.7, planned" against row P6.7 Done
@@ -252,6 +226,16 @@ Each landed with tests that fail without its fix, after six independent reviews.
     sensitive key.
 
 ---
+
+### H. Found by the 2026-12-26 documentation audit
+
+25. **A join table mapped as an edge collection loads nothing.** The Studio can switch a join
+    table's collection to an edge collection. The loaders write only `document` collections
+    and the mapping's `edges`, and `EdgeTransformer.for_join_table` has no caller, so the
+    table's rows are skipped and `validate-config` calls the mapping valid (run with
+    `transform-all`; `stream` by reading). Load it through `for_join_table`, or refuse the
+    mapping until that exists. Drift gap P5e.3.3. *Test.* **First of the open units: it
+    loses data without an error.**
 
 ## 4. Belongs elsewhere
 

@@ -7,6 +7,10 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
+
 ### Fixed
 
 - **`cdc-start` ignored changes to tables and columns whose names PostgreSQL quotes (PRD P3.1).** With
@@ -20,9 +24,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with NULLs, commas and nested arrays; it still reads the elements as text, since a dump file does not
   say their type. Reload tables with such columns.
 
-### Changed
+### Documentation
 
-- **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
+- **The README and guides match 0.23.0 again.** The CLI reference lists every command, with
+  `r2g bundle`, `source suggest-keys`, `source set-key-overlay`, `shared-keys` and `forge` added; the
+  extras table adds `delta`, `llm` and `ontology`; and the environment variables r2g reads are listed.
+  The BigQuery walkthrough used commands that do not exist. The README said join tables become edges
+  (they load as a collection with an edge per foreign key) and that loads leave sensitive fields out by
+  default; it now says which loads do. `tests/test_docs_consistency.py` and `tests/test_prd_shape.py`
+  check the parts a test can.
 
 ## [0.23.0] — 2026-12-25
 
