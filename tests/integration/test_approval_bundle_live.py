@@ -12,16 +12,17 @@ import shutil
 import sys
 
 import pytest
+from approval_bundle_support import SNOWFLAKE, SOURCE_URL, make_catalog, snowflake
 
 from r2g import bundle_runtime as rt
 from r2g.approval_bundle import BundleError, build_bundle, open_bundle
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.connectors.snowflake import SnowflakeConnector
 from r2g.streaming.pipeline import StreamingPipeline
-from tests.approval_bundle_support import SNOWFLAKE, SOURCE_URL, make_catalog, snowflake
-from tests.integration.conftest import ARANGO_ENDPOINT, ARANGO_PASSWORD, ARANGO_USER, _arango_available
 
-pytestmark = pytest.mark.skipif(not _arango_available(), reason="ArangoDB not available")
+from .conftest import ARANGO_ENDPOINT, ARANGO_PASSWORD, ARANGO_USER, requires_arango
+
+pytestmark = requires_arango
 
 IMAGE = os.getenv("ARANGO_CLIENT_IMAGE", "arangodb:3.12.4")
 APPROVAL = {"approver": "Ada", "approved_at": "2026-12-25T00:00:00+00:00"}

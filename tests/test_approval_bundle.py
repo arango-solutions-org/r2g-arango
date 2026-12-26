@@ -12,6 +12,7 @@ import subprocess
 import zipfile
 
 import pytest
+from approval_bundle_support import SNOWFLAKE, SOURCE_URL, make_catalog, snowflake
 from typer.testing import CliRunner
 
 from r2g import approval_bundle as ab
@@ -20,7 +21,6 @@ from r2g.approval_bundle import BundleError, build_bundle, open_bundle
 from r2g.config import ConfigManager
 from r2g.main import app
 from r2g.types import FieldExpression, SoftDelete
-from tests.approval_bundle_support import SNOWFLAKE, SOURCE_URL, make_catalog, snowflake
 
 
 @pytest.fixture
