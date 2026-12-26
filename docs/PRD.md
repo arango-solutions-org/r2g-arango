@@ -633,7 +633,7 @@ than expecting catalogs to hand over secrets.
 
 ---
 
-### Phase 9: Classification propagation & entitlement-aware loading -- COMPLETE (9a + 9b + 9c)
+### Phase 9: Classification propagation & entitlement-aware loading -- implemented (9a + 9b + 9c), with open gaps in P9.3 and P9.5
 
 > **Built on the Phase 8 catalog backbone.** The moment r2g copies data out of a
 > relational source into ArangoDB it creates a new system of record with *none*
