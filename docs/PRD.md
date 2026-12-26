@@ -5,7 +5,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Product name** | R2G-ETL Pipeline (Relational to Graph -- Extract, Transform, Load) |
-| **Version** | 0.23.0 (alpha) |
+| **Version** | 0.24.0 (alpha) |
 | **Date** | Originally drafted December 2025, consolidated April 2026, last updated December 2026 |
 | **Status** | Phases 1--6, 5b, 5c, 5e, 5f and 5g implemented, with open rows in 5b (P5b.2.2), 5c (P5c.1.4, P5c.1.6, P5c.1.7, P5c.2.1, P5c.2.2, P5c.2.5), 5e (P5e.3.3), 5f (P5f.2.1) and 6 (P6.13, P6.15, P6.19); Phase 8 implemented through 8b; Phase 9 implemented, with open gaps in P9.3 and P9.5; Phases 10 and 11 implemented (Phase 11 advisory); Phase 12 mapping exports shipped; Phase 13 (LPG layout) implemented except temporal mode; Phase 14 (control plane) implemented except P14.17; Phase 5d (ArangoDB-backed catalog) planned; Phase 7 exploratory |
 | **Target users** | Database architects, data engineers, and developers evaluating relational-to-graph migration with ArangoDB |

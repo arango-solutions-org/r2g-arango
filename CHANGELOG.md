@@ -7,6 +7,23 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-26
+
+### Upgrading
+
+Some copies hold wrong or duplicate documents that this release does not repair. After upgrading:
+
+- **Empty and reload** a graph loaded with `transform-all`, or kept current with `cdc-start`, whose keys
+  are of a type listed under "different keys" below.
+- **Reload** tables you capture that have quoted names, array or bit columns, or large values, and
+  tables with array columns loaded with `transform-all`.
+- **Reload** the tables captured in any session whose log shows `cdc_poll_error` with "Row missing key
+  value".
+- **Change** any `collection_type: edge` in a mapping to `document`, then load again. Loads now refuse
+  the setting; before, they left those rows out.
+
+Otherwise, a graph loaded only by `stream` needs no reload.
+
 ### Changed
 
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
@@ -2373,7 +2390,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.0...v0.21.1
