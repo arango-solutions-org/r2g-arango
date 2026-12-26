@@ -135,11 +135,13 @@ def test_quoted_table_and_column_names(source, writer, arango_test_db):
 def test_arrays_and_bits(source, writer, arango_test_db):
     captured, fresh, _ = captured_and_reloaded(source, writer, arango_test_db, """
         CREATE TABLE post (id int PRIMARY KEY, tags text[], nums int[], grid int[], flags bool[],
-                           bits bit(4), vbits varbit);
+                           bits bit(4), vbits varbit,
+                           none int[]);
         INSERT INTO post (id) VALUES (1);
     """, [
         """UPDATE post SET tags = '{a,"b c",NULL,"NULL","x,y","q\\"z",""}', nums = '{1,NULL,2}',
-           grid = '{{1,2},{3,4}}', flags = '{t,f}', bits = B'0101', vbits = B'1' WHERE id = 1""",
+           grid = '{{1,2},{3,4}}', flags = '{t,f}', bits = B'0101', vbits = B'1',
+           none = '{}' WHERE id = 1""",
     ])
     assert captured == fresh
 

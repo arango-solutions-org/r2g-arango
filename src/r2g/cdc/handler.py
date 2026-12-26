@@ -259,30 +259,49 @@ class CDCHandler:
         return (event.operation != ChangeOperation.INSERT
                 and event.table_name in self.transformer.insert_only)
 
-    def handle_event(self, event: ChangeEvent) -> list[ArangoDelta]:
+    def _deltas_for(
+        self, event: ChangeEvent, *, resent: bool = True,
+    ) -> list[ArangoDelta] | None:
+        """The deltas *event* produces, or None when it is not carried.
+
+        The one place an event becomes deltas, whether it arrives alone or in a
+        transaction. A row without its selected identity is counted as failed and logged.
+        So is one without its primary key when the source does not send a change again
+        (``resent=False``): raising would lose everything else it had handed over. A source
+        that does (Delta, Snowflake) gets the error, and holds its position until the row
+        is repaired.
+        """
+        from r2g.keys import UnkeyableRowError
+
+        self.stats.events_received += 1
+        if self.is_not_carried(event):
+            self.stats.insert_only_skipped += 1
+            return None
+        try:
+            if self.skip_noop_updates and self.is_noop_update(event):
+                self.stats.noop_updates_skipped += 1
+                return None
+            return self.transformer.transform(event)
+        except ValueError as exc:
+            # Its document cannot be addressed: a NULL or missing identity column
+            # (UnkeyableRowError, #157) or primary-key column (a plain ValueError).
+            if resent and not isinstance(exc, UnkeyableRowError):
+                raise
+            self.stats.deltas_failed += 1
+            logger.error("cdc_row_not_keyable", table=event.table_name, error=str(exc))
+            return None
+
+    def handle_event(self, event: ChangeEvent, *, resent: bool = True) -> list[ArangoDelta]:
         """Process a single change event end-to-end.
 
         Returns the list of deltas that were produced (whether or not
         they were applied successfully). A no-op update skipped under
-        ``skip_noop_updates``, and an update or delete of an insert-only
-        table, produce none.
+        ``skip_noop_updates``, an update or delete of an insert-only
+        table, and a row that cannot be keyed produce none. ``resent`` is as for
+        :meth:`handle_batch`, which passes False.
         """
-        self.stats.events_received += 1
-        if self.is_not_carried(event):
-            self.stats.insert_only_skipped += 1
-            return []
-        if self.skip_noop_updates and self.is_noop_update(event):
-            self.stats.noop_updates_skipped += 1
-            return []
-        from r2g.keys import UnkeyableRowError
-
-        try:
-            deltas = self.transformer.transform(event)
-        except UnkeyableRowError as exc:
-            # Its document cannot be addressed (#157): a failure, counted and logged,
-            # never a silent no-op, and not a reason to stop the stream.
-            self.stats.deltas_failed += 1
-            logger.error("cdc_row_not_keyable", table=event.table_name, error=str(exc))
+        deltas = self._deltas_for(event, resent=resent)
+        if deltas is None:
             return []
 
         for delta in deltas:
@@ -309,8 +328,21 @@ class CDCHandler:
             self.handle_event(event)
         return self.stats
 
+    def handle_batch(self, events: Iterable[ChangeEvent]) -> None:
+        """Process what one poll returned, a transaction at a time.
+
+        For a source that does not send a change again once it has been read (a
+        PostgreSQL slot, a Kafka topic): one row that cannot be keyed is counted and
+        logged, and the rest of the poll is applied.
+        """
+        for group in self.group_by_transaction(events):
+            if len(group) == 1:
+                self.handle_event(group[0], resent=False)
+            else:
+                self.handle_transaction(group, resent=False)
+
     def handle_transaction(
-        self, events: list[ChangeEvent]
+        self, events: list[ChangeEvent], *, resent: bool = True,
     ) -> TransactionBatch:
         """Process a batch of events belonging to a single transaction.
 
@@ -325,15 +357,7 @@ class CDCHandler:
 
         all_deltas: list[tuple[ArangoDelta, str | None]] = []
         for event in events:
-            self.stats.events_received += 1
-            if self.is_not_carried(event):
-                self.stats.insert_only_skipped += 1
-                continue
-            if self.skip_noop_updates and self.is_noop_update(event):
-                self.stats.noop_updates_skipped += 1
-                continue
-            deltas = self.transformer.transform(event)
-            for d in deltas:
+            for d in self._deltas_for(event, resent=resent) or []:
                 all_deltas.append((d, event.lsn))
 
         for delta, lsn in all_deltas:

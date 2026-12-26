@@ -266,12 +266,7 @@ class PGReplicationListener:
                 try:
                     events = self.poll_once()
                     if events:
-                        groups = self.handler.group_by_transaction(events)
-                        for group in groups:
-                            if len(group) == 1:
-                                self.handler.handle_event(group[0])
-                            else:
-                                self.handler.handle_transaction(group)
+                        self.handler.handle_batch(events)
                         logger.info(
                             "cdc_poll_batch",
                             events=len(events),

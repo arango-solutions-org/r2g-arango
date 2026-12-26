@@ -22,10 +22,12 @@ logger = get_logger(__name__)
 
 #: An identifier as PostgreSQL prints it: quoted, with ``"`` doubled, when it has an
 #: upper-case letter or a character outside ``[a-z0-9_]``, or is a reserved word.
-_IDENT = r'"(?:[^"]|"")*"|[^\s."]+'
+_IDENT = r'(?:"(?:[^"]|"")*"|[^\s.",:]+)'
+_TABLE_RE = re.compile(rf"({_IDENT})\.({_IDENT})")
 
+#: One TRUNCATE can name several tables: ``table public.a, public.b: TRUNCATE: ...``.
 _HEADER_RE = re.compile(
-    rf"^table\s+({_IDENT})\.({_IDENT}):\s+(INSERT|UPDATE|DELETE|TRUNCATE):\s*(.*)",
+    rf"^table\s+({_IDENT}\.{_IDENT}(?:,\s*{_IDENT}\.{_IDENT})*):\s+(INSERT|UPDATE|DELETE|TRUNCATE):\s*(.*)",
     re.DOTALL,
 )
 
@@ -96,12 +98,14 @@ class TestDecodingParser:
             logger.warning("test_decoding_unparseable", data=data[:40])
             return None
 
-        schema, table = _unquote_ident(m[1]), _unquote_ident(m[2])
-        op_str, rest = m[3], m[4]
+        tables = [(_unquote_ident(s), _unquote_ident(t)) for s, t in _TABLE_RE.findall(m[1])]
+        op_str, rest = m[2], m[3]
         if op_str == "TRUNCATE":
-            logger.warning("cdc_truncate_not_carried", table=table,
-                           detail="its documents are still in the graph; reload the table")
+            for _, table in tables:
+                logger.warning("cdc_truncate_not_carried", table=table,
+                               detail="its documents are still in the graph; reload the table")
             return None
+        schema, table = tables[0]
         operation = ChangeOperation(op_str)
 
         if operation == ChangeOperation.INSERT:
