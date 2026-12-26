@@ -547,7 +547,7 @@ def validate_mapping(
     if snap is None:
         return {"error": f"No schema snapshot for source '{source_name}'"}
 
-    from r2g.config import ConfigManager, validate_config
+    from r2g.config import ConfigManager, unloaded_tables, validate_config
 
     try:
         config = ConfigManager.load_config(mapping_config_path)
@@ -555,6 +555,7 @@ def validate_mapping(
         return {
             "valid": len(issues) == 0,
             "issues": issues,
+            "warnings": unloaded_tables(config),
             "collections": len(config.collections),
             "edges": len(config.edges),
         }
