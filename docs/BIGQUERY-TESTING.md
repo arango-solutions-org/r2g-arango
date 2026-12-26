@@ -6,7 +6,7 @@ exercise r2g's relational→graph mapping and FK inference.
 
 > **Read this first — how it connects to r2g.** r2g does **not** have a BigQuery
 > source connector today. Its source types are `postgresql`, `mysql`,
-> `sqlserver`, `snowflake`, `clickhouse`, `csv`, and `kafka` (see `add-source`). So BigQuery is
+> `sqlserver`, `snowflake`, `clickhouse`, `csv`, `kafka` and `delta` (see `r2g source add --help`). So BigQuery is
 > used here as a **source of test data**, not a live source. The flow is:
 >
 > ```
@@ -160,15 +160,19 @@ for t in users orders order_items products distribution_centers; do
 done
 ```
 
-Then register a **`csv`** source in r2g and generate a mapping. Exact commands
-depend on your r2g version — see `r2g --help` / the top-level
-[`README.md`](../README.md); conceptually:
+Then go back up a folder, register a **`csv`** source in r2g and find its foreign keys:
 
 ```bash
-r2g add-source thelook --type csv --path ./thelook   # register the CSV folder
-r2g introspect thelook                               # discover tables/columns
-r2g map thelook                                       # propose the graph mapping
+cd ..
+r2g source add --name thelook --type csv --conn ./thelook   # register the CSV folder
+r2g source snapshot thelook                                 # discover tables/columns
+r2g source infer-fks thelook --sample                       # propose foreign keys
+r2g source infer-fks thelook --sample --accept              # keep them, in a new snapshot
+r2g ui                                                      # serves http://localhost:8501
 ```
+
+In the Studio, create a project from the `thelook` source and run **Auto-map all** to
+propose the graph mapping.
 
 > CSV loses declared keys and types, so r2g's **FK inference** does more of the
 > work here — which is exactly what you're testing. For a stricter test that
@@ -184,8 +188,9 @@ PG_CONN=postgresql://user:password@localhost:5432/thelook
 ```
 
 ```bash
-r2g add-source thelook --type postgresql --conn "$PG_CONN"
-r2g introspect thelook && r2g map thelook
+r2g ingest-schema --output schema.json                      # reads PG_CONN from .env
+r2g generate-config --schema schema.json --output mapping.yaml
+r2g visualize-mapping --schema schema.json --config mapping.yaml --output mapping.html
 ```
 
 This gives r2g the real column types and any declared constraints, so you can
