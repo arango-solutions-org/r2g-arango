@@ -189,7 +189,7 @@ def validate_config_cmd(
     references valid collections and columns, and field lists only name
     columns that exist in the source table.
     """
-    from r2g.config import validate_config
+    from r2g.config import unloaded_tables, validate_config
 
     try:
         schema = Schema.load_from_file(schema_file)
@@ -206,6 +206,8 @@ def validate_config_cmd(
             f"[green]Config valid![/green] "
             f"{n_coll} collections, {n_edge} edges — all references resolve."
         )
+        for warning in unloaded_tables(mapping):
+            console.print(f"[yellow]Exports only; a load refuses it:[/yellow] {warning}")
     except typer.Exit:
         raise
     except Exception as e:
@@ -551,8 +553,12 @@ def generate_import(
     ),
 ) -> None:
     """Generate an arangoimport shell script (and optional arangosh graph creation script)."""
+    from r2g.config import unloaded_tables
+
     try:
         mapping = ConfigManager.load_config(config_path)
+        if left_out := unloaded_tables(mapping):
+            raise ValueError("; ".join(left_out))
         gen = ArangoImportGenerator(
             mapping,
             endpoint,
