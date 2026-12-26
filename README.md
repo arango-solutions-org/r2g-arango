@@ -541,8 +541,6 @@ What differs from an `arangoimport` script:
   documents.** arangox empties a collection just before its first batch, so with no rows
   (or, for an edge, no foreign key set) the earlier load's documents would stay. Empty
   that collection yourself, then run the script again.
-- **On the CSV-direct path, relationships that share an edge collection all load.** Only
-  the first import into a collection empties it.
 - **An empty field in a number or boolean column is stored as `null`**, so nullable
   columns of those types are typed too; arangoimport would discard the row. A value the
   type cannot hold fails the load and names the column. Its `boolean` accepts only

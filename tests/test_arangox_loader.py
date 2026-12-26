@@ -136,6 +136,15 @@ def _shared_edges_config() -> MappingConfig:
     )
 
 
+def _empties(spec) -> bool:
+    """Whether the command overwrites: arangoimport's flag takes a value, arangox's does not."""
+    words = shlex.split(_flat(spec.command))
+    if "--overwrite" not in words:
+        return False
+    after = words[words.index("--overwrite") + 1:]
+    return after[:1] != ["false"]
+
+
 class TestOverwrite:
     @pytest.mark.parametrize("make", ["csv_arangox", "jsonl_arangox"])
     def test_an_initial_load_empties_every_collection(self, make, request):
@@ -152,14 +161,15 @@ class TestOverwrite:
         assert len(runs) == 6
         assert not any("--overwrite" in words for words in runs)
 
+    @pytest.mark.parametrize("loader", ["arangoimport", "arangox"])
     def test_only_the_first_import_into_a_shared_collection_empties_it(
-        self, ecommerce_schema  # noqa: F811
+        self, loader, ecommerce_schema  # noqa: F811
     ):
         """A second --overwrite would delete the edges the first import loaded."""
-        generator = CsvImportGenerator(_shared_edges_config(), ecommerce_schema, loader="arangox")
+        generator = CsvImportGenerator(_shared_edges_config(), ecommerce_schema, loader=loader)
         edges = generator.build_edge_specs(overwrite=True)
         assert [spec.target_collection for spec in edges] == ["links", "links"]
-        assert ["--overwrite" in shlex.split(_flat(spec.command)) for spec in edges] == [True, False]
+        assert [_empties(spec) for spec in edges] == [True, False]
 
     def test_jsonl_empties_a_shared_collection_every_time(self):
         """Both imports load the same file, which holds every row; without the flag the
@@ -170,20 +180,21 @@ class TestOverwrite:
         assert len({spec.command for spec in edges}) == 1
         assert "--overwrite" in shlex.split(edges[0].command)
 
-    def test_two_tables_loading_one_document_collection(self, ecommerce_schema):  # noqa: F811
+    @pytest.mark.parametrize("loader", ["arangoimport", "arangox"])
+    def test_two_tables_loading_one_document_collection(self, loader, ecommerce_schema):  # noqa: F811
         config = MappingConfig(collections={
             t: CollectionMapping(source_table=t, target_collection="parties")
             for t in ("customers", "products")
         })
-        specs = CsvImportGenerator(config, ecommerce_schema, loader="arangox").build_document_specs()
-        assert ["--overwrite" in shlex.split(_flat(spec.command)) for spec in specs] == [True, False]
+        specs = CsvImportGenerator(config, ecommerce_schema, loader=loader).build_document_specs()
+        assert [_empties(spec) for spec in specs] == [True, False]
 
     @pytest.mark.parametrize("make", ["csv_arangox", "jsonl_arangox"])
     def test_the_version_is_checked_before_any_import(self, make, request):
         script = request.getfixturevalue(make).render_script(graph_name="shop")
         assert script.index("\nrequire_arangox\n") < script.index("\nrun_arangox ")
 
-    def test_arangoimport_scripts_are_unchanged(self, ecommerce_config, ecommerce_schema):  # noqa: F811
+    def test_arangoimport_scripts_call_nothing_of_arangox(self, ecommerce_config, ecommerce_schema):  # noqa: F811
         script = CsvImportGenerator(ecommerce_config, ecommerce_schema).render_script()
         assert "arangox" not in script and "check_emptied" not in script
         assert "--overwrite true" in _flat(script)
