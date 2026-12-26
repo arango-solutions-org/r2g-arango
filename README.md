@@ -416,10 +416,10 @@ bundled live demo and role/setup instructions are in
 
 For a governed handoff built from a curated OWL/Turtle physical mapping, follow
 the [curated ontology approval-bundle workflow](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/CURATED-ONTOLOGY-BUNDLES.md).
-It pins one source snapshot and registered ArangoDB target, reconciles the
-ontology before project creation. The secret-free package for IT to inspect
-and approve before extraction or import is designed there but not built yet
-(PRD P6.14).
+It pins one source snapshot and registered ArangoDB target, and reconciles the
+ontology before project creation. `r2g bundle create PROJECT -o package.zip` then
+builds a package without credentials or rows, which IT can inspect and approve
+before anything is extracted or loaded (PRD P6.14).
 
 ### 1. Extract schema from PostgreSQL
 

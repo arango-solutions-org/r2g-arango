@@ -16,6 +16,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
+from r2g.bundle_cli import bundle_app
 from r2g.config import (
     ConfigManager,
     edge_end_collection,
@@ -66,6 +67,7 @@ app.add_typer(entitlements_app, name="entitlements")
 app.add_typer(ontology_app, name="ontology")
 app.add_typer(shared_keys_app, name="shared-keys")
 app.add_typer(forge_app, name="forge")
+app.add_typer(bundle_app, name="bundle")
 console = Console()
 log = get_logger(__name__)
 
