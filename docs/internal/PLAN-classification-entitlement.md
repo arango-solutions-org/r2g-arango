@@ -14,7 +14,8 @@
 > resync-classifications` (now with `diff_classifications` drift reporting). The
 > CDC/temporal path carries the policy onto changed rows via `--govern` on
 > `cdc-start` / `kafka-start`, and a gated OpenMetadata classification e2e test
-> ships (skip-when-unavailable). **Phase 9 is complete.** The only deliberate
+> ships (skip-when-unavailable). **Phase 9 is implemented, with
+> open gaps in P9.3 and P9.5** (see the PRD). The only deliberate
 > non-goal is retroactively re-gating *already-loaded* data on a tier rise — a
 > serving-layer / backfill concern outside r2g's advise-and-emit lane. This is
 > the detailed companion to PRD

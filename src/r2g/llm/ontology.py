@@ -87,13 +87,13 @@ def _apply_collections(
                 f"in the baseline (e.g. a partition child)."
             )
             continue
-        ctype = pc.collection_type if pc.collection_type in ("document", "edge") else "document"
-        if ctype != cm.collection_type:
+        if pc.collection_type == "edge":
+            # No load writes an edge collection's rows (config.unloaded_tables).
             notes.append(
-                f"Set '{pc.source_table}' collection_type -> {ctype}"
+                f"Kept '{pc.source_table}' as documents, though the proposal makes it an edge: "
+                "a load cannot write a table as edges"
                 + (f" ({pc.rationale})" if pc.rationale else "")
             )
-            cm.collection_type = ctype
         if pc.target_collection and pc.target_collection != cm.target_collection:
             notes.append(
                 f"Renamed collection '{pc.source_table}' -> '{pc.target_collection}'"
