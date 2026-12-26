@@ -592,6 +592,47 @@ class TestGuardBehaviour:
         assert result.returncode == 1
         assert "no 'warnings/errors:' summary" in result.stderr
 
+    @pytest.mark.parametrize("name", ["links", "li*nks", "a b"])
+    def test_a_csv_with_no_rows_leaves_the_emptying_to_the_next_import(self, name):
+        """arangoimport empties a collection with its first request, so with no rows it
+        does not; and once one import has, a later one must not do it again."""
+        label = shlex.quote(name)
+        fake = (
+            'fake() { echo "ARGS $*" >&3; '
+            "printf 'created:          %s\\nwarnings/errors:  0\\n' \"$1\"; }"
+        )
+        script = "\n".join([
+            "set -euo pipefail", IMPORT_GUARD, fake, "exec 3>&1",
+            "run_import other strict fake 0 --overwrite true",
+            f"run_import {label} strict fake 0 --overwrite true",
+            f"run_import {label} strict fake 0 --overwrite false",
+            f"run_import {label} strict fake 5 --overwrite false",
+            f"run_import {label} strict fake 7 --overwrite false",
+            "run_import other strict fake 2 --overwrite false",
+        ])
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        seen = [line[5:] for line in result.stdout.splitlines() if line.startswith("ARGS ")]
+        assert seen == [
+            "0 --overwrite true",
+            "0 --overwrite true",
+            "0 --overwrite false --overwrite true",
+            "5 --overwrite false --overwrite true",
+            "7 --overwrite false",
+            "2 --overwrite false --overwrite true",
+        ]
+
+    def test_a_null_only_edge_import_has_emptied_the_collection(self):
+        """The server rejects those rows, so a request was sent."""
+        output = _REJECTED_NULL_FK + "\n" + _summary(0, 1)
+        fake = f"fake() {{ printf '%s\\n' {shlex.quote(output)}; }}"
+        script = "\n".join([
+            "set -euo pipefail", IMPORT_GUARD, fake,
+            "run_import links null-fk-ok fake --overwrite true", 'echo "LEFT $not_emptied"',
+        ])
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        assert "LEFT /\n" in result.stdout, result.stderr
+
     def test_non_zero_exit_fails(self):
         result = _run_guard(_summary(0, 0), status=1)
         assert result.returncode == 1

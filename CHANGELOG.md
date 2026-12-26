@@ -18,7 +18,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On the CSV-direct path, where relationships or tables share a collection, only the first import
   empties it. If a table has nothing to load and its collection still holds documents, the script
   stops, because arangox leaves that collection as it was. The warning `generate-import`, `generate-csv-import` and the Studio
-  preview gave about this is gone. `arangoimport` scripts are unchanged.
+  preview gave about this is gone.
+
+### Fixed
+
+- **CSV-direct `arangoimport` scripts lost rows when several tables or relationships load one
+  collection (PRD P1.7).** Every import passed `--overwrite true`, so each deleted what the one before
+  it had loaded and only the last one's rows remained, while the script reported success. Now only the
+  first import into a collection empties it; if that one has no rows, `arangoimport` empties nothing,
+  so the next import does. Generate `generate-csv-import` scripts for such a mapping again, and reload.
+  JSONL scripts were not affected.
 
 ## [0.22.0] — 2026-12-25
 

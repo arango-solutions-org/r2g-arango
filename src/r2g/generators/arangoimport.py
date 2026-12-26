@@ -81,13 +81,30 @@ def _check_loader(loader: str) -> None:
 #: document import already failed under ``strict``. With an unenforced or
 #: inferred FK, an orphan value of that kind falling beyond the first 20 logged
 #: rejections is counted as a NULL FK: that is this guard's known limit.
+#:
+#: The wrapper also keeps ``--overwrite`` whole for a collection that several
+#: CSVs load. Only the first import into it carries the flag (see
+#: ``_import_overwrites``), but arangoimport empties a collection with its first
+#: request, so a CSV with no rows leaves it as it was (measured on 3.12.12). The
+#: next import would then add to an earlier load's rows, and a CSV-direct edge
+#: has no key, so those would double. ``run_import`` therefore passes the flag
+#: on to the next import into that collection; arangoimport takes the last value
+#: of a repeated option.
 IMPORT_GUARD = r'''
 # arangoimport exits 0 even when it discards rows, so `set -e` cannot catch a
 # partial load. Its printed summary is the reliable signal; check that instead.
 #   run_import <label> strict|null-fk-ok <command...>
+not_emptied="/"
 run_import() {
   local label="$1" policy="$2"; shift 2
-  local output
+  # No collection name holds a "/". If the import meant to empty this one had no
+  # rows, it is not empty yet, so this import does it.
+  case "$not_emptied" in
+    *"/$label/"*)
+      not_emptied="${not_emptied%%"/$label/"*}/${not_emptied#*"/$label/"}"
+      set -- "$@" --overwrite true ;;
+  esac
+  local output created
   if ! output="$("$@" 2>&1)"; then
     printf '%s\n' "$output" >&2
     echo "FAILED: $label (arangoimport returned non-zero)" >&2
@@ -100,6 +117,11 @@ run_import() {
     echo "FAILED: $label (no 'warnings/errors:' summary; cannot confirm every row loaded)" >&2
     exit 1
   fi
+  created="$(printf '%s\n' "$output" | sed -n 's|^created: *\([0-9][0-9]*\).*|\1|p' | tail -1)"
+  case " $* " in
+    *" --overwrite true "*)
+      [ "$errors" -gt 0 ] || [ "${created:-0}" -gt 0 ] || not_emptied="$not_emptied$label/" ;;
+  esac
   [ "$errors" -eq 0 ] && return 0
   # An edge whose foreign key is NULL reaches the server as the bare prefix
   # ("customers/") and is rejected; it has nothing to point to, so skipping it
@@ -241,17 +263,15 @@ def _version_check_lines(loader: str) -> list[str]:
     return [ARANGOX_VERSION_CHECK.strip(), ""] if loader == "arangox" else []
 
 
-def _import_overwrites(loader: str, overwrite: bool, collection: str, emptied: set[str]) -> bool:
+def _import_overwrites(overwrite: bool, collection: str, emptied: set[str]) -> bool:
     """Whether the next CSV-direct import into ``collection`` gets ``--overwrite``.
 
-    Several mappings can load one collection, each from its own table's CSV.
-    Under arangox only the first import into it overwrites: another would delete
-    what the first loaded. ``emptied`` holds the collections already seen, and is
-    updated. JSONL mode has no need of this: its one file per collection holds
-    every mapping's rows, so each import of it may overwrite.
+    Several mappings can load one collection, each from its own table's CSV. Only
+    the first import into it overwrites: another would delete what the first
+    loaded. ``emptied`` holds the collections already seen, and is updated. JSONL
+    mode has no need of this: its one file per collection holds every mapping's
+    rows, so each import of it may overwrite.
     """
-    if loader != "arangox":
-        return overwrite
     first = collection not in emptied
     emptied.add(collection)
     return overwrite and first
@@ -1491,7 +1511,7 @@ class CsvImportGenerator:
                         mapping.target_collection,
                         field_mappings=mapping.field_mappings,
                         overwrite=_import_overwrites(
-                            self.loader, overwrite, mapping.target_collection, emptied
+                            overwrite, mapping.target_collection, emptied
                         ),
                     ),
                 )
@@ -1530,7 +1550,7 @@ class CsvImportGenerator:
                         to_collection=to_collection,
                         from_fields=edge.from_fields,
                         overwrite=_import_overwrites(
-                            self.loader, overwrite, edge.edge_collection, emptied
+                            overwrite, edge.edge_collection, emptied
                         ),
                     ),
                 )
