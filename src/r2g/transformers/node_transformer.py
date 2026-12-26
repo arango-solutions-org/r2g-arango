@@ -174,7 +174,9 @@ class NodeTransformer:
         if json_type == "array":
             if isinstance(value, str):
                 try:
-                    return json.loads(value)
+                    parsed = json.loads(value)
+                    # ``{}`` is PostgreSQL's empty array, and the only one that is also JSON.
+                    return [] if parsed == {} else parsed
                 except json.JSONDecodeError:
                     pass
                 items = parse_pg_array(value)

@@ -28,7 +28,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cdc-start` stored wrong values for array and bit columns (PRD P3.1).** An array became text such as
   `]:'{a,b}'`, and a bit string kept its `B'…'`. Arrays now keep their elements' types, NULLs, commas and
   nesting, as `stream` loads them. `wal2json` lost element types too. `transform-all` had the same fault
-  with NULLs, commas and nested arrays; it still reads the elements as text, since a dump file does not
+  with NULLs, commas and nested arrays, and stored an empty array as an empty object; it still reads the elements as text, since a dump file does not
   say their type. Reload tables with such columns.
 
 ### Documentation

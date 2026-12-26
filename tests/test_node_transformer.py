@@ -429,3 +429,17 @@ class TestAqlDelegation:
         )
 
         assert result["first_name"] == "ada"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("{}", []),  # also valid JSON, where it is an empty object
+    ("{a,NULL}", ["a", None]),
+    ("[1, 2]", [1, 2]),
+    ('{"a": 1}', {"a": 1}),
+])
+def test_an_array_read_from_a_dump_file(text, expected):
+    table = _simple_table([Column(name="id", data_type="integer", is_primary_key=True),
+                           Column(name="tags", data_type="text[]")])
+    mapping = CollectionMapping(source_table="users", target_collection="users")
+    row = NodeTransformer(table, mapping).transform_row({"id": "1", "tags": text})
+    assert row["tags"] == expected
