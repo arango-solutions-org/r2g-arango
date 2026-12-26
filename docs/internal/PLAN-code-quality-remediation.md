@@ -23,7 +23,7 @@ found by reading and still needs a reproduction.
 | Order | Units | Why here |
 |---|---|---|
 | 1 | 26 | Security fixes, prepared privately |
-| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. 27 and 28 are independent. 13 follows 27: both change what the CDC parser hands on. 25 is independent. **PRs open, none merged on 2026-12-26:** 28 is #235, 25 is #238, and 27 (#236, #237) then 13 (#239) are a stack to merge in that order |
+| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. 27 and 28 are independent. 13 follows 27: both change what the CDC parser hands on. 25 is independent. **On 2026-12-26:** 25 is merged (#238); 28 is open as #235; 27 (#236, #237) then 13 (#239) are an open stack to merge in that order |
 | 3 | 14, 11, 29, 40 | Loads that skip the project's own rules. 14 creates the shared load service that 11 then puts the gate in |
 | 4 | 31, 30 | 31 before 30: comparing every mapping field plans more reloads, and those must refuse a layout they cannot handle |
 | 5 | 32, 33, 34, 35 | Small and independent; any order |
@@ -73,7 +73,7 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     `stream` writes, for vertex keys and edge ends alike. Graphs already loaded with
     `transform-all`, or already updated by CDC, keep their old keys: the release note must
     say they need a reload. *Test* (every type, every path, equal keys).
-25. **A join table mapped as an edge collection loads nothing.** The Studio can switch a join
+25. **A join table mapped as an edge collection loads nothing** (fixed by #238, merged 2026-12-26). The Studio can switch a join
     table's collection to an edge collection. The loaders write only `document` collections
     and the mapping's `edges`, and `EdgeTransformer.for_join_table` has no caller, so the
     rows are skipped and `validate-config` calls the mapping valid (run with
