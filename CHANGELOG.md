@@ -7,6 +7,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A table mapped with `collection_type: edge` was left out of every load without a word (PRD P1.5).**
+  The Studio's "Convert to edge collection" and `ontology suggest` could make such a mapping, usually
+  for a join table. No load has ever written those rows, yet `validate-config` said "Config valid!" and
+  the load reported success. Every load, change capture and import script now refuses the mapping and
+  says what to change: set `collection_type: document`, then load again. The exports still accept the
+  setting, which marks a table as a link rather than a class, and `validate-config` and the Studio's
+  validation warn about it. `ontology suggest` no longer proposes it.
+
 ### Documentation
 
 - **The README and guides match 0.23.0 again.** The CLI reference lists every command, with
