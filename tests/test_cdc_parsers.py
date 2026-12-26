@@ -217,6 +217,10 @@ class TestTestDecodingQuotesAndTypes:
         monkeypatch.setattr("r2g.cdc.parsers.logger.warning", lambda event, **k: warned.append((event, k["table"])))
         assert TestDecodingParser().parse_message('table public."Order": TRUNCATE: (no-flags)') is None
         assert warned == [("cdc_truncate_not_carried", "Order")]
+        warned.clear()
+        several = 'table public.a, public."b, c: d", s.e: TRUNCATE: restart_seqs cascade'
+        assert TestDecodingParser().parse_message(several) is None
+        assert warned == [("cdc_truncate_not_carried", t) for t in ("a", "b, c: d", "e")]
 
 
 # ======================================================================

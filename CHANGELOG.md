@@ -20,6 +20,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says what to change: set `collection_type: document`, then load again. The exports still accept the
   setting, which marks a table as a link rather than a class, and `validate-config` and the Studio's
   validation warn about it. `ontology suggest` no longer proposes it.
+- **Change capture: one row without its key no longer loses the changes polled with it (PRD P6.13).**
+  In a transaction of several changes, a row whose key column was NULL or missing raised an error that
+  dropped the whole poll. PostgreSQL had already handed those changes over, so unrelated transactions
+  in the same poll were lost too, with `deltas_failed` still 0 and one `cdc_poll_error` line in the log.
+  `kafka-start` took the same path. Such a row is now counted in `deltas_failed` and logged as
+  `cdc_row_not_keyable`, and everything else is applied. This covers a missing primary-key value as
+  well as a selected identity (`key_fields`). Delta and Snowflake capture read a failed change again,
+  so they still stop at a missing primary-key value until it is repaired. If a log shows
+  `cdc_poll_error` with "Row missing key value", reload the tables captured in that session.
 - **`cdc-start` ignored changes to tables and columns whose names PostgreSQL quotes (PRD P3.1).** With
   the default `test_decoding` plugin, a name with a capital letter, a space or a reserved word (`"Order"`,
   `"user"`) was read with its quotes, so it matched nothing in the mapping. Every change to such a table
@@ -28,8 +37,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cdc-start` stored wrong values for array and bit columns (PRD P3.1).** An array became text such as
   `]:'{a,b}'`, and a bit string kept its `B'…'`. Arrays now keep their elements' types, NULLs, commas and
   nesting, as `stream` loads them. `wal2json` lost element types too. `transform-all` had the same fault
-  with NULLs, commas and nested arrays; it still reads the elements as text, since a dump file does not
-  say their type. Reload tables with such columns.
+  with NULLs, commas and nested arrays, and stored an empty array as an empty object; it still reads the
+  elements as text, since a dump file does not say their type. Reload tables with such columns.
 - **`cdc-start` overwrote or lost large values that an update did not change (PRD P3.1).** PostgreSQL
   leaves a large, unchanged value (roughly 2 kB and up) out of an `UPDATE`. The document then got the
   text `unchanged-toast-datum` (`test_decoding`), lost the field (`wal2json`), or got
