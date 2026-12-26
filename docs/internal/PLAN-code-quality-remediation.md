@@ -1,265 +1,234 @@
 # Code-Quality Remediation Plan
 
-> Internal working doc, rewritten by the **2026-11-22** audit (`/code-quality-review`,
-> six dimensions, against `main` at `b1f2a56`). It replaces the 2026-06-05 plan; items
-> that audit left open are carried below with their current state.
-> Baseline: **4022 passed, 2 skipped, 18 xfailed; 87% line coverage** on the unit suite
-> (`pytest -m "not integration" --cov=r2g`), 181 integration tests deselected.
-> **Updated 2026-12-26, after 0.23.0 (documentation audit; the code units were re-checked,
-> not re-audited):** units 1–7, 9, 10, 18, 21, 23 and 24 are done; 8, 11, 12, 13 and 15 are
-> partly done; 14, 16, 17, 19, 20, 22 and 25 are open. `file:line` references are as of
-> `b1f2a56`, except in text dated later.
+> Internal working doc, rewritten by the **2026-12-26** audit (`/code-quality-review`, six
+> dimensions, against `main` at `9e22eb3`, release 0.23.0). It replaces the 2026-11-22 plan.
+> Baseline: **6436 passed, 3 skipped, 18 xfailed; 92% line coverage** on the unit suite
+> (`pytest -m "not integration" --cov=r2g`); ruff and mypy clean.
+> `file:line` references are as of `9e22eb3`.
 
 ## How to read this plan
 
-Each unit is one PR: one concern, reviewable in five minutes, reversible on its own,
-green in isolation. **Test** means the unit lands with an assertion that fails without
-its fix; **prose** means no assertion can catch it and the judgment is recorded here.
-Units are numbered in the order they should land; dependencies are stated where they
-exist.
+Each unit is one PR: one concern, reviewable in five minutes, reversible on its own, green
+in isolation. **Test** means the unit lands with an assertion that fails without its fix;
+**prose** means the judgment is recorded here because no assertion can catch it. Unit numbers
+are stable across audits (new ones start at 26); §1 gives the landing order.
+
+"Run" means the defect was reproduced by execution during the audit; "read" means it was
+found by reading and still needs a reproduction.
 
 ---
 
-## 1. Carried from the 2026-06-05 audit
+## 1. Landing order
 
-| Item | State on 2026-11-22 |
-|---|---|
-| SSRF via target introspect / source snapshot — "revisit if a hosted or multi-tenant mode ships" | Revisited now that control-plane mode has shipped; see §2. Local mode is unchanged: connecting to user-chosen endpoints is the product. |
-| LOW — rate limiting on expression compile/preview and `infer-fks?sample=true` | Still open; still deliberately not done for local mode (see §5). |
-| LOW — preview-modal header/title not escaped | Fixed: the title (`textContent`), and in 0.12.0 the column names and cell tooltips (unit 5). |
-| LOW — `~/.r2g` and DLQ files created with default permissions | Still open → unit 12. |
-| LOW — `openProjectDatabase` opens a user-controlled endpoint | Still open, and it accepts any URL scheme → unit 12. |
-| Python `_resolve_target` vs JS `_resolveProjectTarget` | The two agree. Retired as a duplication item; the Python copy moves to `CatalogManager` in unit 14 for a different reason. |
-| Coverage: `main.py` 46%, `postgres.py` 51%, `mcp_server.py` 59%, `selective_reload.py` 67%, `ui/server.py` 73%, `dump_reader.py` 76%, `node_transformer.py` 77%, `pipeline.py` 78% | Now 69%, 69%, 74%, 67%, 84%, 90%, 79%, 80%; total 87%. No coverage-only unit (see §5). |
-| PRD Phase 5g "Planned"; P5c.1.5 "Not started"; P5c.2.5 preview deferred; `r2g[…]` package name | Fixed. |
-| README test count | Fixed in unit 9: the README no longer quotes a count. |
-| README CLI table stops at `stream`; quick start omits `--source` | Fixed; unit 9's test holds it. |
-| README tree lists deleted `transformers/converter.py`; diagram and prerequisites PostgreSQL-only | Fixed in unit 9. |
-| CDC section missing `--temporal` / `--ttl-seconds` / `--smart-field` | Mostly fixed; the CDC examples still omit the last two. |
-| `PLAN-mapping-ui-catalog-reingest.md` stale | Retired: it carries an ARCHIVED banner. |
+| Order | Units | Why here |
+|---|---|---|
+| 1 | 26 | Security fixes, prepared privately |
+| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. 27 and 28 are independent. 13 follows 27: both change what the CDC parser hands on. 25 is independent. **On 2026-12-26:** 25 is merged (#238); 28 is open as #235; 27 (#236, #237) then 13 (#239) are an open stack to merge in that order |
+| 3 | 14, 11, 29, 40 | Loads that skip the project's own rules. 14 creates the shared load service that 11 then puts the gate in |
+| 4 | 31, 30 | 31 before 30: comparing every mapping field plans more reloads, and those must refuse a layout they cannot handle |
+| 5 | 32, 33, 34, 35 | Small and independent; any order |
+| 6 | 36, 12, 37 | Capture consistency, hardening, leftover docs |
+| 7 | 20 | PRD restructuring, after PR #114, which edits 11 PRD rows |
+
+Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions (§4).
 
 ---
 
-## 2. Security
+## 2. Units
 
-Five findings with a concrete exploit path were reproduced by execution, fixed through a
-temporary private fork, and released in **0.12.0** (2026-11-24; merged as `80dee8a`).
-They are units 1–5 below. The CHANGELOG's 0.12.0 Security section is their record: the
-draft advisories were closed without being published, since r2g is pre-1.0 with no
-known outside users.
+### A. Security
 
-Hardening without a current exploit path is unit 12.
+26. **Findings held privately.** This repository is public, so their details are not here.
+    Each moves to the CHANGELOG's Security section when its fix ships, as in 0.12.0 and
+    0.22.0. *Test.* Before release, an unanchored reader tries to bypass each fix: that found
+    three of five 0.12.0 fixes incomplete after their own tests passed.
 
-**Verified clean (2026-11-22, by execution unless noted):** table preview (hostile names
-get 404 / an error; `preview_table_rows` uses `sql.Identifier`); Forge DDL (hostile
-names refused by the naming round-trip); Snowflake streams/CDC SQL quoting and
-connection-error scrubbing; AQL in CDC resync, the temporal applier and selective reload
-(bind variables); `shlex.quote` on every arangoimport command argument; no
-`eval`/`exec`/`subprocess`/`shell=True`/`pickle`/`yaml.load` in `src`; `catalog.json`
-and `secret.key` written 0600; cross-site POST with a JSON body answers 422 (one with no body went through until
-0.12.0's `Origin` check, unit 4); under a control
-plane another project's routes answer 404, unknown non-GET routes are refused, the MCP
-server refuses to start, `suggest-ontology` sampling is refused; API responses redact
-source, target and catalog credentials; CI uses `pull_request`, not
-`pull_request_target`; release publishes through OIDC trusted publishing.
+### B. Silent data loss
 
----
+27. **PostgreSQL capture corrupts values that `test_decoding` writes specially**
+    (`cdc/parsers.py:117,148`). Run, against PostgreSQL 16 and ArangoDB 3.12:
+    - updating any column of a row with a large out-of-line (TOAST) value replaces that
+      value with the text `unchanged-toast-datum`;
+    - an array column's update is stored as the text `]:'{a,b}'`, because the parser ends
+      the type at the first `]` of `text[]`.
 
-## 3. Units, in landing order
-
-### A. Security fixes — done in 0.12.0
-
-Each landed with tests that fail without its fix, after six independent reviews.
-
-1. **Source identifiers are quoted in every generated query** (SQL injection through
-   table and column names), and the dump commands and `generate-csv-import` refuse a
-   table name that would leave their directory.
-2. **Names stay inside their comments and strings** in generated arangoimport scripts,
-   R2RML mappings and the Rego stub.
-3. **Under a control plane, a project's target is bound at creation** (PRD P14.18,
-   `r2g target add [--project]`). The sensitive-field gate covers field expressions,
-   migrations and keys, and a context that opens no project sees nothing.
-4. **An open Studio answers only requests addressed to a local name** and takes changes
-   only from its own origin (`R2G_ALLOWED_HOSTS` adds names).
-5. **The Studio escapes a source's names and data** in the table preview, the table
-   panel and the expression chips.
-
-### B. Small correctness fixes (independent of each other)
-
-6. **`r2g secrets init|status` use the catalog's directory** — done in #110 (0.12.0).
-   Both hardwired `Path.home()/".r2g"` while the catalog reads
-   `<catalog_dir>/secret.key`, honouring `R2G_CATALOG_DIR`, so under that variable
-   `status` reported the wrong file and `init` wrote a second key the catalog never
-   read. They now share `default_catalog_dir()`.
-7. **CSV-direct import script honours `key_separator`** — done in #111 (0.12.0). It
-   joined composite keys with a hardcoded `_` where the transformers use the mapping's
-   separator, so a non-default separator gave bulk CSV loads keys that streaming and
-   CDC never produce.
-8. **Small surface fixes, one PR each:**
-   - Studio table preview does not expand `$VAR` connection strings — done in 0.22.0.
-   - `transform-all` / `transform-nodes` / `transform-edges` ignore `graph_layout: lpg`
-     (`main.py:271,395,415,827`) and write property-graph keys an LPG load would not;
-     refuse LPG there, as `generators/arangoimport.py` does. *Test.*
-   - `kafka-start` (`main.py:1915-1924`) and `project create` (`main.py:3657-3658`)
-     lack the `ARANGO_*` `envvar=` every other Arango option has. *Test* (walk the Typer
-     app; every Arango option declares its env var).
-   - `LoadRequest` (`ui/server.py:2383-2384`) has no bounds on `workers` / `batch_size`;
-     only the browser enforces 1–16 and ≥100. *Test.*
-   - `FastAPI(version="0.1.0")` (`ui/server.py:232`) → `r2g.__version__`. *Test.*
-   - `.env.example`'s placeholders, once copied to `.env`, override the integration
-     conftest's compose defaults and skip the integration suite. The file now says so and
-     lists the compose values; there is no test.
-   - Resolved, then split in 0.22.0: an LLM key is read by `security.resolve_env_ref`, a
-     catalog token by `env_refs.resolve_token`, which reads `$NAME` or `${NAME}` only if
-     `R2G_ENV_REFS` lists it.
-   - `update_source` does not normalise the source type (`catalog.py:543`) and
-     `cdc-start` refuses a stored `postgres` alias (`main.py:2253`) → `is_postgresql()`.
-     *Test.* Low.
-
-### C. Documentation and PRD guards (each lands with the fixes its test demands)
-
-9. **`tests/test_docs_consistency.py`** — done 2026-12-26. It checks, against what defines
-   them: every fenced `r2g` command in the guides; the README's command tables (every
-   command listed, every option real); the environment variables the code reads; the
-   extras table; the project tree; quoted RSA versions; and links between documents. The
-   internal plans' banners that quoted an RSA band no longer do; no test reads them.
-10. **`tests/test_prd_shape.py`** — done 2026-12-26, with the PRD formatting it demanded:
-    five blank lines split the Phase 13 and history tables, and P8.9's status had no
-    column. It checks headers, cell counts, unique markers, that markers cited in `src/`
-    and `tests/` resolve, and that cited lines exist. Whether a cited line still holds what
-    the row says stays with `check_evidence.py`, in `/prd-sync`.
-11. **The sensitivity gate on every load path.** The README now says, path by path, which
-    loads leave sensitive fields out. The code side is open as drift gap P9.5: `stream`,
-    `selective-reload` and the MCP server's `start_load` have no gate, and `cdc-start` and
-    `kafka-start` gate only with `--govern`.
-
-### D. Hardening (one PR)
-
-12. Hardening batch, *test* where noted: DLQ files and the catalog directory created
-    0700/0600 (`dlq.py:23,40`, `catalog.py:306`, `governed.keep_version`) *test*;
-    `openProjectDatabase` (`index.html:2487-2491`) accepts only `http(s):` *test*;
-    MCP `validate_mapping` / `diff_mappings` / `create_project` read any
-    path and echo content in validation errors — jail them like `_jailed_save_path`
-    *test*; gitignore `*.p8`, `*.pem`, `*.key`, `secret.key`, `catalog.json` *test*;
-    constant-time bearer comparison (`ui/server.py:279`); CI `permissions:` block and
-    SHA-pinned actions; delete or bind-parameterise the uncalled
-    `temporal/queries.py:43-47`. (The `scrub_dsn_credentials` gaps listed here were closed
-    in 0.22.0.)
-
-### E. Consolidations that need design (ordered after the PRs that touch the same code)
-
-13. **One `_key` rule for bulk, streaming and CDC.** The rule is now written once
-    (`keys.row_key`, #108, 0.12.0), but its inputs still differ: bulk receives psycopg's typed values,
-    CDC the decoder's text. For a numeric + `timestamptz` primary key the same row gets
-    `1.50_2020-01-01%2000:00:00+00:00` from bulk and `1.5_2020-01-01%2000:00:00+00`
-    from CDC (executed with each path's input types; not yet against a live
-    replication slot), so a CDC delete misses and an update duplicates. Canonicalise
-    on the CDC side so existing graphs keep their keys. *Test.*
-14. **MCP `start_load` shares the Studio's load orchestration.** `mcp_server.py:676-741`
-    ignores the project's linked target and credentials, and skips `validate_config`,
-    the sensitivity gate and the DLQ, all of which the Studio load applies
-    (`ui/server.py:1881-2019`). Move `_resolve_target` (`ui/server.py:309`) to
-    `CatalogManager.resolve_target` and share one load function, keeping 0.12.0's
-    control-plane checks (target binding, the gate on migrations, the key check).
-    *Test.* **After PR #106**, which edits these functions.
-15. **The Snowflake URL parser moves to RSA.** r2g's (`connectors/snowflake.py:382`) and
-    RSA's (`connectors/snowflake.py:463`) have drifted both ways: r2g refuses
-    `authenticator=externalbrowser` without a password and validates `include_views`;
-    RSA accepts the first and ignores the second. `suggest-keys` uses RSA's, snapshot /
-    stream / cdc-start use r2g's, so an SSO source passes one and fails the other.
-    (RSA's `_safe_connection_error` scrubs URLs since RSA 0.16.) **RSA work first**,
-    then r2g imports it. *Test* (differential, both parsers on the same URLs) until then.
-
-### F. Judgment calls (no unit until decided)
-
-16. `generate-import --on-duplicate` defaults to `ignore` (`main.py:457`); the library,
-    `generate-csv-import`, `stream`, `selective-reload` and the Studio default to
-    `replace`. Align, or document why.
-17. The CLI and the MCP server require a database name (2026-12-26; they defaulted to
-    `_system`). Still defaulting to it: the Studio API's project and target requests
-    (`ui/server.py`: `ProjectCreateRequest`, `TargetCreateRequest`), whose loads the Studio
-    refuses, and the library (`CatalogManager`, `ArangoWriter`, the script generators).
-    Undecided: whether the CLI and MCP refuse `_system` when it is named, as the Studio does.
-18. Repository URLs name `arango-solutions-org/r2g-arango` — done in 0.20.0 (#196); the
-    issue templates and marketing pages followed on 2026-12-26.
-19. `CHANGELOG.md:81` says 0.11.1 needs Polars ≥1.41.1; `pyproject.toml:55` allows
-    `polars>=1.0.0`. Raise the floor (a dependency move) or reword.
-20. **PRD restructuring.** The 2026-12-26 audit re-checked the stale prose below and
-    proposed a patch for each item through `/prd-sync`; they await a decision. Line
-    numbers and sizes are from 2026-11-22; the file is now 1,302 lines and 336k characters:
-    - stale status prose, proposed via `/prd-sync` as `OUTDATED-PRD` patches, not
-      edited directly: header Version 0.1.0 and Status cell (`:8,10`), roadmap overview
-      stopping at Phase 6 (`:86`), §6 "P6.7, planned" against row P6.7 Done
-      (`:1205` vs `:202`), Phase 12 heading "P12.1 shipped" (`:1041`), superseded
-      single-label text in P13.3 (`:1113`), encryption "AES-256 or OS keychain"
-      (`:271`) against Fernet (`:186,353`), the reference to `PRD-gemini.md` /
-      `PRD-notebooklm.md`, which are not in the repository (`:1280`). P14.15's
-      release (0.11.1, not the 0.12.0 the release commit stamped) is corrected in
-      PR #104;
-    - one Status cell per requirement from a fixed list — 62 rows have none
-      (P5.1–8, P5d.1–5, P8.1–8, P9.1–9, P10.1–8, P11.1–10, P12.2–8), and P12.7 still
-      says "due 2026-07-24";
-    - bloat: the file is 1,280 lines but 259k characters (longest line 5,728). The
-      Document history (`:1213-1280`, 46k characters) repeats `CHANGELOG.md`; phasing
-      and research narrative (~28k characters at `:550-587, 688-740, 779-823, 855-930,
-      998-1022, 1145-1153`) belongs in the matching plans. Then add a size budget in
-      characters to unit 10's test;
-    - split the omnibus rows (P6.16, P12.1, P6.4, P12.12, P12.13) into child markers,
-      updating code citations and the drift ledger together.
-
-### G. Follow-ups from the security work (0.12.0)
-
-21. **The Studio's `hash` and `tokenize` masks load** — done. `validate_config` refused
-    `MD5`/`SHA512`, which only ArangoDB evaluated, so neither mask could be loaded; r2g now
-    evaluates both with ArangoDB's digests (an integration test compares them).
-22. **Keys built from sensitive columns are refused, not hidden.** Under a control
-    plane, 0.12.0 refuses a load that would write a sensitive column into a key; the
-    remedy is a key overlay. Hashing such keys (a keyed hash, so the graph stays
-    joinable) would let those loads through, but every key builder must agree: bulk,
-    streaming, CDC, and the CSV-direct scripts, which build keys inside `arangoimport`.
-    Design first: #126.
-23. **A migration is checked on everything its reloads rewrite** — done (#124). Its
-    policy items named only what changed, while a reload rewrote the starting table's
-    documents and other edges, and dropped edge collections other tables share.
-24. **The key check refuses more than it must** — done. Under a control plane, a dry
-    run was checked even though it writes no key, and a migration checked the whole
-    mapping, so a sensitive-key table the migration left out blocked an unrelated
-    reload. Applied loads still check every included table. Applied migrations now use
-    unit 23's reload-table write set and refuse only when a reload would write the
-    sensitive key.
-
----
-
-### H. Found by the 2026-12-26 documentation audit
-
-25. **A join table mapped as an edge collection loads nothing.** The Studio can switch a join
+    The marker is an unquoted token, so it can be told from real text. A column the source
+    did not send must be left as it is in the document, or taken from the old row when the
+    table has `REPLICA IDENTITY FULL`; today's whole-document replace cannot do that. Decide
+    what a field expression that reads such a column does. `wal2json` leaves the column out
+    of the change, so the same replace would drop the field: read, not run. *Test* (parser
+    cases, plus an integration test for both plugins).
+28. **One bad row loses the whole polled batch.** `handle_event` catches
+    `UnkeyableRowError` and counts it; `handle_transaction` (`cdc/handler.py:310`) does not.
+    The PostgreSQL slot has already moved on, so every other change in the poll is gone,
+    with `deltas_failed` still 0. Run: two unrelated committed transactions were lost. The
+    Kafka consumer uses the same path (read). Build deltas in one place for both. PRD P6.13
+    already says such a change is counted as failed. *Test.*
+13. **One `_key` rule for bulk, streaming and CDC.** The rule is written once
+    (`keys.row_key`), but the values reaching it differ by path. Run, live: with a
+    `numeric(10,2)` or `timestamptz` key, a CDC update after `stream` adds a second document
+    and a delete removes nothing. `double precision`, fractional `timestamp` and `boolean`
+    keys also differ between paths (run on each path's input types). `transform-all` differs
+    from `stream` the same way. Canonicalise by column type in `keys.py`, to the form
+    `stream` writes, for vertex keys and edge ends alike. Graphs already loaded with
+    `transform-all`, or already updated by CDC, keep their old keys: the release note must
+    say they need a reload. *Test* (every type, every path, equal keys).
+25. **A join table mapped as an edge collection loads nothing** (fixed by #238, merged 2026-12-26). The Studio can switch a join
     table's collection to an edge collection. The loaders write only `document` collections
     and the mapping's `edges`, and `EdgeTransformer.for_join_table` has no caller, so the
-    table's rows are skipped and `validate-config` calls the mapping valid (run with
-    `transform-all`; `stream` by reading). Load it through `for_join_table`, or refuse the
-    mapping until that exists. Drift gap P5e.3.3. *Test.* **First of the open units: it
-    loses data without an error.**
+    rows are skipped and `validate-config` calls the mapping valid (run with
+    `transform-all`; `stream` read). Load it through `for_join_table`, or refuse the mapping
+    until that exists. Drift gap P5e.3.3. *Test.* #238 refuses it on every load and leaves the
+    exports alone, because contextual-data-fabric exports two tables this way on purpose.
+    Whether to build the loading is still open.
 
-## 4. Belongs elsewhere
+### C. Loads and commands that skip the project's own settings
 
-- **relational-schema-analyzer:** unit 15 (Snowflake URL parser, authenticator policy,
-  `include_views`, URL scrubbing in `_safe_connection_error`).
-- **argos** (the control-plane deployment): unit 3 needs `r2g target add --project` for
-  its seeded project, and its maintainers have been told. Unit 6 changes where `secrets`
-  looks under `R2G_CATALOG_DIR`, which that deployment sets.
-- **contextual-data-fabric** pins r2g only as the Forge generator, which 0.12.0 did not
-  change.
+14. **MCP `start_load` shares the Studio's load.** `mcp_server.py:655` against
+    `ui/server.py:2538-2770`. Run, on one project through both: MCP ignores the linked
+    target's user and password, loads a column the Studio withholds, writes to `_system`,
+    passes a MySQL URL as a PostgreSQL one, keeps no DLQ, and does not record the loaded
+    mapping, so a later Studio migration compares against a stale one. Move target
+    resolution, validation, the gate, the connector and the records into one load service;
+    control-plane checks stay as Studio hooks. Endpoint comparison there should ignore a
+    trailing slash, as the browser does (`ui/server.py:198`). *Test* (both surfaces hand the
+    pipeline the same thing).
+11. **The sensitivity gate on every load path** (drift gap P9.5). On by default: the Studio
+    and `r2g bundle`. Only with `--govern`: `cdc-start`, `kafka-start`. Never: `stream`,
+    `selective-reload`, `transform-*`, the generated scripts, MCP `start_load`.
+    `entitlements report` still tells its reader that a load leaves these fields out
+    (`main.py:4672`). *Test* (each path, one classified column).
+29. **`ontology suggest --apply` keeps the saved settings.** It rebuilds the mapping from the
+    proposal and keeps only `source_schema` (`main.py:4996`). Run: a saved
+    `exclude_fields: [ssn]` came back empty and `graph_layout: lpg` became `pg`, and the
+    printed plan mentions neither. Carry collection settings over in `proposal_to_mapping`.
+    Check the Studio's auto-map for the same loss. #200 is the same fault in
+    `migrate-config`. *Test.*
+30. **Migration sees every mapping change.** `diff_mappings` (`mapping_diff.py:427`) plans
+    nothing for a new mask, extra labels, a layout change or soft delete, so
+    `selective-reload` answers "No changes detected" (run). A Studio migration would then
+    record the unapplied mask as loaded (read). Compare the remaining fields generically and
+    reload, or report them as unhandled. *Test* (every output-affecting field yields an
+    action).
+31. **Refuse `graph_layout: lpg` where it is not handled.** `transform-*` and the script
+    renderers write per-type collections with un-prefixed keys; `selective-reload` "drops"
+    collections that do not exist and reports success (run). One `refuse_lpg()` called by
+    all of them. *Test.*
 
-## 5. Deliberately not proposed
+40. **`stream` loads arrays of numbers, dates and UUIDs.** A `numeric[]`, `date[]`,
+    `timestamptz[]` or `uuid[]` column stops the load with `not JSON serializable` (run, live).
+    It fails loudly and loses nothing. Capture and `transform-all` already read such arrays, so
+    choose one form for the elements across all three. *Test* (add them to the live
+    all-types test that #239 brings).
 
-- **SSRF blocking in local mode** — connecting to the endpoint the user names is the
-  product.
-- **Rate limiting** — the Studio is a local tool; revisit if a shared control-plane
-  deployment needs it.
-- **Importing RSA's byte-identical copies** (`topo_sort.py`, `naming.py`, the MySQL and
-  SQL Server URL parsers, three CSV helpers) — none has drifted (a 38,198-word
-  differential on `naming` found 0 mismatches); swapping them is churn until one does.
-- **A coverage-only push** — 87% clears the 80% gate. `main.py` (69%) is the one large
-  gap, and units 6, 8 and 9 add tests exactly where this audit found defects in it.
-- **Marketing copies** of the supported-engine list (`docs/marketing/`).
-- **147 PRD markers never cited in code** — informational; citing is not required.
+### D. Small and independent
+
+32. **The Anthropic provider works again** (`llm/anthropic_provider.py:25,53`). Its default
+    model is a Claude 3.5 Sonnet, retired 2025-10-28, and it always sends `temperature: 0`,
+    which Claude 4.7 and later refuse, so choosing a current model fails too. Use a current
+    model, send `temperature` only when set, and raise `max_tokens`. PRD P10.6 promises
+    `temperature=0`, so it needs an `OUTDATED-PRD` patch. Check the OpenAI default at the
+    same time. *Test* (no `temperature` in the payload unless configured).
+33. **One default per setting.** `kafka-start` ignores `ARANGO_ENDPOINT`, `ARANGO_USER` and
+    `ARANGO_PASSWORD`, `project create` ignores the endpoint one, and `bundle create` the database
+    one (check whether that is deliberate: it asks for a database by design);
+    `generate-import --on-duplicate` is `ignore` where every other path is `replace` (was
+    unit 16); the default endpoint is `127.0.0.1` in three commands and `localhost` in the
+    rest; the Studio reports version 0.1.0; `LoadRequest` accepts `workers=0` and
+    `batch_size=0`. *Test* (drafted: walks the Typer app and the request models; 7
+    assertions, all fail today).
+34. **Raise the Polars floor to 1.41.1** (was unit 19). `pyproject.toml:55` allows 1.0.0. Run:
+    with 1.20.0, reading any CSV source fails with `Invalid engine argument`. Add a CI job
+    that installs the lowest allowed versions; nothing checks any floor today. *Test.*
+35. **The New project form stops naming `~/.r2g`** (`ui/static/index.html:2568,2617`). Left
+    blank, it sends that path, and the server imports a same-named project's mapping from
+    there even when the catalog is elsewhere (run). Send nothing. *Test* (no `~/.r2g` in the
+    page).
+
+### E. Consistency, hardening, documentation
+
+36. **Snowflake capture matches Delta's.** One table's unexpected error stops the others
+    (`cdc/snowflake_streams.py:1081`; `delta_listener.py:464` carries on), and a view with
+    `key_fields` is refused a resync that Delta allows (`:1004`). Move the per-table loop
+    into `cdc/polled_capture.py`. The second may be deliberate: CHANGELOG records the refusal
+    without a reason. *Test* (drafted).
+12. **Hardening batch**, *test* where noted: DLQ files 0600, DLQ and catalog directories 0700
+    (`dlq.py:23,41`, `catalog.py:379`) *test*; MCP `validate_mapping`, `diff_mappings` and
+    `create_project` confined like `_jailed_save_path` *test*; gitignore `*.p8`, `*.pem`,
+    `*.key`, `secret.key`, `catalog.json` *test*; constant-time bearer comparison
+    (`ui/server.py:447`); a `permissions:` block in `ci.yml` and actions pinned by SHA,
+    `release.yml` first; delete the uncalled `temporal/queries.py:43-47`.
+37. **Documentation the 2026-12-26 refresh left.** The generated scripts need the database to
+    exist: say so, or pass `--create-database`. `README.md:502` writes `orders_edges.jsonl`,
+    but the script reads the edge collection's name. The README names the LPG layout four
+    times without saying how to turn it on. CONTRIBUTING's main setup block cannot run the
+    unit suite (no `psycopg`). MCP `add_source` omits `clickhouse` and `delta`
+    (`mcp_server.py:126`). Merge into `tests/test_docs_consistency.py`: commands named in
+    prose, install lines, MCP tool names, `.env.example` against the integration defaults.
+20. **PRD restructuring.** 336k characters, up from 258k on 2026-11-22; the longest line is
+    8,663. Lowest risk first:
+    - correct the stale status prose. The patches are drafted and go through `/prd-sync`,
+      never by direct edit. Four rows contradict an open drift alert: P6.7 and P13.12 read as
+      done, P6.19 and P9.5 have no status. P13.7's schema citation points at the wrong lines
+      and passes the evidence check, because its search term was copied from the wrong line;
+    - move the Document history (46k) to `docs/internal/PRD-HISTORY.md`, verbatim;
+    - move phasing and research narrative (about 19k) to the matching plans;
+    - give all 55 rows without a status one, then split the omnibus rows (P6.16, P6.18–P6.22,
+      P12.1, P12.12, P12.13, P6.4, P14.18), updating citations and the ledger together;
+    - add a size budget to `tests/test_prd_shape.py`;
+    - decide whether `file:line` evidence moves to the ledger. It is 24k characters, and 32
+      of the 117 commits that touched the PRD since 2026-11-22 changed nothing else in it.
+
+---
+
+## 3. Belongs elsewhere, or waits
+
+- **15, relational-schema-analyzer: the Snowflake URL parser.** r2g refuses
+  `authenticator=externalbrowser` without a password and an invalid `include_views`; RSA
+  accepts the first and ignores the second (run). `suggest-keys` uses both parsers. RSA work
+  first, then r2g imports it. r2g's schema-diff type equality and CSV reader fixes belong
+  there too.
+- **22, #126:** a keyed hash for keys built from sensitive columns. Design first; unit 13
+  changes the same function.
+- **contextual-data-fabric** pins r2g only as the Forge generator; nothing here changes that.
+
+## 4. Decisions
+
+- **17. `_system` as the default database.** PRD line 191 says new targets do not default to
+  it. The CLI and the MCP server now require a database name (#242). Still defaulting to
+  `_system`: the Studio API's project and target requests, and the library. Undecided:
+  whether CLI and MCP loads refuse `_system` when it is named. Recommended: they do.
+- **38. A mapping without PostgreSQL.** The CLI has no way from another registered source to a
+  schema file, so the Snowflake quick start goes through the Studio. Recommended:
+  `generate-config --source NAME`.
+- **39. Security policy against practice.** `SECURITY.md` promises a published advisory for
+  each fix; the 0.12.0 and 0.22.0 ones were closed unpublished. Change one. Its private
+  report link also needs private vulnerability reporting turned on for the organization
+  repository; it was off on 2026-12-26.
+
+## 5. Done since 2026-11-22
+
+Units 1–7, 9, 10, 18, 21, 23 and 24. From unit 8: preview `$VAR` expansion. From unit 12: the
+`scrub_dsn_credentials` gaps. `openProjectDatabase` is moot: the server masks a non-HTTP
+endpoint and the page refuses the mask. Units 16 and 19 became parts of 33 and 34. Unit 8's
+other bullets are in 31 and 33; its `update_source` alias item is dropped, as no caller in the
+tree reaches it.
+
+## 6. Deliberately not proposed
+
+- **SSRF blocking and rate limiting in local mode** — connecting to the endpoint the user
+  names is the product, and the Studio is a local tool.
+- **Importing RSA's identical copies** (`topo_sort.py`, `naming.py`, the MySQL and SQL Server
+  URL parsers) — a 73,194-word differential on `naming` found no mismatch.
+- **A coverage-only push** — 92%. `bundle_runtime.py` (70%) is the lowest large module, and
+  unit 26 or its follow-ups will add tests there.
+- **Small drift with no consequence yet** — `cdc-start --batch-size` means a fetch size for
+  Snowflake and Delta; `project_exports.py:670` repeats the catalog-directory rule.
+
+## 7. Not reached by this audit
+
+`r2rml.py` against `csi.py`, and `curated_labels` against `ontology_import`; live Kafka,
+Snowflake and Databricks; Debezium's default encodings of decimals and timestamps, which
+`kafka-start` does not decode (read); the Studio in a browser; a dependency
+vulnerability scan; the `file:line` citations whose search term is more than one word, which
+were checked only mechanically.
