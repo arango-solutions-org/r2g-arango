@@ -96,7 +96,9 @@ key cannot be left out; `create` and `inspect` name it.
 It stops, and removes what it wrote, if:
 
 - the connection is to another Snowflake account than the approved one;
-- a key repeats, which would merge rows. This is checked before any row is read;
+- a key repeats, which would merge rows. This is checked before any row is read. A
+  table with soft deletes is not checked, because a deleted row may repeat a live
+  row's key; if two live rows share one, the load stops instead;
 - a row has no value for its key, or a value that does not fit its column's type.
 
 It writes one file of finished documents or edges per collection, made by the code
