@@ -1,6 +1,7 @@
 # Implementation & Test Plan: External Data Catalog Integration (PRD Phase 8)
 
-> **Status: Phase 8a IMPLEMENTED (June 2026); 8b–8d planned.** This plan
+> **Status: Phases 8a and 8b IMPLEMENTED (0.2.0, July 2026); 8c (AWS Glue) and 8d
+> (Atlan / DataHub) planned.** This plan
 > proposes how r2g connects to external enterprise data catalogs
 > (OpenMetadata, AWS Glue, Atlan, …) and uses them as an upstream **discovery**
 > layer. It is the detailed companion to PRD §"Phase 8: External data catalog
@@ -18,7 +19,7 @@
 > the REST API directly via `httpx` (the `openmetadata` extra) rather than the
 > heavyweight `openmetadata-ingestion` SDK: the reads we need are simple, the
 > dependency footprint is tiny, and the HTTP layer is trivially mocked in unit
-> tests. 8b (UI/MCP), 8c (Glue), 8d (Atlan/DataHub) remain as below.
+> tests. 8c (Glue) and 8d (Atlan/DataHub) remain as below.
 
 ## 1. Goal & scope
 

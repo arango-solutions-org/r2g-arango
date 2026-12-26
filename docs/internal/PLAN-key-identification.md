@@ -65,9 +65,9 @@ real test.
 
 **Found along the way, both fixed in RSA:** MySQL reported a unique index with a functional part
 (`UNIQUE (ext, (lower(note)))`) as a key on `ext` alone (A3a); `naming.singularize` ignored
-upper-case words, so `CUSTOMERS` never matched `CUSTOMER` (A4). Also noted, not fixed: the
-Postgres/MySQL/SQL Server value samplers compare against an arbitrary slice of the foreign
-table, which scores a valid FK into a large table near zero.
+upper-case words, so `CUSTOMERS` never matched `CUSTOMER` (A4). Also noted then, and
+fixed in RSA 0.9.1: the Postgres/MySQL/SQL Server value samplers compared against an arbitrary
+slice of the foreign table, which scored a valid FK into a large table near zero.
 
 ## Plan B — read declared keys; consolidate introspection
 

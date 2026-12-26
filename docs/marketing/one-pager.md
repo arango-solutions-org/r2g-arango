@@ -12,7 +12,7 @@ Foreign keys are relationships trapped as implicit joins. Migrating to a graph i
 
 ## What r2g does
 
-Derives a graph **ontology** from a relational schema — **tables → entity (document) collections, foreign keys → relationships (edges), join tables → edges, primary keys → `_key`** — as a deterministic, reproducible baseline you then refine, load data onto, and keep current.
+Derives a graph **ontology** from a relational schema — **tables → entity (document) collections, foreign keys → relationships (edges), primary keys → `_key`** — as a deterministic, reproducible baseline you then refine, load data onto, and keep current.
 
 ---
 
@@ -23,10 +23,10 @@ Derives a graph **ontology** from a relational schema — **tables → entity (d
 | **Broad sources** | PostgreSQL, MySQL/MariaDB, SQL Server, Snowflake, ClickHouse, CSV directories, Kafka topics — via a common connector layer. |
 | **Correct mapping** | Composite/multi-column FKs, 50+ type coercions, multi-schema, partitions, PK-less-table safety, join-table auto-detection. |
 | **Ontology Studio** | FastAPI web UI to shape the ontology on a single graph canvas: right-click context menus, lenses (Topology / Coverage / Validation / Diff / Sensitivity), Auto-Map, Suggest FKs, naming conventions. |
-| **Three load paths** | Batch `arangoimport` script generation · direct HTTP streaming (server-side cursors, parallel workers, dry-run) · CDC via logical replication + Kafka/Debezium. |
+| **Three load paths** | Batch `arangoimport` script generation · direct HTTP streaming (server-side cursors, parallel workers, dry-run) · CDC from PostgreSQL, Snowflake streams, Delta Lake and Kafka/Debezium. |
 | **Federate in place** | Emit **CSI v1** + **R2RML** mappings (`export-csi` / `export-r2rml`) so a query engine answers one conceptual query across PostgreSQL (Ontop) ⋈ ClickHouse (native executor) ⋈ ArangoDB (`arango-sparql-py`), joined on **P6.7** declared cross-source keys — grounded, cited, no data movement. |
-| **Change management** | Schema diff, config migration that preserves customizations, selective reload, and in-place migration of a loaded graph. |
-| **Data governance** | Catalog-sourced classifications (OpenMetadata), sensitivity gate at load, transform-at-load masking, and emitted RBAC/OPA enforcement artifacts. |
+| **Change management** | Schema diff, config migration that keeps renames and field mappings, selective reload, and in-place migration of a loaded graph. |
+| **Data governance** | Catalog-sourced classifications (OpenMetadata), sensitivity gate on Studio loads (and on CDC with `--govern`), transform-at-load masking, and emitted RBAC/OPA enforcement artifacts. |
 | **AI ontology assistant** | *Optional.* An LLM **proposes** a richer ontology (entity-vs-relationship, implicit relationships, better names); you review per-item and apply. |
 
 ---
@@ -49,7 +49,7 @@ Source DB ──introspect──▶ schema ──auto-derive──▶ ontology �
 
 - **Determinism first.** A mechanical baseline underpins everything; the clever features *advise*, they don't silently rewrite.
 - **The LLM proposes; the pipeline disposes.** AI suggestions are validated against the real schema, metadata-only, PII-redacted, and human-reviewed per item — never auto-applied, never able to load a hallucinated table.
-- **Governance built in.** Classifications flow from catalog → mapping → load; sensitive fields are gated or masked by default.
+- **Governance built in.** Classifications flow from catalog → mapping → load; Studio loads leave unmasked sensitive fields out by default.
 - **Human-in-the-loop everywhere.** Drafts, diffs, and reviews; nothing hits the database without an explicit save.
 
 ---
@@ -58,13 +58,13 @@ Source DB ──introspect──▶ schema ──auto-derive──▶ ontology �
 
 ```bash
 pipx install 'r2g-arango[postgres,ui]'
-r2g source add shop postgresql "$PG_CONN"
+r2g source add --name shop --type postgresql --conn "$PG_CONN"
 r2g source snapshot shop
 r2g ui        # open the Mapping Studio
 ```
 
 **Tech:** Python · Typer CLI · FastAPI + web UI · psycopg / python-arango · Polars · structlog · optional `[llm]`, `[kafka]`, `[snowflake]`, `[clickhouse]`, `[openmetadata]` extras.
 
-**Links:** GitHub `ArthurKeen/r2g-arango` · full roadmap in `docs/PRD.md` · License: Apache 2.0
+**Links:** GitHub `arango-solutions-org/r2g-arango` · full roadmap in `docs/PRD.md` · License: Apache 2.0
 
 > Useful for evaluating relational-to-graph migration with ArangoDB and as a starting point for production pipelines — not itself production-hardened software.
