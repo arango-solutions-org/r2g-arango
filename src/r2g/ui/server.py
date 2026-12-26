@@ -39,7 +39,7 @@ from r2g.catalog import (
     OntologyDependencyError,
     validate_project_name,
 )
-from r2g.config import ConfigManager, validate_config
+from r2g.config import ConfigManager, unloaded_tables, validate_config
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.env_refs import (
     ENV_REFS_ENV,
@@ -1858,7 +1858,7 @@ def create_app(
                 config = body.mapping
                 mapping_source = "draft"
 
-            issues = validate_config(snap.schema_data, config)
+            issues = validate_config(snap.schema_data, config, for_load=True)
             if issues:
                 raise HTTPException(
                     status_code=422,
@@ -1969,7 +1969,8 @@ def create_app(
         try:
             config = ConfigManager.load_config(project.mapping_config_path)
             issues = validate_config(snap.schema_data, config)
-            return {"valid": len(issues) == 0, "issues": issues}
+            return {"valid": len(issues) == 0, "issues": issues,
+                    "warnings": unloaded_tables(config)}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -1986,7 +1987,8 @@ def create_app(
         try:
             draft_config = MappingConfig.model_validate(body)
             issues = validate_config(snap.schema_data, draft_config)
-            return {"valid": len(issues) == 0, "issues": issues}
+            return {"valid": len(issues) == 0, "issues": issues,
+                    "warnings": unloaded_tables(draft_config)}
         except Exception as e:
             # Surface the exception as a validation issue rather than a 500
             return {"valid": False, "issues": [f"Draft parse error: {e}"]}
@@ -2071,7 +2073,7 @@ def create_app(
         new_config = ConfigManager.load_config(project.mapping_config_path)
         # Checked as a load checks it: an expression that cannot be evaluated here would
         # otherwise be sent to ArangoDB as AQL, unchecked by the gate or the policy.
-        issues = validate_config(snap.schema_data, new_config)
+        issues = validate_config(snap.schema_data, new_config, for_load=True)
         if issues:
             raise HTTPException(status_code=400, detail={"validation_errors": issues})
         # The same gate as a load: what was loaded is the gated mapping, so the saved one
@@ -2552,7 +2554,7 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to load mapping config: {e}")
 
-        issues = validate_config(snap.schema_data, config)
+        issues = validate_config(snap.schema_data, config, for_load=True)
         if issues:
             raise HTTPException(status_code=400, detail={"validation_errors": issues})
 

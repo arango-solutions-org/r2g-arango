@@ -4843,6 +4843,11 @@ async function validateMapping() {
       });
       html += '</ul>';
     }
+    const warnings = result.warnings || [];
+    if (warnings.length) {
+      html += '<p>Exports only; a load refuses it:</p><ul class="issue-list">'
+        + warnings.map(w => `<li>${escHtml(w)}</li>`).join('') + '</ul>';
+    }
     openModal('Validation Result', html);
   } catch (e) {
     toast('Validation failed: ' + e.message, 'error');
@@ -6812,9 +6817,9 @@ function _menuTargetCollection(collKey) {
   return [
     { label: 'Rename collection\u2026', icon: '\u270E', onClick: () => promptRenameCollection(collKey),
       hint: 'Change the target collection name. If the target is already loaded, saving offers an in-place rename migration.' },
-    { label: isEdge ? 'Convert to document collection' : 'Convert to edge collection',
+    { label: isEdge ? 'Convert to document collection' : 'Convert to edge collection (exports only)',
       icon: '\u21C4', onClick: () => toggleCollectionType(collKey),
-      hint: isEdge ? 'Treat this as a vertex (document) collection instead of an edge.' : 'Treat this table as an edge collection (its two foreign keys become _from / _to endpoints).' },
+      hint: isEdge ? 'Treat this as a vertex (document) collection instead of an edge.' : 'Export this table as a link, not a class. A load refuses such a mapping: to load the rows, keep a document collection.' },
     '-',
     { label: 'Add edge from this collection\u2026', icon: '\u2192', onClick: () => beginAddEdgeFrom(targetName),
       hint: 'Start drawing a new edge originating from this collection to another target vertex.' },
@@ -8203,7 +8208,7 @@ async function requestValidation() {
       // Fallback to saved-state validation if draft endpoint not present
       result = await apiFetch(`/api/projects/${currentProject}/validate`, { method: 'POST' });
     }
-    const issues = result.issues || result.errors || [];
+    const issues = (result.issues || result.errors || []).concat(result.warnings || []);
     _validationState.issuesByEntity = _bucketIssues(issues);
     _validationState.lastRunAt = Date.now();
     paintValidationBadges();

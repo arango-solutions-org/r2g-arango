@@ -186,3 +186,27 @@ def shared_edge_collection():
     expected = [{"edge_collection": "links", "from_vertex_collections": ["orders"],
                  "to_vertex_collections": ["users", "products"]}]
     return schema, config, expected
+
+
+@pytest.fixture
+def _cli_logging(monkeypatch):
+    """Keep r2g's logger off CliRunner's stream, which closes after the invocation (a
+    cached logger pointed at it breaks every later test that logs)."""
+    import sys
+
+    import structlog
+
+    def _stderr(*_args, **_kwargs) -> None:
+        structlog.configure(
+            wrapper_class=structlog.make_filtering_bound_logger(0),
+            logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+            cache_logger_on_first_use=False,
+        )
+
+    monkeypatch.setattr("r2g.log.setup_logging", _stderr)
+    monkeypatch.setattr("r2g.main.setup_logging", _stderr)
+    _stderr()
+    # r2g.main's module logger may already be bound to a stream an earlier test closed.
+    monkeypatch.setattr("r2g.main.log", structlog.get_logger("r2g.main"))
+    yield
+    structlog.reset_defaults()
