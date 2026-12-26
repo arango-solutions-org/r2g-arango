@@ -28,6 +28,12 @@ into a graph, and it measures this with evidence rather than opinion. It answers
 The scorecard does not claim that r2g leads anything. The baseline below shows that r2g has
 not yet produced the evidence a leadership claim needs. That gap is the main finding.
 
+**Changed since this baseline (checked 2026-12-26; scores not revised).** r2g is at 0.23.0. The
+`migrate-config` defect is still open, now as
+[arango-solutions-org/r2g-arango#200](https://github.com/arango-solutions-org/r2g-arango/issues/200).
+Eight source types are registered; `delta`, for change capture only, came in 0.20.0. RSA 0.9.1
+fixed the value samplers described under dimension 3.
+
 ## Current result: 34.0 / 100 (baseline, 2026-10-14)
 
 | # | Dimension | Weight | Level | Contribution |

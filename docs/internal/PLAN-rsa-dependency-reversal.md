@@ -1,13 +1,11 @@
 # Plan & Decision: relational-schema-analyzer dependency reversal (Phase 10, Stage 2)
 
-> **Status: DEFERRED (July 2026).** Companion to PRD §"Phase 10: Ontology
-> derivation". Stage 1 (the deterministic `--engine rsa` ontology engine, shipped
-> in r2g-arango 0.3.0) is done. Stage 2 — the *dependency reversal* in which r2g
-> imports its introspection core back from
-> [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer)
-> (RSA) and deletes the duplicated modules — is **deferred**. This document
-> records *why* (the two codebases have diverged in both directions), and the
-> concrete, migration-aware path that would unblock it.
+> **Status: COMPLETE, descoped (0.4.0, August 2026).** Companion to PRD §"Phase 10: Ontology
+> derivation". [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer)
+> (RSA) is a core dependency: r2g's physical types, FK-inference engine and value samplers come
+> from it. The introspection connectors stay in r2g by decision; Plan B in
+> [PLAN-key-identification.md](PLAN-key-identification.md) would reopen that. Sections 1–3 record
+> why the reversal was first deferred in July 2026; section 4 has the status of each step.
 
 ## 1. Background
 
