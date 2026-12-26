@@ -4,6 +4,8 @@ services:
     # the r2g CLI (PG_USER/PG_PASSWORD/...) can't accidentally override them.
     image: postgres:16
     container_name: r2g-test-postgres
+    # Change capture reads a logical replication slot (tests/integration/test_pg_capture_live.py).
+    command: ["postgres", "-c", "wal_level=logical"]
     environment:
       POSTGRES_USER: r2g
       POSTGRES_PASSWORD: r2g_test_2026
