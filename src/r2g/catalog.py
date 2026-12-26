@@ -14,7 +14,13 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer
 
 from r2g.log import get_logger
-from r2g.security import CredentialCipher, load_secret_key, refuse_masked, require_database
+from r2g.security import (
+    CredentialCipher,
+    is_system_database,
+    load_secret_key,
+    refuse_masked,
+    require_database,
+)
 from r2g.types import Classification, Schema
 
 logger = get_logger(__name__)
@@ -785,7 +791,7 @@ class CatalogManager:
             target = catalog.targets.get(target_name)
             if target is None:
                 raise ValueError(f"Target '{target_name}' not found")
-            if target.database.lower() == "_system":
+            if is_system_database(target.database):
                 raise ValueError("Projects require a dedicated target database, not '_system'")
             arango_endpoint = target.endpoint
             arango_database = target.database

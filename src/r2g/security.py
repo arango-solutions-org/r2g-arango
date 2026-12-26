@@ -565,17 +565,21 @@ def require_database(name: str | None) -> str:
     return name
 
 
-def refuse_system_database(name: str) -> str:
-    """Refuse ArangoDB's own ``_system`` as the database to load into (PRD §5).
+def is_system_database(name: str | None) -> bool:
+    """Whether ``name`` reaches ArangoDB's own ``_system`` database (PRD §5).
 
     The client puts the name into the URL as it is, so ``%5Fsystem`` and
-    ``x/../_system`` reach ``_system`` too: any part of the path that decodes to it is
-    refused.
+    ``x/../_system`` reach it too: any part of the path that decodes to it counts.
     """
-    path = name
+    path = name or ""
     while (decoded := unquote(path)) != path:
         path = decoded
-    if any(part.strip().lower() == "_system" for part in re.split(r"[/\\?#]", path)):
+    return any(part.strip().lower() == "_system" for part in re.split(r"[/\\?#]", path))
+
+
+def refuse_system_database(name: str) -> str:
+    """Refuse ``_system`` as the database to load into (PRD §5)."""
+    if is_system_database(name):
         raise ValueError(
             "r2g does not load into _system, where ArangoDB keeps its own accounts and "
             "settings; name a dedicated database"

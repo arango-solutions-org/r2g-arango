@@ -25,7 +25,7 @@ from r2g.forge.dialects import arango
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.main import app
 from r2g.security import refuse_system_database
-from r2g.types import MappingConfig, Schema
+from r2g.types import CollectionMapping, Column, MappingConfig, Schema, Table
 from r2g.ui.server import create_app
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -234,3 +234,28 @@ def test_mcp_load_refuses_a_project_saved_with_system(mcp_catalog, files, monkey
     monkeypatch.setattr("r2g.connectors.arango_writer.open_client", no_connection)
     assert "does not load into _system" in mcp_server.start_load("p")["error"]
     assert mcp_catalog.get_history() == []
+
+
+@pytest.mark.parametrize("database", ["_system", "%5Fsystem", "x/../_system"])
+def test_the_studio_refuses_system_for_a_project_and_a_migration(tmp_path, files, database):
+    catalog = CatalogManager(str(tmp_path))
+    catalog.add_source("s", "postgresql", "postgresql://u@h/db")
+    table = Table(name="a", columns=[Column(name="id", data_type="integer", is_nullable=False)],
+                  primary_key=["id"])
+    snapshot = catalog.create_snapshot("s", Schema(tables={"a": table}))
+    catalog.create_project("p", "s", str(files / "mapping.yaml"), schema_snapshot_id=snapshot.id,
+                           arango_database=database)
+    # What was loaded had one more collection than the mapping has now, so there is work to do.
+    catalog.set_loaded_mapping("p", MappingConfig(
+        collections={"a": CollectionMapping(source_table="a", target_collection="a")},
+    ).model_dump(mode="json"))
+    catalog.add_target("sys", "http://h", database)
+    client = TestClient(create_app(catalog_dir=str(tmp_path)), base_url="http://localhost")
+
+    made = client.post("/api/projects", json={"name": "q", "source_name": "s", "target_name": "sys"})
+    linked = client.patch("/api/projects/p", json={"target_name": "sys"})
+    for refused in (made, linked):
+        assert refused.status_code == 400 and "not '_system'" in refused.json()["detail"]
+    migrated = client.post("/api/projects/p/migrate", json={"dry_run": True})
+    assert migrated.status_code == 400
+    assert migrated.json()["detail"] == "Refusing to migrate the '_system' database."

@@ -29,9 +29,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did. Every command with `--database` exits 2, dry runs and import scripts included, whether the
   name came from the option or from `ARANGO_DB`. The MCP tools `create_project` and `add_target`
   return an error, and `start_load` refuses a project saved with `_system` earlier. Spellings that
-  the client resolves to `_system`, such as `%5Fsystem`, are refused too. **To upgrade:** load into a
-  dedicated database; a graph already in `_system` stays there, and `introspect_target_graph` still
-  reads it. The Python library still accepts `_system` when named.
+  the client resolves to `_system`, such as `%5Fsystem`, are refused too, in the Studio as well.
+  **To upgrade:** load into a dedicated database; a graph already in `_system` stays there, and
+  `introspect_target_graph` still reads it. The Python library still accepts `_system` when named.
 
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
 
