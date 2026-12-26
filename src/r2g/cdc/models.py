@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,8 @@ class ChangeEvent(BaseModel):
         lsn: PostgreSQL Log Sequence Number for ordering.
         timestamp: Wall-clock time of the transaction commit.
         transaction_id: PostgreSQL transaction ID (xid) for grouping.
+        unsent_columns: Columns of an UPDATE whose value the source did not send,
+            because it is large and did not change. They are absent from new_row.
     """
 
     operation: ChangeOperation
@@ -43,6 +45,7 @@ class ChangeEvent(BaseModel):
     lsn: Optional[str] = None
     timestamp: Optional[datetime] = None
     transaction_id: Optional[int] = None
+    unsent_columns: List[str] = Field(default_factory=list)
 
     @property
     def is_insert(self) -> bool:
@@ -78,7 +81,9 @@ class ArangoOperation(str, Enum):
 class ArangoDelta(BaseModel):
     """A single mutation to apply to ArangoDB.
 
-    Produced by the DeltaTransformer from a ChangeEvent.
+    Produced by the DeltaTransformer from a ChangeEvent. ``keep_fields`` are the fields of
+    a REPLACE that ``document`` lacks because the source did not send what they are made
+    from; the write keeps the stored document's values for them.
     """
 
     operation: ArangoOperation
@@ -86,6 +91,7 @@ class ArangoDelta(BaseModel):
     is_edge: bool = False
     document: Dict[str, Any] = Field(default_factory=dict)
     key: Optional[str] = None
+    keep_fields: List[str] = Field(default_factory=list)
 
     @property
     def effective_key(self) -> str:

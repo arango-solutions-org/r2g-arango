@@ -21,6 +21,7 @@ import json
 from typing import Any
 
 from r2g.cdc.models import ChangeEvent, ChangeOperation
+from r2g.cdc.parsers import settle_unsent
 from r2g.log import get_logger
 
 logger = get_logger(__name__)
@@ -37,6 +38,16 @@ _FLAT_OP_MAP = {
     "UPDATE": ChangeOperation.UPDATE,
     "DELETE": ChangeOperation.DELETE,
 }
+
+
+#: What Debezium writes for a large PostgreSQL value an UPDATE did not change, by its default
+#: ``unavailable.value.placeholder``: as text, as an array's only element, and in base64
+#: for ``bytea``.
+_DEBEZIUM_UNAVAILABLE: tuple[Any, ...] = (
+    "__debezium_unavailable_value",
+    ["__debezium_unavailable_value"],
+    "X19kZWJleml1bV91bmF2YWlsYWJsZV92YWx1ZQ==",
+)
 
 
 class DebeziumParser:
@@ -106,17 +117,20 @@ class DebeziumParser:
         tx_id = source.get("txId")
 
         before = payload.get("before")
-        after = payload.get("after")
+        after = payload.get("after") or {}
+        unsent = [name for name, value in after.items() if value in _DEBEZIUM_UNAVAILABLE]
 
-        return ChangeEvent(
+        event = ChangeEvent(
             operation=operation,
             schema_name=schema_name,
             table_name=table_name,
-            new_row=after if after else None,
+            new_row={k: v for k, v in after.items() if k not in unsent} or None,
             old_row=before if before else None,
             lsn=lsn,
             transaction_id=tx_id,
         )
+        settle_unsent(event, unsent)
+        return event
 
     def parse_batch(
         self, messages: list[str | bytes | dict[str, Any]]

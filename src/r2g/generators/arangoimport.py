@@ -11,6 +11,7 @@ from typing import Literal
 from r2g.config import _base_pg_type_name, edge_end_collection, pg_type_to_json_type
 from r2g.connectors.base import table_output_file
 from r2g.log import get_logger
+from r2g.pg_values import key_differs_from_text
 from r2g.security import one_line, redact_connection_string, require_database, without_userinfo
 from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
@@ -1277,8 +1278,31 @@ class CsvImportGenerator:
         # A table mapped to two collections is loaded twice but named once.
         return tuple(dict.fromkeys(found))
 
+    def key_text_columns(self) -> tuple[str, ...]:
+        """``table.column`` for every key column whose text in a PostgreSQL dump is not what
+        the other loads put in ``_key`` (a boolean is ``t`` there and ``True`` here)."""
+        found: list[str] = []
+        for mapping in self.config.collections.values():
+            table = self.schema.tables.get(mapping.source_table)
+            if table is None or mapping.collection_type != "document":
+                continue
+            keyed_by = mapping.key_fields or table.primary_key
+            found += [f"{table.name}.{c.name}" for c in table.columns
+                      if c.name in keyed_by and key_differs_from_text(c.data_type)]
+        return tuple(dict.fromkeys(found))
+
     def text_conversion_warnings(self) -> tuple[str, ...]:
         """The script's ``# WARNING`` text, also shown by Studio and the CLI."""
+        keys = self.key_text_columns()
+        return self._nullable_text_warnings() + ((
+            "this script puts these key columns in _key as the CSV file writes them, and a "
+            "PostgreSQL dump writes them unlike stream, transform-all and cdc-start do: "
+            + ", ".join(keys)
+            + ". Change capture would not find these documents. Use JSONL mode if you "
+            "will run it, or will load the table another way.",
+        ) if keys else ())
+
+    def _nullable_text_warnings(self) -> tuple[str, ...]:
         columns = self.nullable_text_columns()
         if not columns:
             return ()

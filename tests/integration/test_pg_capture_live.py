@@ -73,7 +73,8 @@ def _documents(db, config) -> dict[str, list[dict]]:
     }
 
 
-def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str]):
+def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str],
+                          plugin: str = "test_decoding", configure=lambda config: None):
     """Load the tables *ddl* makes, capture *changes*, then load again from scratch.
 
     Returns ``(documents after capture, documents after the fresh load, capture stats)``.
@@ -85,14 +86,21 @@ def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: lis
         conn.execute(ddl)
         schema = PostgresConnector(source).get_schema()
         config = ConfigManager.generate_default_config(schema)
+        configure(config)
 
         def load() -> None:
             StreamingPipeline(arango_writer=writer, schema=schema, config=config,
                               pg_conn_string=source, drop_collections=True).run()
 
         handler = CDCHandler(writer, schema, config)
-        listener = PGReplicationListener(source, handler, slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
-        listener.setup()
+        listener = PGReplicationListener(source, handler, plugin=plugin,
+                                         slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
+        try:
+            listener.setup()
+        except psycopg.Error as err:
+            if plugin == "test_decoding":
+                raise
+            pytest.skip(f"{plugin} is not usable on this server: {err}")
         try:
             load()
             for change in changes:
@@ -149,3 +157,136 @@ def test_text_that_looks_like_the_plugins_own_syntax(source, writer, arango_test
         "UPDATE note SET tail = 'new' WHERE id = 1",  # the text is now in the old row too
     ])
     assert captured == fresh
+
+
+def _big(seed: str) -> str:
+    """SQL for 9600 characters, which PostgreSQL stores apart from the row."""
+    return f"(SELECT string_agg(md5('{seed}' || i::text), '') FROM generate_series(1, 300) i)"
+
+
+ARTICLE = f"""
+    CREATE TABLE article (id int PRIMARY KEY, title text, body text, tags text[]);
+    ALTER TABLE article ALTER body SET STORAGE EXTERNAL, ALTER tags SET STORAGE EXTERNAL;
+    INSERT INTO article SELECT 1, 'old', {_big('a')}, ARRAY[{_big('b')}, 'x'];
+"""
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+@pytest.mark.parametrize("identity", ["DEFAULT", "FULL"])
+def test_a_large_value_the_source_does_not_resend(source, writer, arango_test_db, plugin, identity):
+    """PostgreSQL leaves a large unchanged value out of an UPDATE. The document's copy was
+    replaced by the text unchanged-toast-datum, or lost with wal2json."""
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, f"""
+        {ARTICLE}
+        ALTER TABLE article REPLICA IDENTITY {identity};
+    """, [
+        "UPDATE article SET title = 'new' WHERE id = 1",
+        f"UPDATE article SET body = {_big('c')} WHERE id = 1",
+        "UPDATE article SET title = 'newer' WHERE id = 1",
+        "INSERT INTO article VALUES (2, 'unchanged-toast-datum', 'unchanged-toast-datum', NULL)",
+    ], plugin=plugin)
+    assert captured == fresh
+    assert len(captured["article"][0]["body"]) == 9600 and stats.deltas_failed == 0
+
+
+def test_fields_made_from_a_large_value_are_kept(source, writer, arango_test_db):
+    from r2g.types import FieldExpression
+
+    def configure(config):
+        article = config.collections["article"]
+        article.field_mappings = {"tags": "keywords"}
+        article.field_expressions = [
+            FieldExpression(target="body_hash", expression="MD5(@body)", sources=["body"])]
+
+    captured, fresh, _ = captured_and_reloaded(source, writer, arango_test_db, ARTICLE, [
+        "UPDATE article SET title = 'new' WHERE id = 1",
+    ], configure=configure)
+    assert captured == fresh
+    assert captured["article"][0]["body_hash"] and captured["article"][0]["keywords"]
+
+
+#: A value of each type whose text can differ from what the driver returns, and some of the rest.
+KEYS = {
+    "num": ("numeric(10,2)", "1.50", "20.00"), "tiny": ("numeric", "0.00000001", "3"),
+    "big": ("numeric(30,0)", "123456789012345678901", "5"),
+    "dbl": ("double precision", "1", "1e20"), "rl": ("real", "1.1", "2"),
+    "bool": ("boolean", "true", "false"), "i8": ("bigint", "9007199254740993", "7"),
+    "tstz": ("timestamptz", "'2026-01-02 03:04:05.5+00'", "'2026-07-02 03:04:05+00'"),
+    "ts": ("timestamp", "'2026-01-02 03:04:05.25'", "'2026-01-02'"),
+    "tm": ("time", "'03:04:05.5'", "'03:04'"), "day": ("date", "'2026-01-02'", "'2026-01-03'"),
+    "iv": ("interval", "'1 day 2 hours'", "'1 mon'"),
+    "u": ("uuid", f"'{uuid.UUID(int=1)}'", f"'{uuid.UUID(int=2)}'"),
+    "by": ("bytea", "'\\xdead'", "'\\x00'"), "ip": ("inet", "'10.0.0.1'", "'10.0.0.0/8'"),
+    "vc": ("varchar(20)", "'1.50'", "'a b'"), "ch": ("char(3)", "'ab'", "'c'"),
+    "bits": ("bit(4)", "B'0101'", "B'1111'"),
+}
+
+
+def _every_type() -> tuple[str, list[str]]:
+    """Two tables per type, one keyed by it and one pointing at that, and a table without a
+    key, which is keyed by every column."""
+    ddl, changes = [], []
+    for name, (kind, one, two) in KEYS.items():
+        ddl += [f"CREATE TABLE p_{name} (k {kind} PRIMARY KEY, v text)",
+                f"CREATE TABLE c_{name} (id int PRIMARY KEY, k {kind} REFERENCES p_{name})",
+                f"INSERT INTO p_{name} VALUES ({one}, 'old'), ({two}, 'gone')",
+                f"INSERT INTO c_{name} VALUES (1, {one})"]
+        changes += [f"UPDATE p_{name} SET v = 'new' WHERE k = {one}",
+                    f"UPDATE c_{name} SET k = k WHERE id = 1",
+                    f"DELETE FROM p_{name} WHERE k = {two}"]
+    columns = ", ".join(f"{n} {kind}" for n, (kind, _, _) in KEYS.items())
+    ddl += [f"CREATE TABLE keyless ({columns}, arr numeric(4,1), js jsonb)",
+            "ALTER TABLE keyless REPLICA IDENTITY FULL"]
+    ones, twos = (", ".join(v[i] for v in KEYS.values()) for i in (1, 2))
+    ddl += [f"INSERT INTO keyless VALUES ({ones}, 1, '{{\"a\": 1.5}}'), ({twos}, NULL, '[]')"]
+    changes += ["DELETE FROM keyless WHERE num = 1.50",
+                f"INSERT INTO keyless VALUES ({ones}, 2.5, '{{\"a\": [true]}}')"]
+    return ";".join(ddl), changes
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Kolkata"])
+def test_every_key_type_has_one_key(source, writer, arango_test_db, monkeypatch, plugin, zone):
+    """An update of a row keyed by ``1.50`` wrote a second document, ``1.5``, and its delete
+    found none."""
+    monkeypatch.setenv("PGTZ", zone)
+    ddl, changes = _every_type()
+    captured, fresh, stats = captured_and_reloaded(
+        source, writer, arango_test_db, ddl, changes, plugin=plugin)
+    assert captured == fresh
+    assert stats.deltas_failed == 0 and len(fresh["keyless"]) == 2
+    assert all(len(fresh[f"p_{n}"]) == 1 for n in KEYS)
+
+
+def test_transform_all_writes_the_same_keys(source, writer, arango_test_db, tmp_path):
+    import json
+
+    import psycopg
+    from typer.testing import CliRunner
+
+    from r2g.main import app
+
+    with psycopg.connect(source, autocommit=True) as conn:
+        conn.execute(_every_type()[0])
+    connector = PostgresConnector(source)
+    schema = connector.get_schema()
+    config = ConfigManager.generate_default_config(schema)
+    StreamingPipeline(arango_writer=writer, schema=schema, config=config, pg_conn_string=source,
+                      drop_collections=True).run()
+    with connector.open_session() as session:
+        for table in schema.tables:
+            session.dump_table_to_csv(table, tmp_path / "in" / f"{table}.csv")
+    schema.save_to_file(str(tmp_path / "schema.json"))
+    ConfigManager.save_config(config, str(tmp_path / "mapping.yaml"))
+    result = CliRunner().invoke(app, [
+        "transform-all", "--schema", str(tmp_path / "schema.json"), "--config",
+        str(tmp_path / "mapping.yaml"), "--input-dir", str(tmp_path / "in"),
+        "--output-dir", str(tmp_path / "out")])
+    assert result.exit_code == 0, result.output
+    ends = ("_key", "_from", "_to")
+    streamed = {name: sorted([d.get(e) for e in ends] for d in docs)
+                for name, docs in _documents(arango_test_db[1], config).items()}
+    written = {name: sorted([d.get(e) for e in ends] for d in map(
+        json.loads, (tmp_path / "out" / f"{name}.jsonl").read_text().splitlines()))
+        for name in streamed}
+    assert written == streamed

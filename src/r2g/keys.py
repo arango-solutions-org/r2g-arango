@@ -22,6 +22,8 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from r2g.pg_values import key_value
+
 #: Source types ``r2g source suggest-keys`` can profile, with the schema used when
 #: --schema is absent. Each needs a sampler that implements key profiling AND can be
 #: governed (budget, per-query timeout, query tag, stats) -- relational-schema-analyzer's
@@ -96,6 +98,10 @@ def row_key_columns(table: Any, *, key_fields: Sequence[str] | None) -> list[str
     return list(table.primary_key) or [c.name for c in table.columns]
 
 
+def _data_type(table: Any, column: str) -> str:
+    return next((c.data_type for c in table.columns if c.name == column), "")
+
+
 def row_key(
     table: Any, row: Mapping[str, Any], separator: str, *, key_fields: Sequence[str] | None
 ) -> str:
@@ -105,6 +111,9 @@ def row_key(
     else by the table's primary key. A table with neither is keyed by every column in
     schema order, so its rows get a deterministic key that its edges can reference (an
     auto-generated key gave those edges nothing to point at).
+
+    A value that comes as text, from change capture or a dump file, is first read as its
+    column's type, so every path gives one row the key ``stream`` gives it.
     """
     identity = list(key_fields or ()) or list(table.primary_key)
     if identity:
@@ -114,14 +123,14 @@ def row_key(
             if val is None:
                 error = UnkeyableRowError if key_fields else ValueError
                 raise error(f"Row missing key value for column '{col}': {row}")
-            parts.append(sanitize_key_component(val))
+            parts.append(sanitize_key_component(key_value(val, _data_type(table, col))))
         return separator.join(parts)
     # shortcut: identical rows of a key-less table share one key and collapse to one
     # document, as do distinct rows whose values join to the same key (("x_y", "z") and
     # ("x", "y_z")), as composite PKs already do; key by a source row id instead if such
     # a table must keep duplicates.
     key = separator.join(
-        _NULL_COMPONENT if row.get(c.name) is None else sanitize_key_component(row[c.name])
+        _NULL_COMPONENT if row.get(c.name) is None else sanitize_key_component(key_value(row[c.name], c.data_type))
         for c in table.columns
     )
     # ArangoDB caps _key at 254 bytes; leave room for an LPG label prefix.
