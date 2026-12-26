@@ -86,7 +86,7 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 
 14. **MCP `start_load` shares the Studio's load.** `mcp_server.py:655` against
     `ui/server.py:2538-2770`. Run, on one project through both: MCP ignores the linked
-    target's user and password, loads a column the Studio withholds, writes to `_system`,
+    target's user and password, loads a column the Studio withholds,
     passes a MySQL URL as a PostgreSQL one, keeps no DLQ, and does not record the loaded
     mapping, so a later Studio migration compares against a stale one. Move target
     resolution, validation, the gate, the connector and the records into one load service;
@@ -196,8 +196,8 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 
 - **17. `_system` as the default database.** PRD line 191 says new targets do not default to
   it, and nothing does any more: the CLI and the MCP server (#242), the Studio API, the
-  library and the Forge's loader scripts require a name. Undecided: whether CLI and MCP
-  loads refuse `_system` when it is named. Recommended: they do.
+  library and the Forge's loader scripts require a name. Decided 2026-12-26: the CLI and the
+  MCP server also refuse `_system` when it is named, as Studio loads do.
 - **38. A mapping without PostgreSQL.** The CLI has no way from another registered source to a
   schema file, so the Snowflake quick start goes through the Studio. Recommended:
   `generate-config --source NAME`.

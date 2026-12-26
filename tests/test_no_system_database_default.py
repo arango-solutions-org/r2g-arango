@@ -1,4 +1,5 @@
-"""Nothing in r2g picks ArangoDB's ``_system`` database for the user (PRD §5).
+"""Nothing in r2g picks ArangoDB's ``_system`` database for the user, and the CLI and the
+MCP server refuse it when it is named (PRD §5).
 
 ``_system`` holds ArangoDB's own accounts and settings. A load that forgot ``--database``
 used to write a graph into it without a word, so the name is now required.
@@ -23,6 +24,7 @@ from r2g.connectors.arango_writer import ArangoWriter
 from r2g.forge.dialects import arango
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.main import app
+from r2g.security import refuse_system_database
 from r2g.types import MappingConfig, Schema
 from r2g.ui.server import create_app
 
@@ -170,3 +172,65 @@ def test_the_forge_loader_stops_without_arango_db(tmp_path, bulk):
     env = {k: v for k, v in os.environ.items() if k != "ARANGO_DB"}
     done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode == 2 and "ARANGO_DB" in done.stderr
+
+
+@pytest.mark.parametrize("name", [
+    "_system", "_SYSTEM", " _system ", "%5Fsystem", "%255Fsystem", "x/../_system", "x%2F..%2F_system",
+    "_system/", "_system?x", "_system#x",
+])
+def test_every_spelling_of_system_is_refused(name):
+    with pytest.raises(ValueError, match="does not load into _system"):
+        refuse_system_database(name)
+
+
+@pytest.mark.parametrize("name", ["shop", "my_system", "_system2", "system", "100%"])
+def test_other_names_are_accepted_unchanged(name):
+    assert refuse_system_database(name) == name
+
+
+def _required_arguments(command):
+    """Something for each other required argument, so only the database can be at fault."""
+    for param in command.params:
+        if param.required and "--database" not in param.opts:
+            yield from ([param.opts[0], "x"] if param.opts[0].startswith("-") else ["x"])
+
+
+@pytest.mark.parametrize("from_env", [False, True])
+@pytest.mark.parametrize("name", WITH_DATABASE)
+def test_every_command_refuses_system(name, from_env, tmp_path):
+    args = [*name.split(), *_required_arguments(COMMANDS[name])]
+    env = {"ARANGO_DB": "_system" if from_env else "shop", "R2G_CATALOG_DIR": str(tmp_path)}
+    result = CliRunner().invoke(app, args if from_env else [*args, "--database", "_system"], env=env)
+    assert result.exit_code == 2, result.output
+    assert "Invalid value for" in click.unstyle(result.output)
+    assert "_system" in click.unstyle(result.output)
+
+
+@pytest.fixture
+def mcp_catalog(tmp_path, monkeypatch):
+    catalog = CatalogManager(str(tmp_path))
+    catalog.add_source("s", "postgresql", "postgresql://u@h/db")
+    monkeypatch.setattr(mcp_server, "_get_catalog", lambda: catalog)
+    return catalog
+
+
+def test_mcp_tools_refuse_system(mcp_catalog):
+    for refused in (
+        mcp_server.create_project("p", "s", "/m.yaml", "_system"),
+        mcp_server.add_target("t", "_system"),
+    ):
+        assert "does not load into _system" in refused["error"]
+    assert not mcp_catalog.list_targets() and not mcp_catalog.list_projects()
+
+
+def test_mcp_load_refuses_a_project_saved_with_system(mcp_catalog, files, monkeypatch):
+    snapshot = mcp_catalog.create_snapshot("s", Schema(tables={}))
+    mcp_catalog.create_project("p", "s", str(files / "mapping.yaml"), schema_snapshot_id=snapshot.id,
+                               arango_database="_system")
+
+    def no_connection(*args, **kwargs):
+        raise AssertionError("connected")
+
+    monkeypatch.setattr("r2g.connectors.arango_writer.open_client", no_connection)
+    assert "does not load into _system" in mcp_server.start_load("p")["error"]
+    assert mcp_catalog.get_history() == []

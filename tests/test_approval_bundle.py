@@ -155,6 +155,13 @@ def test_a_mapping_that_does_not_fit_the_snapshot_is_refused(catalog):
         build_bundle(catalog, "crm", snowflake=SNOWFLAKE)
 
 
+@pytest.mark.parametrize("name", ["_system", "%5Fsystem"])
+def test_the_system_database_is_refused(catalog, name):
+    catalog.update_target(catalog.get_project("crm").target_name, database=name)
+    with pytest.raises(BundleError, match="does not load into _system"):
+        build_bundle(catalog, "crm", snowflake=SNOWFLAKE)
+
+
 def test_another_source_type_is_refused(catalog):
     catalog.update_source("crm", source_type="postgresql")
     with pytest.raises(BundleError, match="only for Snowflake"):

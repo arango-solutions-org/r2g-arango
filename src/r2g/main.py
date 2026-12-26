@@ -30,7 +30,7 @@ from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger, log_to, scrub_root_handlers, setup_logging
-from r2g.security import redact_connection_string
+from r2g.security import redact_connection_string, refuse_system_database
 from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
@@ -70,6 +70,14 @@ app.add_typer(forge_app, name="forge")
 app.add_typer(bundle_app, name="bundle")
 console = Console()
 log = get_logger(__name__)
+
+
+def _not_system_database(value: str) -> str:
+    """Every ``--database`` option's check, wherever the name came from."""
+    try:
+        return refuse_system_database(value)
+    except ValueError as err:
+        raise typer.BadParameter(str(err)) from err
 
 
 def _version_callback(value: bool) -> None:
@@ -535,7 +543,10 @@ def generate_import(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option(..., "--database", "-d", help="Database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="Database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     on_duplicate: str = typer.Option("ignore", "--on-duplicate", help="arangoimport --on-duplicate value"),
@@ -599,7 +610,10 @@ def generate_csv_import(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option(..., "--database", "-d", help="Database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="Database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="arangoimport --on-duplicate value"),
@@ -1279,7 +1293,10 @@ def stream(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option(..., "--database", "-d", help="ArangoDB database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="ArangoDB database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     batch_size: int = typer.Option(10000, "--batch-size", "-b", help="Rows per batch"),
@@ -2308,7 +2325,7 @@ def cdc_start(
     ),
     database: str = typer.Option(
         ..., "--database",
-        help="ArangoDB database name", envvar="ARANGO_DB",
+        help="ArangoDB database name", envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option(
         "root", "--username",
@@ -2728,7 +2745,7 @@ def kafka_start(
     ),
     database: str = typer.Option(
         ..., "--database",
-        help="ArangoDB database name", envvar="ARANGO_DB",
+        help="ArangoDB database name", envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option("root", "--username", help="ArangoDB username"),
     password: str = typer.Option("", "--password", help="ArangoDB password"),
@@ -2954,7 +2971,10 @@ def selective_reload_cmd(
     endpoint: str = typer.Option(
         "http://localhost:8529", "--endpoint", help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option(..., "--database", "-d", help="ArangoDB database", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="ArangoDB database",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing"),
@@ -4506,7 +4526,10 @@ def project_create(
     source: str = typer.Option(..., "--source", help="Source name"),
     mapping: str = typer.Option(..., "--mapping", help="Path to mapping config"),
     endpoint: str = typer.Option("http://localhost:8529", "--endpoint", help="ArangoDB endpoint URL"),
-    database: str = typer.Option(..., "--database", help="ArangoDB database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", help="ArangoDB database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
 ) -> None:
     """Create a new project."""
     try:
@@ -5156,7 +5179,7 @@ def target_add(
         "http://localhost:8529", "--endpoint", help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT",
     ),
     database: str = typer.Option(
-        ..., "--database", help="ArangoDB database name", envvar="ARANGO_DB",
+        ..., "--database", help="ArangoDB database name", envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option(
         "root", "--username", help="ArangoDB username", envvar="ARANGO_USER",
