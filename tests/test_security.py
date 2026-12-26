@@ -782,7 +782,7 @@ class TestCatalogEncryption:
 
     def test_target_empty_password_stays_empty(self, tmp_catalog_dir):
         mgr = CatalogManager(tmp_catalog_dir)
-        mgr.add_target(name="g", password="")
+        mgr.add_target(name="g", password="", database="graphdb")
         assert mgr.get_target("g").password == ""
         on_disk = (tmp_catalog_dir / "catalog.json").read_text()
         assert '"password": ""' in on_disk

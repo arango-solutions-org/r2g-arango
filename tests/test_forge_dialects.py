@@ -400,9 +400,9 @@ class TestArangoDialect:
         the previous ontology's edge definitions.
 
         Regression: it skipped ``create_graph`` whenever a graph of that name
-        existed. GRAPH_NAME is a constant and ARANGO_DB defaults to _system, so
-        a second ontology imported its collections, kept the OLD edge
-        definitions, and exited 0 — the analyzer then read stale relationships.
+        existed. GRAPH_NAME is a constant, so in one database a second ontology
+        imported its collections, kept the OLD edge definitions, and exited 0 —
+        the analyzer then read stale relationships.
 
         This is a cheap canary on the script's shape and runs without a
         database. The assertion that actually pins the behaviour is

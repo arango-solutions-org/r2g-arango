@@ -249,7 +249,7 @@ class TestRetryLogic:
         mock_db.collection.return_value = mock_coll
         mock_client_cls.return_value.db.return_value = mock_db
 
-        w = ArangoWriter(max_retries=3)
+        w = ArangoWriter(max_retries=3, database="graphdb")
         w.connect()
         result = w.import_batch("test", [{"_key": "1"}])
 
@@ -266,7 +266,7 @@ class TestRetryLogic:
         mock_db.collection.return_value = mock_coll
         mock_client_cls.return_value.db.return_value = mock_db
 
-        w = ArangoWriter(max_retries=2)
+        w = ArangoWriter(max_retries=2, database="graphdb")
         w.connect()
         with pytest.raises(ConnectionError):
             w.import_batch("test", [{"_key": "1"}])
@@ -287,7 +287,7 @@ class TestRetryLogic:
         mock_db.collection.return_value = mock_coll
         mock_client_cls.return_value.db.return_value = mock_db
 
-        w = ArangoWriter(max_retries=3)
+        w = ArangoWriter(max_retries=3, database="graphdb")
         w.connect()
         w.import_batch("test", [{"_key": "1"}])
 
@@ -302,7 +302,7 @@ class TestRetryLogic:
         mock_db.collection.return_value = mock_coll
         mock_client_cls.return_value.db.return_value = mock_db
 
-        w = ArangoWriter(max_retries=3)
+        w = ArangoWriter(max_retries=3, database="graphdb")
         w.connect()
         with pytest.raises(ValueError, match="bad data"):
             w.import_batch("test", [{"_key": "1"}])

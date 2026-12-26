@@ -135,7 +135,7 @@ class TestProjectCRUD:
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
         mgr.create_snapshot("pg1", sample_schema)
-        proj = mgr.create_project("my_project", "pg1", "mapping.yaml")
+        proj = mgr.create_project("my_project", "pg1", "mapping.yaml", arango_database="graphdb")
         assert proj.name == "my_project"
         assert proj.source_name == "pg1"
         assert proj.schema_snapshot_id != ""
@@ -144,7 +144,7 @@ class TestProjectCRUD:
     def test_create_project_missing_source_raises(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         with pytest.raises(ValueError, match="not found"):
-            mgr.create_project("proj", "no_source", "mapping.yaml")
+            mgr.create_project("proj", "no_source", "mapping.yaml", arango_database="graphdb")
 
     @pytest.mark.parametrize(
         "name",
@@ -161,19 +161,19 @@ class TestProjectCRUD:
         mgr.add_source("pg1", "postgresql", "conn")
 
         with pytest.raises(ValueError, match="Invalid project name"):
-            mgr.create_project(name, "pg1", "mapping.yaml")
+            mgr.create_project(name, "pg1", "mapping.yaml", arango_database="graphdb")
 
     def test_create_project_no_snapshot(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        proj = mgr.create_project("proj", "pg1", "mapping.yaml")
+        proj = mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         assert proj.schema_snapshot_id == ""
 
     def test_list_projects(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        mgr.create_project("proj_a", "pg1", "a.yaml")
-        mgr.create_project("proj_b", "pg1", "b.yaml")
+        mgr.create_project("proj_a", "pg1", "a.yaml", arango_database="graphdb")
+        mgr.create_project("proj_b", "pg1", "b.yaml", arango_database="graphdb")
         projects = mgr.list_projects()
         names = {p.name for p in projects}
         assert names == {"proj_a", "proj_b"}
@@ -181,7 +181,7 @@ class TestProjectCRUD:
     def test_get_project(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        mgr.create_project("proj", "pg1", "mapping.yaml")
+        mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         proj = mgr.get_project("proj")
         assert proj is not None
         assert proj.name == "proj"
@@ -192,7 +192,7 @@ class TestProjectCRUD:
         proj = mgr.create_project(
             "proj", "pg1", "mapping.yaml",
             mapping_name="Customer 360",
-            mapping_description="People + orders graph",
+            mapping_description="People + orders graph", arango_database="graphdb",
         )
         assert proj.mapping_name == "Customer 360"
         assert proj.mapping_description == "People + orders graph"
@@ -200,7 +200,7 @@ class TestProjectCRUD:
     def test_update_project_metadata_bumps_updated_at(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        created = mgr.create_project("proj", "pg1", "mapping.yaml")
+        created = mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         updated = mgr.update_project(
             "proj", mapping_name="Renamed", mapping_description="desc"
         )
@@ -213,7 +213,7 @@ class TestProjectCRUD:
     def test_update_project_ignores_name_kwarg(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        mgr.create_project("proj", "pg1", "mapping.yaml")
+        mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         updated = mgr.update_project("proj", name="hacked", mapping_name="ok")
         assert updated.name == "proj"
         assert updated.mapping_name == "ok"
@@ -226,7 +226,7 @@ class TestProjectCRUD:
     def test_touch_project_updates_timestamp(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        created = mgr.create_project("proj", "pg1", "mapping.yaml")
+        created = mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         mgr.touch_project("proj")
         touched = mgr.get_project("proj")
         assert touched.updated_at >= created.updated_at
@@ -238,7 +238,7 @@ class TestProjectCRUD:
     def test_delete_project_removes_record(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        mgr.create_project("proj", "pg1", "mapping.yaml")
+        mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         assert mgr.delete_project("proj") is True
         assert mgr.get_project("proj") is None
         # Persisted: a fresh manager should not see it either.
@@ -247,7 +247,7 @@ class TestProjectCRUD:
     def test_delete_project_cascades_load_history(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        mgr.create_project("proj", "pg1", "mapping.yaml")
+        mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         mgr.start_load("proj", "full")
         mgr.start_load("other", "full")
         assert mgr.delete_project("proj") is True
@@ -321,7 +321,7 @@ class TestProjectCRUD:
                 "proj",
                 "pg1",
                 "mapping.yaml",
-                schema_snapshot_id=wrong.id,
+                schema_snapshot_id=wrong.id, arango_database="graphdb",
             )
 
 
@@ -373,7 +373,7 @@ class TestOntologyCatalog:
             "proj",
             "pg1",
             "mapping.yaml",
-            ontology_id=ontology.id,
+            ontology_id=ontology.id, arango_database="graphdb",
         )
 
         assert project.ontology_id == ontology.id
@@ -450,7 +450,7 @@ class TestCatalogPersistence:
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "postgresql://u:p@h/d", description="main", owner="bob")
         mgr.create_snapshot("pg1", sample_schema)
-        mgr.create_project("proj", "pg1", "mapping.yaml")
+        mgr.create_project("proj", "pg1", "mapping.yaml", arango_database="graphdb")
         mgr.start_load("proj", "full")
 
         mgr2 = CatalogManager(catalog_dir=tmp_path)
@@ -492,7 +492,7 @@ class TestMappingPathExpansion:
 
     def test_tilde_is_expanded_on_create(self, tmp_path):
         mgr = self._mk(tmp_path)
-        project = mgr.create_project("p", "src", "~/.r2g/projects/p/mapping.yaml")
+        project = mgr.create_project("p", "src", "~/.r2g/projects/p/mapping.yaml", arango_database="graphdb")
         assert not project.mapping_config_path.startswith("~")
         assert project.mapping_config_path == str(
             Path("~/.r2g/projects/p/mapping.yaml").expanduser()
@@ -501,7 +501,7 @@ class TestMappingPathExpansion:
     def test_tilde_in_an_existing_catalog_is_expanded_on_load(self, tmp_path):
         """Catalogs written before the validator existed self-heal."""
         mgr = self._mk(tmp_path)
-        mgr.create_project("p", "src", "/tmp/p/mapping.yaml")
+        mgr.create_project("p", "src", "/tmp/p/mapping.yaml", arango_database="graphdb")
         catalog_file = Path(mgr.catalog_path) if hasattr(mgr, "catalog_path") else None
         if catalog_file is None or not catalog_file.exists():
             candidates = list((tmp_path / "catalog").rglob("catalog.json"))
@@ -518,5 +518,5 @@ class TestMappingPathExpansion:
 
     def test_absolute_and_relative_paths_are_untouched(self, tmp_path):
         mgr = self._mk(tmp_path)
-        assert mgr.create_project("a", "src", "/abs/x.yaml").mapping_config_path == "/abs/x.yaml"
-        assert mgr.create_project("r", "src", "rel/x.yaml").mapping_config_path == "rel/x.yaml"
+        assert mgr.create_project("a", "src", "/abs/x.yaml", "http://h", "graphdb").mapping_config_path == "/abs/x.yaml"
+        assert mgr.create_project("r", "src", "rel/x.yaml", "http://h", "graphdb").mapping_config_path == "rel/x.yaml"

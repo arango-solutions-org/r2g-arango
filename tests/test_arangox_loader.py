@@ -31,13 +31,13 @@ needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash
 @pytest.fixture
 def csv_arangox(ecommerce_config, ecommerce_schema) -> CsvImportGenerator:  # noqa: F811
     return CsvImportGenerator(
-        ecommerce_config, ecommerce_schema, password="baked-pw", loader="arangox"
+        ecommerce_config, ecommerce_schema, password="baked-pw", loader="arangox", database="graphdb"
     )
 
 
 @pytest.fixture
 def jsonl_arangox(ecommerce_config) -> ArangoImportGenerator:  # noqa: F811
-    return ArangoImportGenerator(ecommerce_config, password="baked-pw", loader="arangox")
+    return ArangoImportGenerator(ecommerce_config, password="baked-pw", loader="arangox", database="graphdb")
 
 
 def _flat(script: str) -> str:
@@ -57,16 +57,16 @@ def _invocations(script: str) -> list[list[str]]:
 
 class TestLoaderChoice:
     def test_arangoimport_is_the_default(self, ecommerce_config, ecommerce_schema):  # noqa: F811
-        assert CsvImportGenerator(ecommerce_config, ecommerce_schema).loader == "arangoimport"
-        assert ArangoImportGenerator(ecommerce_config).loader == "arangoimport"
+        assert CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb").loader == "arangoimport"
+        assert ArangoImportGenerator(ecommerce_config, database="graphdb").loader == "arangoimport"
 
     @pytest.mark.parametrize("make", ["csv", "jsonl"])
     def test_an_unknown_loader_is_refused(self, make, ecommerce_config, ecommerce_schema):  # noqa: F811
         with pytest.raises(ValueError, match="loader must be one of"):
             if make == "csv":
-                CsvImportGenerator(ecommerce_config, ecommerce_schema, loader="arangoimportx")
+                CsvImportGenerator(ecommerce_config, ecommerce_schema, loader="arangoimportx", database="graphdb")
             else:
-                ArangoImportGenerator(ecommerce_config, loader="arangoimportx")
+                ArangoImportGenerator(ecommerce_config, loader="arangoimportx", database="graphdb")
 
 
 class TestCsvCommands:
@@ -107,8 +107,8 @@ class TestCsvCommands:
     ):
         """arangox stores an empty number or boolean as null; arangoimport loses the row."""
         args = (ecommerce_config, ecommerce_schema)
-        arangox = CsvImportGenerator(*args, loader="arangox")._datatype_flags("orders")
-        default = CsvImportGenerator(*args)._datatype_flags("orders")
+        arangox = CsvImportGenerator(*args, loader="arangox", database="graphdb")._datatype_flags("orders")
+        default = CsvImportGenerator(*args, database="graphdb")._datatype_flags("orders")
         assert "referrer_id=number" in arangox
         assert "referrer_id=number" not in default
         # Nullable text stays untyped under both: typed string, a NULL becomes "".
@@ -166,7 +166,7 @@ class TestOverwrite:
         self, loader, ecommerce_schema  # noqa: F811
     ):
         """A second --overwrite would delete the edges the first import loaded."""
-        generator = CsvImportGenerator(_shared_edges_config(), ecommerce_schema, loader=loader)
+        generator = CsvImportGenerator(_shared_edges_config(), ecommerce_schema, loader=loader, database="graphdb")
         edges = generator.build_edge_specs(overwrite=True)
         assert [spec.target_collection for spec in edges] == ["links", "links"]
         assert [_empties(spec) for spec in edges] == [True, False]
@@ -174,7 +174,7 @@ class TestOverwrite:
     def test_jsonl_empties_a_shared_collection_every_time(self):
         """Both imports load the same file, which holds every row; without the flag the
         second would collide with the first under --on-duplicate error."""
-        edges = ArangoImportGenerator(_shared_edges_config(), loader="arangox").build_edge_specs(
+        edges = ArangoImportGenerator(_shared_edges_config(), loader="arangox", database="graphdb").build_edge_specs(
             overwrite=True
         )
         assert len({spec.command for spec in edges}) == 1
@@ -186,7 +186,7 @@ class TestOverwrite:
             t: CollectionMapping(source_table=t, target_collection="parties")
             for t in ("customers", "products")
         })
-        specs = CsvImportGenerator(config, ecommerce_schema, loader=loader).build_document_specs()
+        specs = CsvImportGenerator(config, ecommerce_schema, loader=loader, database="graphdb").build_document_specs()
         assert [_empties(spec) for spec in specs] == [True, False]
 
     @pytest.mark.parametrize("make", ["csv_arangox", "jsonl_arangox"])
@@ -195,7 +195,7 @@ class TestOverwrite:
         assert script.index("\nrequire_arangox\n") < script.index("\nrun_arangox ")
 
     def test_arangoimport_scripts_call_nothing_of_arangox(self, ecommerce_config, ecommerce_schema):  # noqa: F811
-        script = CsvImportGenerator(ecommerce_config, ecommerce_schema).render_script()
+        script = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb").render_script()
         assert "arangox" not in script and "check_emptied" not in script
         assert "--overwrite true" in _flat(script)
 
@@ -217,14 +217,14 @@ class TestGraphStep:
 
     def test_relationships_sharing_a_collection_are_one_definition(self):
         config = _shared_edges_config()
-        script = ArangoImportGenerator(config, loader="arangox").render_script(graph_name="g")
+        script = ArangoImportGenerator(config, loader="arangox", database="graphdb").render_script(graph_name="g")
         assert "--edge-definition 'links:orders->customers,products'" in _flat(script)
 
     def test_a_mapping_without_edges_names_its_collections_as_orphans(self):
         config = MappingConfig(collections={
             "customers": CollectionMapping(source_table="customers", target_collection="customers"),
         })
-        script = ArangoImportGenerator(config, loader="arangox").render_script(graph_name="g")
+        script = ArangoImportGenerator(config, loader="arangox", database="graphdb").render_script(graph_name="g")
         assert "--orphan-collection customers" in _flat(script)
 
     @pytest.mark.parametrize("name", ["a:b", "a,b", "a->b", " padded"])
@@ -238,7 +238,7 @@ class TestGraphStep:
                                   to_collection="customers", from_field="customer_id", to_field="id")],
         )
         with pytest.raises(ValueError, match="cannot be written in an arangox --edge-definition"):
-            ArangoImportGenerator(config, loader="arangox").render_script(graph_name="g")
+            ArangoImportGenerator(config, loader="arangox", database="graphdb").render_script(graph_name="g")
 
 
 class TestJsonlCommands:

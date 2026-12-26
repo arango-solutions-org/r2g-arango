@@ -195,9 +195,9 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 ## 4. Decisions
 
 - **17. `_system` as the default database.** PRD line 191 says new targets do not default to
-  it. The CLI and the MCP server now require a database name (#242). Still defaulting to
-  `_system`: the Studio API's project and target requests, and the library. Undecided:
-  whether CLI and MCP loads refuse `_system` when it is named. Recommended: they do.
+  it, and nothing does any more: the CLI and the MCP server (#242), the Studio API, the
+  library and the Forge's loader scripts require a name. Undecided: whether CLI and MCP
+  loads refuse `_system` when it is named. Recommended: they do.
 - **38. A mapping without PostgreSQL.** The CLI has no way from another registered source to a
   schema file, so the Snowflake quick start goes through the Studio. Recommended:
   `generate-config --source NAME`.

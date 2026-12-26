@@ -1956,7 +1956,7 @@ function renderTargets(targets) {
       return `
         <div class="source-item" data-target="${_htmlEscape(t.name)}" title="${_htmlEscape(t.endpoint)} / ${_htmlEscape(t.database)}">
           <div>
-            <div class="source-name">${_htmlEscape(t.database || '_system')}</div>
+            <div class="source-name">${_htmlEscape(t.database)}</div>
             <div class="source-type">${_htmlEscape(t.name)}<span class="target-meta">${_htmlEscape(meta)}</span></div>
           </div>
           <button class="btn-sm" onclick="event.stopPropagation();introspectTarget(this.closest('.source-item').dataset.target)" title="Introspect target graph">Intro</button>

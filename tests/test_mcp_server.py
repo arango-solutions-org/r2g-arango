@@ -29,7 +29,7 @@ def project_catalog(seeded_catalog, sample_schema, tmp_path):
     config = ConfigManager.generate_default_config(sample_schema)
     mapping_path = str(tmp_path / "mapping.yaml")
     ConfigManager.save_config(config, mapping_path)
-    seeded_catalog.create_project("demo", "test_pg", mapping_path)
+    seeded_catalog.create_project("demo", "test_pg", mapping_path, arango_database="graphdb")
     return seeded_catalog
 
 

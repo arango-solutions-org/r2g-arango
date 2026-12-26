@@ -358,7 +358,7 @@ class TestStreamingLoad:
 
 class TestWriterDeleteKeys:
     def test_removes_ignoring_missing_and_counts_what_went(self):
-        writer = ArangoWriter(max_retries=0)
+        writer = ArangoWriter(max_retries=0, database="graphdb")
         db = MagicMock()
         db.aql.execute.return_value = iter(["a", None])
         writer._db = db
@@ -368,7 +368,7 @@ class TestWriterDeleteKeys:
         assert db.aql.execute.call_args.kwargs["bind_vars"] == {"@c": "C", "keys": ["a", "b"]}
 
     def test_nothing_to_remove_sends_nothing(self):
-        writer = ArangoWriter(max_retries=0)
+        writer = ArangoWriter(max_retries=0, database="graphdb")
         writer._db = MagicMock()
         assert writer.delete_keys("C", []) == 0
         writer._db.aql.execute.assert_not_called()
@@ -430,12 +430,12 @@ class TestTransformCommands:
 class TestCsvDirect:
     def test_delete_is_refused_whatever_the_loader(self):
         for loader in ("arangoimport", "arangox"):
-            gen = CsvImportGenerator(_config(), _schema(), loader=loader)
+            gen = CsvImportGenerator(_config(), _schema(), loader=loader, database="graphdb")
             with pytest.raises(CsvDirectUnsupportedError, match="cannot leave out"):
                 gen._refuse_unfaithful_mapping()
 
     def test_keep_is_not_refused_for_it(self):
-        gen = CsvImportGenerator(_config("keep", cases="keep"), _schema(), loader="arangox")
+        gen = CsvImportGenerator(_config("keep", cases="keep"), _schema(), loader="arangox", database="graphdb")
         gen._refuse_unfaithful_mapping()
 
     def test_soft_deletes_lists_the_delete_tables(self):

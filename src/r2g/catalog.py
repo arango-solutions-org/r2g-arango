@@ -14,7 +14,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer
 
 from r2g.log import get_logger
-from r2g.security import CredentialCipher, load_secret_key, refuse_masked
+from r2g.security import CredentialCipher, load_secret_key, refuse_masked, require_database
 from r2g.types import Classification, Schema
 
 logger = get_logger(__name__)
@@ -108,7 +108,7 @@ class SourceConfig(BaseModel):
 class TargetConfig(BaseModel):
     name: str
     endpoint: str = "http://localhost:8529"
-    database: str = "_system"
+    database: str
     username: str = "root"
     password: str = ""
     description: str = ""
@@ -250,7 +250,7 @@ class Project(BaseModel):
     #: projects into a literal ``~`` directory wherever r2g happened to be run.
     mapping_config_path: str
     arango_endpoint: str = "http://localhost:8529"
-    arango_database: str = "_system"
+    arango_database: str
     arango_username: str = "root"
     target_name: str | None = None
     ontology_id: str | None = None
@@ -752,7 +752,7 @@ class CatalogManager:
         source_name: str,
         mapping_config_path: str,
         arango_endpoint: str = "http://localhost:8529",
-        arango_database: str = "_system",
+        arango_database: str | None = None,
         arango_username: str = "root",
         mapping_name: str = "",
         mapping_description: str = "",
@@ -792,6 +792,7 @@ class CatalogManager:
             arango_username = target.username
         else:
             refuse_masked(arango_endpoint=arango_endpoint)
+            arango_database = require_database(arango_database)
         now = _now()
         project = Project(
             name=name,
@@ -1008,7 +1009,7 @@ class CatalogManager:
         self,
         name: str,
         endpoint: str = "http://localhost:8529",
-        database: str = "_system",
+        database: str | None = None,
         username: str = "root",
         password: str = "",
         description: str = "",
@@ -1018,6 +1019,7 @@ class CatalogManager:
         if name in catalog.targets:
             raise ValueError(f"Target '{name}' already exists")
         refuse_masked(endpoint=endpoint, password=password)
+        database = require_database(database)
         now = _now()
         target = TargetConfig(
             name=name,

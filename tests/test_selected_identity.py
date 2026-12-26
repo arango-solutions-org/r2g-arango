@@ -189,7 +189,7 @@ class TestEveryBuilder:
 
     def test_csv_direct_refuses_a_selected_identity(self):
         """arangoimport keys documents by the primary key and turns a NULL into ""."""
-        gen = CsvImportGenerator(_config(["contact_id"]), _schema())
+        gen = CsvImportGenerator(_config(["contact_id"]), _schema(), database="graphdb")
         with pytest.raises(CsvDirectUnsupportedError, match="selected identity"):
             gen._refuse_unfaithful_mapping()
 
@@ -298,7 +298,7 @@ class TestLoadable:
         mgr = CatalogManager(str(cat))
         mgr.add_source("src", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("src", _schema())
-        mgr.create_project("proj", "src", mapping)
+        mgr.create_project("proj", "src", mapping, arango_database="graphdb")
         with patch("r2g.ui.server.StreamingPipeline"), patch("r2g.ui.server.ArangoWriter"):
             r = TestClient(create_app(catalog_dir=str(cat)), base_url="http://localhost").post(
                 "/api/projects/proj/load", json={})

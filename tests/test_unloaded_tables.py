@@ -110,7 +110,7 @@ class TestStudioAndMcp:
         mgr = CatalogManager(str(catalog))
         mgr.add_source("src", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("src", _schema())
-        mgr.create_project("proj", "src", str(files / "mapping.yaml"))
+        mgr.create_project("proj", "src", str(files / "mapping.yaml"), arango_database="graphdb")
         with patch("r2g.ui.server.StreamingPipeline"), patch("r2g.ui.server.ArangoWriter"):
             client = TestClient(create_app(catalog_dir=str(catalog)), base_url="http://localhost")
             client.mgr = mgr

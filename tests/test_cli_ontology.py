@@ -83,7 +83,7 @@ def project(tmp_path, monkeypatch):
     config = ConfigManager.generate_default_config(schema)
     mapping_path = tmp_path / "mapping.yaml"
     ConfigManager.save_config(config, str(mapping_path))
-    mgr.create_project("proj", "shop", str(mapping_path))
+    mgr.create_project("proj", "shop", str(mapping_path), arango_database="graphdb")
     monkeypatch.setattr("r2g.main._get_catalog", lambda: CatalogManager(str(catalog_dir)))
     return "proj", str(mapping_path)
 

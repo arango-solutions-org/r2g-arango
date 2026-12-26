@@ -125,9 +125,10 @@ _LOADER_TEMPLATE = '''#!/usr/bin/env python3
 
 Loads forge.collections.json + forge.rows.json (from this script's directory,
 or --dir) into an ArangoDB database. Connection comes from the environment:
-ARANGO_ENDPOINT (default http://localhost:8529), ARANGO_DB (default _system),
-ARANGO_USER (default root), ARANGO_PASSWORD (default empty). Idempotent:
-collections are created if missing and documents replaced on duplicate key.
+ARANGO_ENDPOINT (default http://localhost:8529), ARANGO_DB (required; the
+database must already exist), ARANGO_USER (default root), ARANGO_PASSWORD
+(default empty). Idempotent: collections are created if missing and documents
+replaced on duplicate key.
 Requires python-arango.
 """
 
@@ -170,11 +171,16 @@ def main() -> int:
     with open(os.path.join(args.dir, "forge.rows.json"), encoding="utf-8") as fh:
         rows = json.load(fh)
 
+    database = os.environ.get("ARANGO_DB", "").strip()
+    if not database:
+        print("Set ARANGO_DB to the database to load into; there is no default", file=sys.stderr)
+        return 2
+
     from arango import ArangoClient
 
     client = ArangoClient(hosts=os.environ.get("ARANGO_ENDPOINT", "http://localhost:8529"))
     db = client.db(
-        os.environ.get("ARANGO_DB", "_system"),
+        database,
         username=os.environ.get("ARANGO_USER", "root"),
         password=os.environ.get("ARANGO_PASSWORD", ""),
     )
@@ -187,9 +193,8 @@ def main() -> int:
             db.create_collection(edge["name"], edge=True)
     graph = manifest.get("graph")
     if graph and graph["edgeDefinitions"]:
-        # Recreate rather than skip. The graph name is a fixed constant and
-        # ARANGO_DB defaults to _system, so loading a second ontology into the
-        # same database previously imported the new collections and left the
+        # Recreate rather than skip. The graph name is a fixed constant, so
+        # loading a second ontology into the same database previously imported the new collections and left the
         # PREVIOUS ontology's edge definitions attached — exiting 0, with the
         # analyzer then reading relationships that no longer exist.
         # drop_collections=False: the documents were just imported above.
@@ -233,9 +238,10 @@ script's directory, or --dir) into an ArangoDB database, after creating the
 collections and graph forge.collections.json declares. Reads one file at a
 time and imports it in batches of --batch documents, so memory stays bounded
 by the batch, not the data. Connection comes from the environment:
-ARANGO_ENDPOINT (default http://localhost:8529), ARANGO_DB (default _system),
-ARANGO_USER (default root), ARANGO_PASSWORD (default empty). Idempotent:
-collections are created if missing and documents replaced on duplicate key.
+ARANGO_ENDPOINT (default http://localhost:8529), ARANGO_DB (required; the
+database must already exist), ARANGO_USER (default root), ARANGO_PASSWORD
+(default empty). Idempotent: collections are created if missing and documents
+replaced on duplicate key.
 Requires python-arango.
 """
 
@@ -273,11 +279,16 @@ def main() -> int:
     with open(os.path.join(args.dir, "forge.bulk.json"), encoding="utf-8") as fh:
         bulk = json.load(fh)
 
+    database = os.environ.get("ARANGO_DB", "").strip()
+    if not database:
+        print("Set ARANGO_DB to the database to load into; there is no default", file=sys.stderr)
+        return 2
+
     from arango import ArangoClient
 
     client = ArangoClient(hosts=os.environ.get("ARANGO_ENDPOINT", "http://localhost:8529"))
     db = client.db(
-        os.environ.get("ARANGO_DB", "_system"),
+        database,
         username=os.environ.get("ARANGO_USER", "root"),
         password=os.environ.get("ARANGO_PASSWORD", ""),
     )

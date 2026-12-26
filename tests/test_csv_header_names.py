@@ -205,7 +205,7 @@ def test_a_csv_direct_rename_names_the_column_as_arangoimport_reads_it(folder):
         },
         edges=[],
     )
-    specs = CsvImportGenerator(config, schema, data_dir=str(folder)).build_document_specs()
+    specs = CsvImportGenerator(config, schema, data_dir=str(folder), database="graphdb").build_document_specs()
     args = shlex.split(specs[0].command.replace("\\\n", " "))
     translations = [args[i + 1] for i, arg in enumerate(args) if arg == "--translate"]
     assert f"{ODD}=label" in translations
