@@ -483,7 +483,7 @@ def create_app(
         entry = _running_loads.get(load_id)
         return entry if entry is not None and entry.get("project") == name else None
 
-    def _target_at(endpoint: str, database: str) -> Any:
+    def _target_at(endpoint: str, database: str | None) -> Any:
         """The registered target at ``endpoint`` and ``database``, if any."""
         for _tgt in catalog.list_targets():
             if (_tgt.endpoint.rstrip("/") == (endpoint or "").rstrip("/")
@@ -3058,7 +3058,8 @@ class ProjectCreateRequest(BaseModel):
     # imported. The persisted location is always derived server-side.
     mapping_config_path: str = ""
     arango_endpoint: str = "http://localhost:8529"
-    arango_database: str = "_system"
+    #: Required unless ``target_name`` supplies it.
+    arango_database: str | None = None
     mapping_name: str = ""
     mapping_description: str = ""
     #: A registered target to write to; its endpoint and database replace the two above.
@@ -3163,7 +3164,7 @@ class TargetCreateRequest(BaseModel):
     endpoint: str = "http://localhost:8529"
     #: A registered target to take the endpoint from, in place of ``endpoint``.
     endpoint_from: str | None = None
-    database: str = "_system"
+    database: str = Field(pattern=r"\S")
     username: str = "root"
     password: str = ""
     description: str = ""

@@ -134,11 +134,11 @@ def generator(ecommerce_config, ecommerce_schema) -> CsvImportGenerator:
 class TestInvalidOnDuplicate:
     def test_raises_value_error(self, ecommerce_config, ecommerce_schema):
         with pytest.raises(ValueError, match="on_duplicate"):
-            CsvImportGenerator(ecommerce_config, ecommerce_schema, on_duplicate="bad")
+            CsvImportGenerator(ecommerce_config, ecommerce_schema, on_duplicate="bad", database="graphdb")
 
     @pytest.mark.parametrize("valid", ["error", "update", "replace", "ignore"])
     def test_valid_values_accepted(self, ecommerce_config, ecommerce_schema, valid):
-        gen = CsvImportGenerator(ecommerce_config, ecommerce_schema, on_duplicate=valid)
+        gen = CsvImportGenerator(ecommerce_config, ecommerce_schema, on_duplicate=valid, database="graphdb")
         assert gen.on_duplicate == valid
 
 
@@ -192,7 +192,7 @@ class TestBuildDocCommand:
         ecommerce_config.collections["customers"].field_mappings = {
             "name": "displayName"
         }
-        gen = CsvImportGenerator(ecommerce_config, ecommerce_schema)
+        gen = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb")
         cmd = self._normalize(
             gen._build_doc_command(
                 "customers",
@@ -210,7 +210,7 @@ class TestBuildDocCommand:
         ecommerce_config.collections["customers"].field_mappings = {
             "id": "customerId"
         }
-        gen = CsvImportGenerator(ecommerce_config, ecommerce_schema)
+        gen = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb")
         cmd = self._normalize(
             gen._build_doc_command(
                 "customers",
@@ -448,7 +448,7 @@ class TestSilentRowLossGuard:
         through ``run_import``, which fails when the count is not zero.
         """
         plan = CsvImportGenerator(
-            ecommerce_config, ecommerce_schema, password="pw"
+            ecommerce_config, ecommerce_schema, password="pw", database="graphdb"
         ).build_plan(graph_name="demo")
 
         invocations = [
@@ -472,7 +472,7 @@ class TestSilentRowLossGuard:
     ):
         """A guard defined after the first call would be a runtime error."""
         plan = CsvImportGenerator(
-            ecommerce_config, ecommerce_schema, password="pw"
+            ecommerce_config, ecommerce_schema, password="pw", database="graphdb"
         ).build_plan(graph_name="demo")
         definition = plan.script.index("run_import() {")
         # shlex.quote leaves a simple collection name unquoted.
@@ -484,7 +484,7 @@ class TestSilentRowLossGuard:
     ):
         """orders.customer_id is NOT NULL; orders.referrer_id is nullable."""
         script = CsvImportGenerator(
-            ecommerce_config, ecommerce_schema, password="pw"
+            ecommerce_config, ecommerce_schema, password="pw", database="graphdb"
         ).render_script()
 
         assert "run_import orders_to_customers strict " in script
@@ -650,7 +650,7 @@ def test_baked_in_password_reaches_the_client_tool(
     with HTTP 401.
     """
     script = CsvImportGenerator(
-        ecommerce_config, ecommerce_schema, password="baked-pw"
+        ecommerce_config, ecommerce_schema, password="baked-pw", database="graphdb"
     ).render_script()
     preamble = script[: script.index("# === Document collections ===")]
     probe = preamble + '\nbash -c \'printf "%s" "${ARANGO_PASSWORD-UNSET}"\'\n'
@@ -694,7 +694,7 @@ class TestStructuredCsvPreview:
             ecommerce_config,
             ecommerce_schema,
             endpoint="http://admin:sentinel-target-secret@localhost:8529",
-            password="sentinel-password",
+            password="sentinel-password", database="graphdb",
         )
         plan = generator.build_plan()
         assert plan.data_dir == "./dumps"
@@ -714,7 +714,7 @@ class TestStructuredCsvPreview:
         plan = CsvImportGenerator(
             ecommerce_config,
             ecommerce_schema,
-            data_dir=artifact_dir,
+            data_dir=artifact_dir, database="graphdb",
         ).build_plan()
         command = shlex.split(
             plan.documents[0].command.replace(" \\\n    ", " ")
@@ -731,7 +731,7 @@ class TestStructuredCsvPreview:
             ecommerce_config,
             ecommerce_schema,
             endpoint="http://admin:target-secret@localhost:8529",
-            password="password-secret",
+            password="password-secret", database="graphdb",
         ).build_plan(graph_name="demo")
 
         assert plan.graph_script.startswith("#!/usr/bin/env bash")
@@ -748,7 +748,7 @@ class TestStructuredCsvPreview:
             "name": "display_name"
         }
         plan = CsvImportGenerator(
-            ecommerce_config, ecommerce_schema
+            ecommerce_config, ecommerce_schema, database="graphdb"
         ).build_plan()
         # The only warning is the nullable-text one, which the fixture's
         # customers.email and orders.notes always produce.
@@ -767,7 +767,7 @@ class TestStructuredCsvPreview:
             "customers"
         ].target_collection = "Customer"
         plan = CsvImportGenerator(
-            ecommerce_config, ecommerce_schema
+            ecommerce_config, ecommerce_schema, database="graphdb"
         ).build_plan()
         edge = plan.edges[0]
         assert "Purchase/" in edge.command
@@ -780,13 +780,13 @@ class TestStructuredCsvPreview:
     ):
         config = ecommerce_config.model_copy(update={"graph_layout": "lpg"})
         with pytest.raises(ValueError, match="does not support LPG"):
-            CsvImportGenerator(config, ecommerce_schema).build_plan()
+            CsvImportGenerator(config, ecommerce_schema, database="graphdb").build_plan()
 
 
 class TestFromSampleSchema:
     def test_generate_from_auto_config(self, ecommerce_schema, tmp_path):
         config = ConfigManager.generate_default_config(ecommerce_schema)
-        gen = CsvImportGenerator(config, ecommerce_schema)
+        gen = CsvImportGenerator(config, ecommerce_schema, database="graphdb")
         path = str(tmp_path / "import.sh")
         content = gen.generate_csv_script(path, graph_name="ecom_graph")
         assert "customers" in content
@@ -800,7 +800,7 @@ class TestCsvDirectRefusesUnfaithfulMappings:
     cannot reproduce must refuse, never load the column unmasked or unfiltered."""
 
     def _refusal(self, config, schema, **kwargs) -> str:
-        gen = CsvImportGenerator(config, schema, **kwargs)
+        gen = CsvImportGenerator(config, schema, database="graphdb", **kwargs)
         with pytest.raises(CsvDirectUnsupportedError) as plan_err:
             gen.build_plan()
         with pytest.raises(CsvDirectUnsupportedError) as script_err:
@@ -858,7 +858,7 @@ class TestCsvDirectRefusesUnfaithfulMappings:
             FieldExpression(target="name", sources=["name"]),
             FieldExpression(target="email"),
         ]
-        plan = CsvImportGenerator(ecommerce_config, ecommerce_schema).build_plan()
+        plan = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb").build_plan()
         # The only warning is the nullable-text one, which the fixture's
         # customers.email and orders.notes always produce.
         assert all("nullable text columns" in w for w in plan.warnings)
@@ -922,7 +922,7 @@ class TestTextColumns:
         ]:
             customers.columns.append(Column(name=name, data_type=data_type, is_nullable=True))
 
-        named = CsvImportGenerator(ecommerce_config, ecommerce_schema).nullable_text_columns()
+        named = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb").nullable_text_columns()
 
         assert named == ("customers.email", "customers.tier", "customers.flags", "orders.notes")
 
@@ -931,7 +931,7 @@ class TestTextColumns:
             source_table="customers", target_collection="vip_customers"
         )
 
-        named = CsvImportGenerator(ecommerce_config, ecommerce_schema).nullable_text_columns()
+        named = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb").nullable_text_columns()
 
         assert named == ("customers.email", "orders.notes")
 
@@ -941,7 +941,7 @@ class TestTextColumns:
                 if col.data_type == "text":
                     col.is_nullable = False
 
-        plan = CsvImportGenerator(ecommerce_config, ecommerce_schema).build_plan()
+        plan = CsvImportGenerator(ecommerce_config, ecommerce_schema, database="graphdb").build_plan()
 
         assert plan.warnings == ()
         assert "# WARNING" not in plan.script
@@ -957,7 +957,7 @@ def test_composite_key_merge_uses_the_mapping_separator(ecommerce_config, ecomme
     from r2g.transformers.node_transformer import NodeTransformer
 
     config = ecommerce_config.model_copy(update={"key_separator": sep})
-    gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps")
+    gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps", database="graphdb")
     cmd = " ".join(gen._build_doc_command("order_items", "order_items").split())
     assert f"_key=[order_id]{sep}[product_id]" in cmd
 
@@ -974,7 +974,7 @@ def test_composite_edge_endpoints_use_the_mapping_separator(
     ecommerce_config, ecommerce_schema, sep,
 ):
     config = ecommerce_config.model_copy(update={"key_separator": sep})
-    gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps")
+    gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps", database="graphdb")
     cmd = " ".join(gen._build_edge_command(
         "orders", "test_edge", "orders", "targets", ["customer_id", "referrer_id"]).split())
     assert f"_to=[customer_id]{sep}[referrer_id]" in cmd
@@ -986,7 +986,7 @@ def test_a_table_name_that_leaves_the_data_dir_is_refused(ecommerce_config, ecom
     """The script reads <data_dir>/<table>.csv; a source table named ``../x`` would make
     it load a file from outside the directory, so the names the dumps refuse are
     refused here too."""
-    gen = CsvImportGenerator(ecommerce_config, ecommerce_schema, data_dir="./dumps")
+    gen = CsvImportGenerator(ecommerce_config, ecommerce_schema, data_dir="./dumps", database="graphdb")
     with pytest.raises(ValueError, match="cannot be used as a file name"):
         gen._csv_file_path(table)
     assert gen._csv_file_path("orders") == "./dumps/orders.csv"
@@ -994,7 +994,7 @@ def test_a_table_name_that_leaves_the_data_dir_is_refused(ecommerce_config, ecom
 
 def test_a_separator_with_a_bracket_is_refused(ecommerce_config, ecommerce_schema):
     config = ecommerce_config.model_copy(update={"key_separator": "]["})
-    gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps")
+    gen = CsvImportGenerator(config, ecommerce_schema, data_dir="./dumps", database="graphdb")
     with pytest.raises(ValueError, match="bracket"):
         gen._build_doc_command("order_items", "order_items")
 
@@ -1021,7 +1021,7 @@ class TestBooleanColumns:
     def test_arangoimport_refuses_boolean_columns_by_name(
         self, ecommerce_config, ecommerce_schema
     ):
-        gen = CsvImportGenerator(ecommerce_config, _with_booleans(ecommerce_schema))
+        gen = CsvImportGenerator(ecommerce_config, _with_booleans(ecommerce_schema), database="graphdb")
         for render in (gen.build_plan, gen.render_script):
             with pytest.raises(CsvDirectUnsupportedError) as err:
                 render()
@@ -1031,7 +1031,7 @@ class TestBooleanColumns:
             assert "PostgreSQL's f" in message and "--loader arangox" in message
 
     def test_the_cli_writes_no_script(self, ecommerce_config, ecommerce_schema, tmp_path):
-        gen = CsvImportGenerator(ecommerce_config, _with_booleans(ecommerce_schema))
+        gen = CsvImportGenerator(ecommerce_config, _with_booleans(ecommerce_schema), database="graphdb")
         out = tmp_path / "import.sh"
         with pytest.raises(CsvDirectUnsupportedError):
             gen.generate_csv_script(str(out))
@@ -1041,7 +1041,7 @@ class TestBooleanColumns:
         """A key column becomes ``_key`` text, so it loads as its dump spells it."""
         schema = ecommerce_schema.model_copy(deep=True)
         schema.tables["products"].columns[0].data_type = "boolean"
-        CsvImportGenerator(ecommerce_config, schema).render_script()
+        CsvImportGenerator(ecommerce_config, schema, database="graphdb").render_script()
 
     def test_a_table_the_mapping_does_not_load_as_documents_is_not_refused(
         self, ecommerce_config, ecommerce_schema
@@ -1049,12 +1049,12 @@ class TestBooleanColumns:
         config = ecommerce_config.model_copy(deep=True)
         del config.collections["customers"]
         config.edges = [e for e in config.edges if e.to_collection != "customers"]
-        CsvImportGenerator(config, _with_booleans(ecommerce_schema)).render_script()
+        CsvImportGenerator(config, _with_booleans(ecommerce_schema), database="graphdb").render_script()
 
     def test_arangox_types_them_instead(self, ecommerce_config, ecommerce_schema):
         """arangox refuses a value it cannot read, naming the column, so it is not refused."""
         gen = CsvImportGenerator(
-            ecommerce_config, _with_booleans(ecommerce_schema), loader="arangox"
+            ecommerce_config, _with_booleans(ecommerce_schema), loader="arangox", database="graphdb"
         )
         script = gen.render_script()
         assert "active=boolean" in script and "vip=boolean" in script

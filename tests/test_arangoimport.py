@@ -34,7 +34,7 @@ def simple_config():
 
 @pytest.fixture
 def generator(simple_config):
-    return ArangoImportGenerator(simple_config)
+    return ArangoImportGenerator(simple_config, database="graphdb")
 
 
 class TestGenerateDocumentCommands:
@@ -130,7 +130,7 @@ class TestStructuredPreview:
         generator = ArangoImportGenerator(
             simple_config,
             endpoint="http://admin:sentinel-target-secret@localhost:8529",
-            password="sentinel-password",
+            password="sentinel-password", database="graphdb",
         )
 
         plan = generator.build_plan()
@@ -152,7 +152,7 @@ class TestStructuredPreview:
         artifact_dir = "./demo artifacts;touch should-not-run"
         plan = ArangoImportGenerator(
             simple_config,
-            data_dir=artifact_dir,
+            data_dir=artifact_dir, database="graphdb",
         ).build_plan()
         command = shlex.split(plan.documents[0].command)
 
@@ -166,7 +166,7 @@ class TestStructuredPreview:
         plan = ArangoImportGenerator(
             simple_config,
             endpoint="http://admin:target-secret@localhost:8529",
-            password="password-secret",
+            password="password-secret", database="graphdb",
         ).build_plan(graph_name="demo")
 
         assert plan.graph_script.startswith("#!/usr/bin/env bash")
@@ -206,7 +206,7 @@ class TestStructuredPreview:
     def test_lpg_preview_is_rejected(self, simple_config):
         config = simple_config.model_copy(update={"graph_layout": "lpg"})
         with pytest.raises(ValueError, match="does not support LPG"):
-            ArangoImportGenerator(config).build_plan()
+            ArangoImportGenerator(config, database="graphdb").build_plan()
 
     def test_renamed_collections_are_used_in_graph_artifact(self):
         config = MappingConfig(
@@ -230,7 +230,7 @@ class TestStructuredPreview:
                 )
             ],
         )
-        graph = ArangoImportGenerator(config).build_plan().graph_script
+        graph = ArangoImportGenerator(config, database="graphdb").build_plan().graph_script
         assert '"Purchase"' in graph
         assert '"Customer"' in graph
 
@@ -277,12 +277,12 @@ class TestSharedEdgeCollectionInTheGraphScripts:
         )
 
     def test_create_graph_aql_gives_one_definition_per_edge_collection(self):
-        aql = ArangoImportGenerator(self._config()).generate_create_graph_aql("g")
+        aql = ArangoImportGenerator(self._config(), database="graphdb").generate_create_graph_aql("g")
         assert aql.count("graph._relation(") == 1
         assert 'graph._relation("placedBy", ["orders", "returns"], ["customers"])' in aql
 
     def test_import_plan_graph_script_gives_one_definition_per_edge_collection(self):
-        graph = ArangoImportGenerator(self._config()).build_plan(graph_name="g").graph_script
+        graph = ArangoImportGenerator(self._config(), database="graphdb").build_plan(graph_name="g").graph_script
         js = shlex.split(graph.splitlines()[-1])[-1]
         assert js.count("graph._relation(") == 1
         assert 'graph._relation("placedBy", ["orders", "returns"], ["customers"])' in js
@@ -291,18 +291,18 @@ class TestSharedEdgeCollectionInTheGraphScripts:
 class TestInvalidOnDuplicate:
     def test_raises_value_error(self, simple_config):
         with pytest.raises(ValueError, match="on_duplicate"):
-            ArangoImportGenerator(simple_config, on_duplicate="bad_value")
+            ArangoImportGenerator(simple_config, on_duplicate="bad_value", database="graphdb")
 
     @pytest.mark.parametrize("valid", ["error", "update", "replace", "ignore"])
     def test_valid_values_accepted(self, simple_config, valid):
-        gen = ArangoImportGenerator(simple_config, on_duplicate=valid)
+        gen = ArangoImportGenerator(simple_config, on_duplicate=valid, database="graphdb")
         assert gen.on_duplicate == valid
 
 
 class TestFromSampleSchema:
     def test_generate_from_schema(self, sample_schema, tmp_path):
         config = ConfigManager.generate_default_config(sample_schema)
-        gen = ArangoImportGenerator(config)
+        gen = ArangoImportGenerator(config, database="graphdb")
 
         doc_cmds = gen.generate_document_commands()
         edge_cmds = gen.generate_edge_commands()

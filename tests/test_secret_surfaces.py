@@ -231,7 +231,7 @@ def test_the_catalog_refuses_to_store_a_mask(catalog):
     masked = "https://root:***@h:8529"
     catalog.add_source("s", "csv", "/x")
     catalog.add_target("t", "http://h:1", "db")
-    catalog.create_project("p", "s", "/m.yaml")
+    catalog.create_project("p", "s", "/m.yaml", arango_database="graphdb")
     for write in (
         lambda: catalog.add_target("t2", masked, "db"),
         lambda: catalog.add_target("t2", "http://h", "db", password="***"),
@@ -243,7 +243,7 @@ def test_the_catalog_refuses_to_store_a_mask(catalog):
         lambda: catalog.update_source("s", source_params={"k": "***"}),
         lambda: catalog.add_catalog("c", "openmetadata", masked),
         lambda: catalog.add_catalog("c", "openmetadata", "http://h", token="***"),
-        lambda: catalog.create_project("p2", "s", "/m.yaml", arango_endpoint=masked),
+        lambda: catalog.create_project("p2", "s", "/m.yaml", arango_endpoint=masked, arango_database="graphdb"),
         lambda: catalog.update_project("p", arango_endpoint=masked),
     ):
         with pytest.raises(ValueError, match="mask"):

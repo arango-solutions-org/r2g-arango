@@ -9,6 +9,7 @@ from arango.database import StandardDatabase
 
 from r2g.connectors.arango_client import open_client
 from r2g.log import get_logger
+from r2g.security import require_database
 
 logger = get_logger(__name__)
 
@@ -19,12 +20,12 @@ class ArangoIntrospector:
     def __init__(
         self,
         endpoint: str = "http://localhost:8529",
-        database: str = "_system",
+        database: str | None = None,
         username: str = "root",
         password: str = "",
     ) -> None:
         self.endpoint = endpoint
-        self.database_name = database
+        self.database_name = require_database(database)
         self.username = username
         self.password = password
 

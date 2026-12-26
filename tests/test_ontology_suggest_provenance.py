@@ -70,7 +70,7 @@ def catalog_dir(tmp_path, monkeypatch):
     mgr.create_snapshot("shop", schema)
     mapping_path = tmp_path / "mapping.yaml"
     ConfigManager.save_config(ConfigManager.generate_default_config(schema), str(mapping_path))
-    mgr.create_project("proj", "shop", str(mapping_path))
+    mgr.create_project("proj", "shop", str(mapping_path), arango_database="graphdb")
     monkeypatch.setattr("r2g.main._get_catalog", lambda: CatalogManager(str(path)))
     return path
 

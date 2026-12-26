@@ -34,8 +34,8 @@ class TestCascadingDelete:
         mgr.add_source("pg1", "postgresql", "conn")
         mgr.create_snapshot("pg1", sample_schema)
         mgr.create_snapshot("pg1", sample_schema)
-        mgr.create_project("proj_a", "pg1", "a.yaml")
-        mgr.create_project("proj_b", "pg1", "b.yaml")
+        mgr.create_project("proj_a", "pg1", "a.yaml", arango_database="graphdb")
+        mgr.create_project("proj_b", "pg1", "b.yaml", arango_database="graphdb")
         mgr.start_load("proj_a", "full")
         mgr.start_load("proj_a", "streaming")
         mgr.start_load("proj_b", "full")
@@ -72,8 +72,8 @@ class TestCascadingDelete:
         mgr.add_source("pg2", "postgresql", "conn2")
         mgr.create_snapshot("pg1", sample_schema)
         mgr.create_snapshot("pg2", sample_schema)
-        mgr.create_project("proj1", "pg1", "a.yaml")
-        mgr.create_project("proj2", "pg2", "b.yaml")
+        mgr.create_project("proj1", "pg1", "a.yaml", arango_database="graphdb")
+        mgr.create_project("proj2", "pg2", "b.yaml", arango_database="graphdb")
         mgr.start_load("proj1", "full")
         mgr.start_load("proj2", "full")
 
@@ -108,14 +108,14 @@ class TestTargetCRUD:
 
     def test_add_target_duplicate_raises(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
-        mgr.add_target("t1")
+        mgr.add_target("t1", database="graphdb")
         with pytest.raises(ValueError, match="already exists"):
-            mgr.add_target("t1")
+            mgr.add_target("t1", database="graphdb")
 
     def test_list_targets(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
-        mgr.add_target("t1")
-        mgr.add_target("t2", endpoint="http://other:8529")
+        mgr.add_target("t1", database="graphdb")
+        mgr.add_target("t2", endpoint="http://other:8529", database="graphdb")
         targets = mgr.list_targets()
         assert len(targets) == 2
         assert {t.name for t in targets} == {"t1", "t2"}
@@ -146,7 +146,7 @@ class TestTargetCRUD:
 
     def test_remove_target(self, tmp_path):
         mgr = CatalogManager(catalog_dir=tmp_path)
-        mgr.add_target("t1")
+        mgr.add_target("t1", database="graphdb")
         assert mgr.remove_target("t1") is True
         assert mgr.get_target("t1") is None
 

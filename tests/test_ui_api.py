@@ -667,7 +667,7 @@ class TestProjectEndpoints:
         resp = client.post("/api/projects", json={
             "name": "test_proj",
             "source_name": "src",
-            "mapping_config_path": mapping_path,
+            "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         assert resp.status_code == 201
 
@@ -675,7 +675,7 @@ class TestProjectEndpoints:
         resp = client.post("/api/projects", json={
             "name": "test_proj",
             "source_name": "nonexistent",
-            "mapping_config_path": "/fake/path",
+            "mapping_config_path": "/fake/path", "arango_database": "graphdb",
         })
         assert resp.status_code == 400
 
@@ -683,7 +683,7 @@ class TestProjectEndpoints:
         self._add_source(client)
         resp = client.post("/api/projects", json={
             "name": "../escape",
-            "source_name": "src",
+            "source_name": "src", "arango_database": "graphdb",
         })
         assert resp.status_code == 400
 
@@ -694,7 +694,7 @@ class TestProjectEndpoints:
         resp = client.post("/api/projects", json={
             "name": "confined",
             "source_name": "src",
-            "mapping_config_path": str(evil),
+            "mapping_config_path": str(evil), "arango_database": "graphdb",
         })
         assert resp.status_code == 201
         stored = resp.json()["mapping_config_path"]
@@ -714,7 +714,7 @@ class TestProjectEndpoints:
             "name": "meta_proj",
             "source_name": "src",
             "mapping_config_path": mapping_path,
-            "mapping_description": "A described mapping",
+            "mapping_description": "A described mapping", "arango_database": "graphdb",
         })
         assert resp.status_code == 201
         assert resp.json()["mapping_description"] == "A described mapping"
@@ -726,7 +726,7 @@ class TestProjectEndpoints:
         client.post("/api/projects", json={
             "name": "patch_proj",
             "source_name": "src",
-            "mapping_config_path": mapping_path,
+            "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         resp = client.patch("/api/projects/patch_proj", json={
             "mapping_name": "Renamed",
@@ -746,7 +746,7 @@ class TestProjectEndpoints:
             json={
                 "name": "patch_target",
                 "source_name": "src",
-                "mapping_config_path": mapping_path,
+                "mapping_config_path": mapping_path, "arango_database": "graphdb",
             },
         )
         assert client.post(
@@ -782,7 +782,7 @@ class TestProjectEndpoints:
         client.post("/api/projects", json={
             "name": "empty_patch",
             "source_name": "src",
-            "mapping_config_path": mapping_path,
+            "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         resp = client.patch("/api/projects/empty_patch", json={})
         assert resp.status_code == 400
@@ -794,7 +794,7 @@ class TestProjectEndpoints:
         client.post("/api/projects", json={
             "name": "del_proj",
             "source_name": "src",
-            "mapping_config_path": mapping_path,
+            "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         resp = client.delete("/api/projects/del_proj")
         assert resp.status_code == 200
@@ -876,7 +876,7 @@ class TestProjectEndpoints:
             json={
                 "name": "pinned",
                 "source_name": "src",
-                "schema_snapshot_id": first.id,
+                "schema_snapshot_id": first.id, "arango_database": "graphdb",
             },
         )
         latest = manager.create_snapshot("src", schema)
@@ -1105,7 +1105,7 @@ class TestMappingEndpoints:
         client.post("/api/projects", json={
             "name": "proj",
             "source_name": "src",
-            "mapping_config_path": mapping_path,
+            "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
 
     def test_get_mapping(self, client, tmp_path, catalog_dir):
@@ -1327,7 +1327,7 @@ class TestMappingEndpoints:
         ConfigManager.save_config(config, mapping_path)
         CatalogManager(catalog_dir).create_snapshot("src2", schema)
         client.post("/api/projects", json={
-            "name": "proj2", "source_name": "src2", "mapping_config_path": mapping_path,
+            "name": "proj2", "source_name": "src2", "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         resp = client.post(
             "/api/projects/proj2/apply-naming",
@@ -1614,7 +1614,7 @@ class TestDraftValidationWithExpressions:
         client.post("/api/projects", json={
             "name": "proj",
             "source_name": "src",
-            "mapping_config_path": mapping_path,
+            "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
 
     def test_draft_with_bad_expression_is_reported(self, client, tmp_path, catalog_dir):
@@ -1773,7 +1773,7 @@ class TestSharedKeysEndpoint:
     def test_accepted_key_persists_through_the_mapping_put(self, client, catalog_dir):
         """Accept mirrors P6.6: the client writes it into the mapping payload."""
         self._seed(client, catalog_dir)
-        client.post("/api/projects", json={"name": "proj", "source_name": "ch"})
+        client.post("/api/projects", json={"name": "proj", "source_name": "ch", "arango_database": "graphdb"})
         payload = {
             "source_schema": "analytics",
             "collections": {
@@ -1966,7 +1966,7 @@ class TestEntitlementsApi:
         mgr.add_source("esrc", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("esrc", schema)
         client.post("/api/projects", json={
-            "name": "eproj", "source_name": "esrc", "mapping_config_path": mapping_path,
+            "name": "eproj", "source_name": "esrc", "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
 
     def test_report_flags_pii(self, client, tmp_path, catalog_dir):
@@ -2011,7 +2011,7 @@ class TestGovernanceEmitApi:
         mgr.add_source("gsrc", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("gsrc", schema)
         client.post("/api/projects", json={
-            "name": "gproj", "source_name": "gsrc", "mapping_config_path": mapping_path,
+            "name": "gproj", "source_name": "gsrc", "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         return tmp_path
 
@@ -2063,7 +2063,7 @@ class TestSuggestOntologyApi:
         mgr.add_source("osrc", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("osrc", schema)
         client.post("/api/projects", json={
-            "name": "oproj", "source_name": "osrc", "mapping_config_path": mapping_path,
+            "name": "oproj", "source_name": "osrc", "mapping_config_path": mapping_path, "arango_database": "graphdb",
         })
         return mapping_path
 
@@ -2314,7 +2314,7 @@ class TestGraphModelSelection:
         ConfigManager.save_config(MappingConfig(), str(tmp_path / "mapping.yaml"))
         client.post("/api/projects", json={
             "name": name, "source_name": "src",
-            "mapping_config_path": str(tmp_path / "mapping.yaml"),
+            "mapping_config_path": str(tmp_path / "mapping.yaml"), "arango_database": "graphdb",
         })
         return name
 
@@ -2367,7 +2367,7 @@ class TestExtraLabelsRoundTrip:
         ConfigManager.save_config(MappingConfig(), str(tmp_path / "mapping.yaml"))
         client.post("/api/projects", json={
             "name": name, "source_name": "src",
-            "mapping_config_path": str(tmp_path / "mapping.yaml"),
+            "mapping_config_path": str(tmp_path / "mapping.yaml"), "arango_database": "graphdb",
         })
         return name
 

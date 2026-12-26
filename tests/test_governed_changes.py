@@ -1064,7 +1064,7 @@ def test_creating_reads_no_mapping_from_another_projects_folder(cp, tmp_path):
     other = catalog_dir / "projects" / "payroll" / "mapping.yaml"
     other.parent.mkdir(parents=True)
     other.write_text(yaml.safe_dump(library()))
-    catalog.create_project("payroll", "library-csv", str(other))
+    catalog.create_project("payroll", "library-csv", str(other), arango_database="graphdb")
     client = TestClient(create_app(catalog_dir=str(catalog_dir), host="0.0.0.0"))
     body = {"name": "library-catalog", "source_name": "library-csv",
             "mapping_config_path": str(other), "arango_database": "library"}

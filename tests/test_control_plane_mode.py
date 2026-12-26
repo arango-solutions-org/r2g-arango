@@ -102,7 +102,7 @@ def governed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     catalog.add_source("src", "csv", str(tmp_path))
     for name in ("customer-360", "someone-elses"):
         (tmp_path / f"{name}.yaml").write_text("collections: {}\nedges: []\n")
-        catalog.create_project(name, "src", str(tmp_path / f"{name}.yaml"))
+        catalog.create_project(name, "src", str(tmp_path / f"{name}.yaml"), arango_database="graphdb")
     yield TestClient(create_app(catalog_dir=str(tmp_path), host="0.0.0.0"))
     control_plane.set_instance(None)
 
@@ -317,7 +317,7 @@ class TestALoadBelongsToItsProject:
         catalog = CatalogManager(tmp_path)
         catalog.add_source("src", "csv", str(tmp_path))
         (tmp_path / "p.yaml").write_text("collections: {}\nedges: []\n")
-        catalog.create_project("p", "src", str(tmp_path / "p.yaml"))
+        catalog.create_project("p", "src", str(tmp_path / "p.yaml"), arango_database="graphdb")
         home = tmp_path / "home"
         monkeypatch.setenv("HOME", str(home))  # older loads wrote ~/.r2g/dlq, whatever the catalog
         DeadLetterQueue("old", dlq_dir=home / ".r2g" / "dlq").record_failure("c", {"a": 1}, "bad")
@@ -602,7 +602,7 @@ def _tenant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake: FakeControlPl
         catalog.create_snapshot(name, Schema())
         catalog.add_target(f"{name}-graph", database=name)
         (tmp_path / f"{project}.yaml").write_text("collections: {}\nedges: []\n")
-        catalog.create_project(project, name, str(tmp_path / f"{project}.yaml"))
+        catalog.create_project(project, name, str(tmp_path / f"{project}.yaml"), arango_database="graphdb")
         catalog.update_project(project, target_name=f"{name}-graph")
     return TestClient(create_app(catalog_dir=str(tmp_path), host="0.0.0.0"))
 
@@ -885,7 +885,7 @@ class TestATargetIsBoundAtCreation:
         # Nor does a project already bound to it, before it was reserved, load there.
         (tmp_path / "customer-360.yaml").write_text(
             "collections:\n  t:\n    source_table: t\n    target_collection: t\nedges: []\n")
-        catalog.create_project("customer-360", "src", str(tmp_path / "customer-360.yaml"))
+        catalog.create_project("customer-360", "src", str(tmp_path / "customer-360.yaml"), arango_database="graphdb")
         catalog.update_project("customer-360", target_name="tgt-c")
         r = governed.post("/api/projects/customer-360/load", headers=bearer(), json={})
         assert r.status_code == 403, r.text

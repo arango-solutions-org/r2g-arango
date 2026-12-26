@@ -19,6 +19,12 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.env` copied from an earlier `.env.example` still names it: change `ARANGO_DB` there.
   `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
   not, so create it before running one.
+- **The Studio API and the Python library require it too.** `POST /api/targets` without `database`
+  answers 422, and `POST /api/projects` with neither `target_name` nor `arango_database` answers 400.
+  `CatalogManager.add_target` and `create_project` (unless given a `target_name`), `ArangoWriter`,
+  `ArangoIntrospector`, `ArangoImportGenerator` and `CsvImportGenerator` raise `ValueError` without a
+  database; the order of their arguments is unchanged. The Forge's ArangoDB loader scripts exit 2
+  when `ARANGO_DB` is not set. Existing catalogs already store the name and need no change.
 
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
 

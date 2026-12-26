@@ -1,19 +1,30 @@
-"""No CLI command or MCP tool picks ArangoDB's ``_system`` database for the user (PRD §5).
+"""Nothing in r2g picks ArangoDB's ``_system`` database for the user (PRD §5).
 
 ``_system`` holds ArangoDB's own accounts and settings. A load that forgot ``--database``
 used to write a graph into it without a word, so the name is now required.
 """
 
 import inspect
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import click
 import pytest
 import typer.main
+from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from r2g import mcp_server
+from r2g.catalog import CatalogManager
+from r2g.connectors.arango_reader import ArangoIntrospector
+from r2g.connectors.arango_writer import ArangoWriter
+from r2g.forge.dialects import arango
+from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.main import app
+from r2g.types import MappingConfig, Schema
+from r2g.ui.server import create_app
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -102,3 +113,60 @@ def test_no_mcp_tool_defaults_to_system():
 def test_the_example_environment_does_not_restore_the_default():
     lines = (ROOT / ".env.example").read_text().splitlines()
     assert "ARANGO_DB=_system" not in lines
+
+
+LIBRARY = [
+    (ArangoWriter, "database", ()),
+    (ArangoIntrospector, "database", ()),
+    (ArangoImportGenerator, "database", (MappingConfig(),)),
+    (CsvImportGenerator, "database", (MappingConfig(), Schema(tables={}))),
+]
+
+
+@pytest.mark.parametrize("named", [None, "", "  "])
+@pytest.mark.parametrize("cls, argument, args", LIBRARY, ids=lambda v: getattr(v, "__name__", ""))
+def test_library_classes_require_the_database(cls, argument, args, named):
+    with pytest.raises(ValueError, match="there is no default"):
+        cls(*args)
+    with pytest.raises(ValueError, match="there is no default"):
+        cls(*args, **{argument: named})
+    cls(*args, **{argument: "graphdb"})
+
+
+def test_the_catalog_requires_the_database(tmp_path):
+    catalog = CatalogManager(str(tmp_path))
+    catalog.add_source("s", "csv", "/x")
+    with pytest.raises(ValueError, match="there is no default"):
+        catalog.add_target("t", "http://h")
+    with pytest.raises(ValueError, match="there is no default"):
+        catalog.create_project("p", "s", "/m.yaml")
+    assert not catalog.list_targets() and not catalog.list_projects()
+
+    catalog.add_target("t", "http://h", "graphdb")
+    assert catalog.create_project("p", "s", "/m.yaml", target_name="t").arango_database == "graphdb"
+
+
+def test_the_studio_api_requires_the_database(tmp_path):
+    client = TestClient(create_app(catalog_dir=str(tmp_path)), base_url="http://localhost")
+    CatalogManager(str(tmp_path)).add_source("s", "csv", "/x")
+    for body in ({"name": "t"}, {"name": "t", "database": " "}):
+        assert client.post("/api/targets", json=body).status_code == 422
+    refused = client.post("/api/projects", json={"name": "p", "source_name": "s"})
+    assert refused.status_code == 400 and "there is no default" in refused.json()["detail"]
+    assert client.get("/api/projects").json() == [] and client.get("/api/targets").json() == []
+
+    assert client.post("/api/targets", json={"name": "t", "database": "graphdb"}).status_code == 201
+    made = client.post("/api/projects", json={"name": "p", "source_name": "s", "target_name": "t"})
+    assert made.status_code == 201 and made.json()["arango_database"] == "graphdb"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_the_forge_loader_stops_without_arango_db(tmp_path, bulk):
+    template = arango._BULK_LOADER_TEMPLATE if bulk else arango._LOADER_TEMPLATE
+    script = tmp_path / "load.py"
+    script.write_text(template.format(seed=1))
+    for name in ("forge.collections.json", "forge.rows.json", "forge.bulk.json"):
+        (tmp_path / name).write_text("{}")
+    env = {k: v for k, v in os.environ.items() if k != "ARANGO_DB"}
+    done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 2 and "ARANGO_DB" in done.stderr
