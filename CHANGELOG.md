@@ -7,6 +7,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`r2g bundle`: an offline load package for a Snowflake project (PRD P6.14, #78).** `create` turns
+  a project's saved mapping, pinned snapshot and ontology into a ZIP with every query and import
+  command it will run, and no rows or credentials. `inspect` checks it, `approve` records an approval
+  of exactly that ZIP, and `extract` and `load` run it. They refuse a changed package, another
+  package's approval, another account or r2g version, a key that repeats, and a target that already
+  holds documents. The documents are the ones a direct load stores.
+
 ### Changed
 
 - **`--loader arangox` scripts need arangox 0.1.4 and replace what is there (PRD P1.12).** They now
@@ -17,8 +26,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Build v0.1.4 and generate the script again; a script generated earlier keeps its old behavior.
   On the CSV-direct path, where relationships or tables share a collection, only the first import
   empties it. If a table has nothing to load and its collection still holds documents, the script
-  stops, because arangox leaves that collection as it was. The warning `generate-import`, `generate-csv-import` and the Studio
-  preview gave about this is gone. `arangoimport` scripts are unchanged.
+  stops, because arangox leaves that collection as it was. The warning `generate-import`,
+  `generate-csv-import` and the Studio preview gave about this is gone. `arangoimport` scripts are unchanged.
 
 ## [0.22.0] — 2026-12-25
 
