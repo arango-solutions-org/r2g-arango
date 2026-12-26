@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from decimal import Decimal
 from typing import Any, Dict, Optional
 
@@ -202,6 +203,29 @@ class NodeTransformer:
         doc[self.lpg.label_field] = list(self.labels)
         doc[self.lpg.source_field] = self.table_def.name
         return doc
+
+    def fields_from(self, columns: Collection[str]) -> tuple[set[str], set[str]]:
+        """The document fields made from any of the source *columns*, and those of them
+        that also read another column."""
+        if self._mapping is None:
+            return set(columns), set()
+        expressions = [fx for fx, _ in self._compiled_expressions] + self._delegated
+        carried = set(columns) - set(self._mapping.exclude_fields)
+        if self._mapping.include_fields is not None:
+            carried &= set(self._mapping.include_fields)
+        fields = {self._mapping.field_mappings.get(c, c) for c in carried}
+        fields -= {fx.target for fx in expressions}
+        mixed: set[str] = set()
+        for fx in expressions:
+            reads = set(fx.sources or ())
+            if not fx.is_identity:
+                reads |= set(extract_bind_references(fx.expression))
+            reads = reads or {fx.target}
+            if reads & set(columns):
+                fields.add(fx.target)
+                if reads - set(columns):
+                    mixed.add(fx.target)
+        return fields, mixed
 
     def transform_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         key = self._generate_key(row)

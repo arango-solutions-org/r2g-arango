@@ -139,6 +139,7 @@ class CDCHandler:
             elif delta.operation == ArangoOperation.REPLACE:
                 ok = self.resolver.resolve_replace(
                     self.writer, delta.collection, delta.document, lsn=lsn,
+                    keep_fields=delta.keep_fields,
                 )
             elif delta.operation == ArangoOperation.DELETE:
                 ok = self.resolver.resolve_delete(
@@ -199,7 +200,8 @@ class CDCHandler:
             if delta.operation == ArangoOperation.INSERT:
                 applier.apply_insert(delta.collection, delta.document)
             elif delta.operation == ArangoOperation.REPLACE:
-                applier.apply_update(delta.collection, delta.document)
+                applier.apply_update(delta.collection, delta.document,
+                                     keep_fields=delta.keep_fields)
             elif delta.operation == ArangoOperation.DELETE:
                 applier.apply_delete(delta.collection, delta.effective_key)
             self.stats.deltas_applied += 1

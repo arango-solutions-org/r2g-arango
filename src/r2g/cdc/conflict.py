@@ -12,6 +12,7 @@ This module provides configurable policies to handle these scenarios.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any
 
@@ -176,12 +177,19 @@ class ConflictResolver:
         collection: str,
         document: dict[str, Any],
         lsn: str | None = None,
+        keep_fields: Sequence[str] = (),
     ) -> bool:
-        """Attempt a REPLACE, resolving missing documents per policy."""
+        """Attempt a REPLACE, resolving missing documents per policy.
+
+        *keep_fields* keep the stored document's values: the source did not send them.
+        """
         try:
             if self.policy == ConflictPolicy.LAST_WRITE_WINS:
                 document = self._stamp_lsn(document, lsn)
-            writer.replace_document(collection, document)
+            if keep_fields:
+                writer.replace_document(collection, document, keep_fields=keep_fields)
+            else:
+                writer.replace_document(collection, document)
             return True
         except Exception as exc:
             if not self._is_not_found_error(exc):
@@ -197,6 +205,13 @@ class ConflictResolver:
 
             if self.policy == ConflictPolicy.SOURCE_WINS:
                 writer.insert_document(collection, document)
+                if keep_fields:
+                    logger.warning(
+                        "cdc_document_incomplete", collection=collection,
+                        key=document.get("_key"), missing_fields=list(keep_fields),
+                        detail="the document was missing and the source did not send these "
+                               "large values; reload the table",
+                    )
                 conflict.resolved = True
                 conflict.resolution = "inserted (was missing)"
                 self.log.record(conflict)

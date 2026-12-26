@@ -26,7 +26,7 @@ from psycopg.rows import tuple_row
 
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeEvent
-from r2g.cdc.parsers import TestDecodingParser, Wal2JsonParser
+from r2g.cdc.parsers import TestDecodingParser, Wal2JsonParser, settle_unsent
 from r2g.connectors.postgres import pg_connect
 from r2g.log import get_logger
 from r2g.security import connection_error, secrets_in
@@ -223,7 +223,13 @@ class PGReplicationListener:
                 if evt is not None:
                     events.append(evt)
             else:
-                events.extend(self._wj_parser.parse_message(data, lsn=lsn_str))
+                for evt in self._wj_parser.parse_message(data, lsn=lsn_str):
+                    # wal2json says nothing of a large value it did not send: the column
+                    # is only missing, which takes the table's columns to notice.
+                    table = self.handler.transformer.schema.tables.get(evt.table_name)
+                    if table is not None:
+                        settle_unsent(evt, [c.name for c in table.columns])
+                    events.append(evt)
 
         return events
 

@@ -215,8 +215,12 @@ class ArangoWriter:
         self,
         collection_name: str,
         document: dict[str, Any],
+        *,
+        keep_fields: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Replace a single document (by _key). Retries on transient errors.
+
+        *keep_fields* are fields *document* does not have: the stored values stay.
 
         Raises when no document has that key, as python-arango's replace does
         (ERR 1202, "document not found"), and returns the same metadata.
@@ -228,13 +232,23 @@ class ArangoWriter:
         any non-ASCII character, names a different document there
         (r2g-arango#103; python-arango#100, arangodb/arangodb#5885).
         """
-        rows = self._aql_with_retry(
-            "REPLACE @doc IN @@c "
-            "RETURN { _id: NEW._id, _key: NEW._key, _rev: NEW._rev, _old_rev: OLD._rev }",
-            {"@c": collection_name, "doc": document},
-            "replace",
-            collection_name,
-        )
+        returning = "RETURN { _id: NEW._id, _key: NEW._key, _rev: NEW._rev, _old_rev: OLD._rev }"
+        rows: list[Any] = []
+        if keep_fields:
+            rows = self._aql_with_retry(
+                "FOR d IN @@c FILTER d._key == @doc._key "
+                f"REPLACE d WITH MERGE(KEEP(d, @keep), @doc) IN @@c {returning}",
+                {"@c": collection_name, "doc": document, "keep": list(keep_fields)},
+                "replace",
+                collection_name,
+            )
+        if not rows:  # with nothing to keep it from, this raises ERR 1202
+            rows = self._aql_with_retry(
+                f"REPLACE @doc IN @@c {returning}",
+                {"@c": collection_name, "doc": document},
+                "replace",
+                collection_name,
+            )
         logger.debug("arango_doc_replace", collection=collection_name,
                      key=document.get("_key"))
         return cast("dict[str, Any]", rows[0])
@@ -369,7 +383,7 @@ class ArangoWriter:
         if delta.operation == ArangoOperation.INSERT:
             self.insert_document(delta.collection, delta.document)
         elif delta.operation == ArangoOperation.REPLACE:
-            self.replace_document(delta.collection, delta.document)
+            self.replace_document(delta.collection, delta.document, keep_fields=delta.keep_fields)
         elif delta.operation == ArangoOperation.DELETE:
             if delta.effective_key:
                 self.delete_document(delta.collection, delta.effective_key)

@@ -18,6 +18,7 @@ keys), so a replayed INSERT does not create a phantom version.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from r2g.connectors.arango_writer import ArangoWriter
@@ -146,7 +147,10 @@ class TemporalApplier:
         entity_collection: str,
         document: dict[str, Any],
         now: float | None = None,
+        keep_fields: Sequence[str] = (),
     ) -> None:
+        """Write a new version. It takes *keep_fields*, which the source did not send,
+        from the version it supersedes."""
         now = now if now is not None else now_ts()
         self.ensure_temporal_collections(entity_collection)
         base_key = self._base_key(document)
@@ -160,6 +164,7 @@ class TemporalApplier:
             self._write_proxies(entity_collection, base_key, document)
             self._write_version(entity_collection, base_key, document, version=0, now=now)
             return
+        document = {**{f: current[f] for f in keep_fields if f in current}, **document}
         self._expire_version(entity_collection, current["_key"], now)
         self._write_version(
             entity_collection,
