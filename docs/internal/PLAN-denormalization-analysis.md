@@ -1,6 +1,7 @@
 # Implementation & Test Plan: Denormalization & Normal-Form Analysis (PRD Phase 11)
 
-> **Status: PLANNED (June 2026).** Detailed companion to PRD §"Phase 11:
+> **Status: 11a–11c IMPLEMENTED, advice only (0.2.0, July 2026).** Applying a
+> finding automatically is deferred. Detailed companion to PRD §"Phase 11:
 > Denormalization & normal-form analysis". A **deterministic** (no-LLM) analyzer
 > that detects source-side denormalization and advises on better graph models.
 >
