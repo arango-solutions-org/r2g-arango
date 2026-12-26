@@ -898,6 +898,8 @@ For UPDATE/DELETE events, set `REPLICA IDENTITY FULL` on source tables to captur
 ALTER TABLE users REPLICA IDENTITY FULL;
 ```
 
+Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result.
+
 ### Snowflake CDC (streams)
 
 `cdc-start --source <name>` with a Snowflake catalog source keeps the copy current from Snowflake

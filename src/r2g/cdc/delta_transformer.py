@@ -7,6 +7,7 @@ change events.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +17,7 @@ from r2g.cdc.models import (
     ChangeEvent,
     ChangeOperation,
 )
-from r2g.keys import UnkeyableRowError, row_key
+from r2g.keys import UnkeyableRowError, row_key, row_key_columns
 from r2g.log import get_logger
 from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -99,6 +100,7 @@ class DeltaTransformer:
         from r2g.config import insert_only_tables
 
         self.insert_only: frozenset[str] = insert_only_tables(config)
+        self._warned_mixed: set[tuple[str, str]] = set()
         self._edges_by_source: dict[str, list[EdgeDefinition]] = {}
         for edge in config.edges:
             self._edges_by_source.setdefault(edge.from_collection, []).append(edge)
@@ -269,16 +271,49 @@ class DeltaTransformer:
                 node_xform = self._build_node_transformer(table_name, cm)
                 if node_xform is None:
                     return deltas
+                self._require_key_columns(table_name, cm, event.unsent_columns)
                 doc = node_xform.transform_row(row)  # UnkeyableRowError: a NULL identity
+                keep = self._keep_unsent(table_name, node_xform, event.unsent_columns)
                 deltas.append(ArangoDelta(
                     operation=arango_op,
                     collection=self._node_collection(cm),
-                    document=doc,
+                    document={k: v for k, v in doc.items() if k not in keep},
                     key=doc.get("_key"),
+                    keep_fields=sorted(keep),
                 ))
             self._emit_edge_upserts(deltas, table_name, row, arango_op)
 
         return deltas
+
+    def _require_key_columns(
+        self, table_name: str, cm: CollectionMapping, unsent: Sequence[str],
+    ) -> None:
+        """Refuse a row whose key is made from a column the source did not send."""
+        keyed_by = row_key_columns(self.schema.tables[table_name], key_fields=cm.key_fields)
+        missing = [c for c in keyed_by if c in unsent]
+        if missing:
+            raise UnkeyableRowError(
+                f"{table_name}: the source did not send {', '.join(missing)}, a large value "
+                "that did not change, and the document's key is made from it. ALTER TABLE ... "
+                "REPLICA IDENTITY FULL makes PostgreSQL send it.")
+
+    def _keep_unsent(
+        self, table_name: str, node_xform: NodeTransformer, unsent: Sequence[str],
+    ) -> set[str]:
+        """The fields to leave as the stored document has them (see ``keep_fields``)."""
+        if not unsent:
+            return set()
+        keep, mixed = node_xform.fields_from(unsent)
+        for field in sorted(mixed):
+            if (table_name, field) not in self._warned_mixed:
+                self._warned_mixed.add((table_name, field))
+                logger.warning(
+                    "cdc_expression_not_recomputed", table=table_name, field=field,
+                    unsent=sorted(unsent),
+                    detail="it reads a large value the source did not send, so an update keeps "
+                           "its stored value; REPLICA IDENTITY FULL makes PostgreSQL send it",
+                )
+        return keep
 
     def _whole_rows(self, table_name: str, event: ChangeEvent) -> list[dict[str, Any]]:
         """The event's new row, then its old row if that carries every column."""

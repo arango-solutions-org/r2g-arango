@@ -73,7 +73,8 @@ def _documents(db, config) -> dict[str, list[dict]]:
     }
 
 
-def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str]):
+def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str],
+                          plugin: str = "test_decoding", configure=lambda config: None):
     """Load the tables *ddl* makes, capture *changes*, then load again from scratch.
 
     Returns ``(documents after capture, documents after the fresh load, capture stats)``.
@@ -85,14 +86,21 @@ def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: lis
         conn.execute(ddl)
         schema = PostgresConnector(source).get_schema()
         config = ConfigManager.generate_default_config(schema)
+        configure(config)
 
         def load() -> None:
             StreamingPipeline(arango_writer=writer, schema=schema, config=config,
                               pg_conn_string=source, drop_collections=True).run()
 
         handler = CDCHandler(writer, schema, config)
-        listener = PGReplicationListener(source, handler, slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
-        listener.setup()
+        listener = PGReplicationListener(source, handler, plugin=plugin,
+                                         slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
+        try:
+            listener.setup()
+        except psycopg.Error as err:
+            if plugin == "test_decoding":
+                raise
+            pytest.skip(f"{plugin} is not usable on this server: {err}")
         try:
             load()
             for change in changes:
@@ -147,3 +155,49 @@ def test_text_that_looks_like_the_plugins_own_syntax(source, writer, arango_test
         "UPDATE note SET tail = 'new' WHERE id = 1",  # the text is now in the old row too
     ])
     assert captured == fresh
+
+
+def _big(seed: str) -> str:
+    """SQL for 9600 characters, which PostgreSQL stores apart from the row."""
+    return f"(SELECT string_agg(md5('{seed}' || i::text), '') FROM generate_series(1, 300) i)"
+
+
+ARTICLE = f"""
+    CREATE TABLE article (id int PRIMARY KEY, title text, body text, tags text[]);
+    ALTER TABLE article ALTER body SET STORAGE EXTERNAL, ALTER tags SET STORAGE EXTERNAL;
+    INSERT INTO article SELECT 1, 'old', {_big('a')}, ARRAY[{_big('b')}, 'x'];
+"""
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+@pytest.mark.parametrize("identity", ["DEFAULT", "FULL"])
+def test_a_large_value_the_source_does_not_resend(source, writer, arango_test_db, plugin, identity):
+    """PostgreSQL leaves a large unchanged value out of an UPDATE. The document's copy was
+    replaced by the text unchanged-toast-datum, or lost with wal2json."""
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, f"""
+        {ARTICLE}
+        ALTER TABLE article REPLICA IDENTITY {identity};
+    """, [
+        "UPDATE article SET title = 'new' WHERE id = 1",
+        f"UPDATE article SET body = {_big('c')} WHERE id = 1",
+        "UPDATE article SET title = 'newer' WHERE id = 1",
+        "INSERT INTO article VALUES (2, 'unchanged-toast-datum', 'unchanged-toast-datum', NULL)",
+    ], plugin=plugin)
+    assert captured == fresh
+    assert len(captured["article"][0]["body"]) == 9600 and stats.deltas_failed == 0
+
+
+def test_fields_made_from_a_large_value_are_kept(source, writer, arango_test_db):
+    from r2g.types import FieldExpression
+
+    def configure(config):
+        article = config.collections["article"]
+        article.field_mappings = {"tags": "keywords"}
+        article.field_expressions = [
+            FieldExpression(target="body_hash", expression="MD5(@body)", sources=["body"])]
+
+    captured, fresh, _ = captured_and_reloaded(source, writer, arango_test_db, ARTICLE, [
+        "UPDATE article SET title = 'new' WHERE id = 1",
+    ], configure=configure)
+    assert captured == fresh
+    assert captured["article"][0]["body_hash"] and captured["article"][0]["keywords"]

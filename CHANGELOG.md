@@ -19,6 +19,12 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nesting, as `stream` loads them. `wal2json` lost element types too. `transform-all` had the same fault
   with NULLs, commas and nested arrays; it still reads the elements as text, since a dump file does not
   say their type. Reload tables with such columns.
+- **`cdc-start` overwrote or lost large values that an update did not change (PRD P3.1).** PostgreSQL
+  leaves a large, unchanged value (roughly 2 kB and up) out of an `UPDATE`. The document then got the
+  text `unchanged-toast-datum` (`test_decoding`), lost the field (`wal2json`), or got
+  `__debezium_unavailable_value` (`kafka-start`). It now keeps the value it has, including fields computed
+  from it. If the document's key is made from such a value, the change is refused and counted as failed.
+  Documents already damaged are not repaired: reload tables with large values that you capture.
 
 ### Changed
 
