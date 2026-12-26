@@ -225,6 +225,56 @@ class TestHandleTransaction:
         assert len(batch.deltas) == 3
         assert handler.stats.transactions_completed == 1
 
+    def test_the_no_op_check_does_not_stop_a_transaction_either(self, schema, config, mock_writer):
+        """It transforms the old row too, and that row may be the one without its identity."""
+        config.collections["users"].key_fields = ["id"]
+        handler = CDCHandler(mock_writer, schema, config, skip_noop_updates=True)
+        batch = handler.handle_transaction([
+            ChangeEvent(operation=ChangeOperation.UPDATE, table_name="users", transaction_id=7,
+                        old_row={"name": "no key"}, new_row={"id": None, "name": "still none"}),
+            ChangeEvent(operation=ChangeOperation.INSERT, table_name="users", transaction_id=7,
+                        new_row={"id": 2, "name": "Bob"}),
+        ])
+        assert [d.key for d in batch.deltas] == ["2"] and handler.stats.deltas_failed == 1
+
+
+class TestHandleBatch:
+    """What a PostgreSQL slot or a Kafka topic hands over is not sent again, so one row
+    without its key must not take the rest of the poll with it."""
+
+    @pytest.mark.parametrize("bad_row", [
+        pytest.param({"id": None, "name": "no key"}, id="null-key"),
+        pytest.param({"name": "no key"}, id="missing-key"),
+    ])
+    @pytest.mark.parametrize("key_fields", [[], ["id"]], ids=["primary-key", "selected-identity"])
+    @pytest.mark.parametrize("bad_txn", [7, 8], ids=["same-transaction", "its-own"])
+    def test_one_row_without_its_key_loses_only_itself(
+            self, schema, config, mock_writer, key_fields, bad_row, bad_txn):
+        config.collections["users"].key_fields = key_fields
+        handler = CDCHandler(mock_writer, schema, config)
+        handler.handle_batch([
+            ChangeEvent(operation=ChangeOperation.INSERT, table_name="users", new_row=row,
+                        transaction_id=txn, lsn=lsn)
+            for row, txn, lsn in [
+                (bad_row, bad_txn, "0/200"),
+                ({"id": 2, "name": "Bob"}, 7, "0/201"),
+                ({"id": 3, "name": "Cy"}, 9, "0/300"),
+            ]
+        ])
+        written = [c.args[1]["_key"] for c in mock_writer.insert_document.call_args_list]
+        assert written == ["2", "3"]
+        assert (handler.stats.events_received, handler.stats.deltas_applied,
+                handler.stats.deltas_failed) == (3, 2, 1)
+        assert handler.stats.last_lsn == "0/300"
+
+    def test_a_source_that_sends_the_change_again_still_gets_the_error(
+            self, schema, config, mock_writer):
+        """Delta and Snowflake hold their position on it, so nothing is lost by stopping."""
+        event = ChangeEvent(operation=ChangeOperation.INSERT, table_name="users",
+                            new_row={"id": None, "name": "no key"})
+        with pytest.raises(ValueError, match="missing key value"):
+            CDCHandler(mock_writer, schema, config).handle_event(event)
+
 
 class TestGroupByTransaction:
     def test_groups_by_txn_id(self, schema, config, mock_writer):
