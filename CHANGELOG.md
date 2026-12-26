@@ -20,6 +20,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
   not, so create it before running one.
 
+- **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
+
 ### Fixed
 
 - **A table mapped with `collection_type: edge` was left out of every load without a word (PRD P1.5).**
@@ -38,6 +40,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   well as a selected identity (`key_fields`). Delta and Snowflake capture read a failed change again,
   so they still stop at a missing primary-key value until it is repaired. If a log shows
   `cdc_poll_error` with "Row missing key value", reload the tables captured in that session.
+- **`cdc-start` ignored changes to tables and columns whose names PostgreSQL quotes (PRD P3.1).** With
+  the default `test_decoding` plugin, a name with a capital letter, a space or a reserved word (`"Order"`,
+  `"user"`) was read with its quotes, so it matched nothing in the mapping. Every change to such a table
+  was ignored, and such a column was missing from an updated document, with no error. If you capture from
+  a source with such names, reload those tables.
+- **`cdc-start` stored wrong values for array and bit columns (PRD P3.1).** An array became text such as
+  `]:'{a,b}'`, and a bit string kept its `B'…'`. Arrays now keep their elements' types, NULLs, commas and
+  nesting, as `stream` loads them. `wal2json` lost element types too. `transform-all` had the same fault
+  with NULLs, commas and nested arrays, and stored an empty array as an empty object; it still reads the
+  elements as text, since a dump file does not say their type. Reload tables with such columns.
 
 ### Documentation
 
