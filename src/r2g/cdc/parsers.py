@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from r2g.cdc.models import ChangeEvent, ChangeOperation
@@ -34,6 +35,27 @@ _HEADER_RE = re.compile(
 def _unquote_ident(ident: str) -> str:
     """The name an identifier stands for: ``"Order"`` is the table ``Order``."""
     return ident[1:-1].replace('""', '"') if ident.startswith('"') else ident
+
+
+#: What ``test_decoding`` prints, without quotes, for a large (TOAST) value an UPDATE did not
+#: change. PostgreSQL does not send the value itself; ``wal2json`` leaves the column out.
+_UNCHANGED_TOAST = "unchanged-toast-datum"
+_UNSENT = object()
+
+
+def settle_unsent(event: ChangeEvent, columns: Iterable[str]) -> None:
+    """Fill the *columns* an UPDATE's new row lacks from its old row, which holds them all
+    under ``REPLICA IDENTITY FULL``; name the others in ``unsent_columns``."""
+    if not event.is_update or event.new_row is None:
+        return
+    old = event.old_row or {}
+    for name in columns:
+        if name in event.new_row:
+            continue
+        if name in old:
+            event.new_row[name] = old[name]  # it did not change
+        else:
+            event.unsent_columns.append(name)
 
 
 def _typed(value: Any, pg_type: str) -> Any:
@@ -107,15 +129,18 @@ class TestDecodingParser:
             )
 
         old_row, new_row = self._parse_update_columns(rest)
-        return ChangeEvent(
+        unsent = [name for name, value in (new_row or {}).items() if value is _UNSENT]
+        event = ChangeEvent(
             operation=operation,
             schema_name=schema,
             table_name=table,
             old_row=old_row,
-            new_row=new_row,
+            new_row=new_row and {k: v for k, v in new_row.items() if v is not _UNSENT},
             lsn=lsn,
             transaction_id=xid,
         )
+        settle_unsent(event, unsent)
+        return event
 
     # ------------------------------------------------------------------
     # Column‑list parser  (left-to-right state machine)
@@ -189,6 +214,8 @@ class TestDecodingParser:
             end += 1
         token = text[pos:end]
 
+        if token == _UNCHANGED_TOAST:
+            return _UNSENT, end
         if token == "null":
             return None, end
         if token == "true":
