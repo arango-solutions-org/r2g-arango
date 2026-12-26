@@ -7,6 +7,7 @@ used to write a graph into it without a word, so the name is now required.
 import inspect
 from pathlib import Path
 
+import click
 import pytest
 import typer.main
 from typer.testing import CliRunner
@@ -72,7 +73,8 @@ def _generate(files, *args, env):
 def test_a_command_without_a_database_stops_before_doing_anything(files):
     result, out = _generate(files, env={"ARANGO_DB": ""})
     assert result.exit_code == 2
-    assert "--database" in result.output
+    # CI colours the message, and the codes split the option's name.
+    assert "--database" in click.unstyle(result.output)
     assert not out.exists()
 
 
