@@ -11,6 +11,8 @@ from r2g.main import app
 from r2g.mapping_diff import ReloadAction, ReloadPlan
 from r2g.selective_reload import ReloadReport, SelectiveReloader
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 runner = CliRunner()
 
 

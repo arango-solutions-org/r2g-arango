@@ -147,14 +147,14 @@ class TestCreateProject:
         ConfigManager.save_config(config, mapping_path)
 
         with _patch_catalog(seeded_catalog):
-            result = create_project("new_proj", "test_pg", mapping_path)
+            result = create_project("new_proj", "test_pg", mapping_path, "graphdb")
         assert result["status"] == "created"
 
     def test_bad_source(self, catalog):
         from r2g.mcp_server import create_project
 
         with _patch_catalog(catalog):
-            result = create_project("p", "nonexistent", "/dev/null")
+            result = create_project("p", "nonexistent", "/dev/null", "graphdb")
         assert "error" in result
 
 
@@ -170,7 +170,7 @@ class TestTargets:
         from r2g.mcp_server import add_target, list_targets
 
         with _patch_catalog(catalog):
-            result = add_target("local", description="test arango")
+            result = add_target("local", "graphdb", description="test arango")
             assert result["status"] == "created"
 
             targets = list_targets()

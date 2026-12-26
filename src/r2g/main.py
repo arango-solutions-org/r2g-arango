@@ -535,7 +535,7 @@ def generate_import(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="Database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(..., "--database", "-d", help="Database name", envvar="ARANGO_DB"),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     on_duplicate: str = typer.Option("ignore", "--on-duplicate", help="arangoimport --on-duplicate value"),
@@ -599,7 +599,7 @@ def generate_csv_import(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="Database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(..., "--database", "-d", help="Database name", envvar="ARANGO_DB"),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="arangoimport --on-duplicate value"),
@@ -1279,7 +1279,7 @@ def stream(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="ArangoDB database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(..., "--database", "-d", help="ArangoDB database name", envvar="ARANGO_DB"),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     batch_size: int = typer.Option(10000, "--batch-size", "-b", help="Rows per batch"),
@@ -2307,7 +2307,7 @@ def cdc_start(
         help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT",
     ),
     database: str = typer.Option(
-        "_system", "--database",
+        ..., "--database",
         help="ArangoDB database name", envvar="ARANGO_DB",
     ),
     username: str = typer.Option(
@@ -2727,8 +2727,8 @@ def kafka_start(
         help="ArangoDB endpoint URL",
     ),
     database: str = typer.Option(
-        "_system", "--database",
-        help="ArangoDB database name",
+        ..., "--database",
+        help="ArangoDB database name", envvar="ARANGO_DB",
     ),
     username: str = typer.Option("root", "--username", help="ArangoDB username"),
     password: str = typer.Option("", "--password", help="ArangoDB password"),
@@ -2954,7 +2954,7 @@ def selective_reload_cmd(
     endpoint: str = typer.Option(
         "http://localhost:8529", "--endpoint", help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="ArangoDB database", envvar="ARANGO_DB"),
+    database: str = typer.Option(..., "--database", "-d", help="ArangoDB database", envvar="ARANGO_DB"),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing"),
@@ -4506,7 +4506,7 @@ def project_create(
     source: str = typer.Option(..., "--source", help="Source name"),
     mapping: str = typer.Option(..., "--mapping", help="Path to mapping config"),
     endpoint: str = typer.Option("http://localhost:8529", "--endpoint", help="ArangoDB endpoint URL"),
-    database: str = typer.Option("_system", "--database", help="ArangoDB database name"),
+    database: str = typer.Option(..., "--database", help="ArangoDB database name", envvar="ARANGO_DB"),
 ) -> None:
     """Create a new project."""
     try:

@@ -21,11 +21,23 @@ Some copies hold wrong or duplicate documents that this release does not repair.
   value".
 - **Change** any `collection_type: edge` in a mapping to `document`, then load again. Loads now refuse
   the setting; before, they left those rows out.
+- **Name the ArangoDB database** in every command, script and MCP call that relied on the default. The
+  command line and the MCP server no longer fall back to `_system`.
 
 Otherwise, a graph loaded only by `stream` needs no reload.
 
 ### Changed
 
+- **The ArangoDB database is required; nothing defaults to `_system` any more (PRD §5).** `stream`,
+  `cdc-start`, `kafka-start`, `selective-reload`, `generate-import`, `generate-csv-import` and
+  `project create` wrote to, or were set up for, ArangoDB's own `_system` database when no database
+  was named. They now stop and ask for `--database` or `ARANGO_DB`, dry runs included. The MCP tools
+  `create_project` and `add_target` require it too, as the argument before the endpoint.
+  `kafka-start` and `project create` now read `ARANGO_DB`; they ignored it. **To upgrade:** name the
+  database in any script that relied on the default. `_system` is still accepted when named, and an
+  `.env` copied from an earlier `.env.example` still names it: change `ARANGO_DB` there.
+  `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
+  not, so create it before running one.
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
 
 ### Fixed

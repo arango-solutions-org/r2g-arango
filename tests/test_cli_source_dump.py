@@ -20,6 +20,8 @@ from r2g.catalog import CatalogManager
 from r2g.main import app
 from r2g.types import Column, Schema, Table
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 runner = CliRunner()
 
 

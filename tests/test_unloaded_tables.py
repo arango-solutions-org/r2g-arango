@@ -20,7 +20,7 @@ from r2g.config import (
 )
 from r2g.types import CollectionMapping, Column, ForeignKey, MappingConfig, Schema, Table
 
-pytestmark = pytest.mark.usefixtures("_cli_logging")
+pytestmark = pytest.mark.usefixtures("_cli_logging", "named_database")
 
 
 def _schema() -> Schema:

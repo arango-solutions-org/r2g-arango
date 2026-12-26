@@ -732,7 +732,7 @@ def test_mcp_create_project_and_catalog_mask_the_endpoint(mcp, catalog):
     catalog.add_source("s", "csv", "/x")
     endpoint = f"https://root:{SECRET}@h:8529"
     catalog.add_target("t", endpoint, "g")
-    outs = [mcp.create_project("p", "s", "/m.yaml", endpoint, "g"),
+    outs = [mcp.create_project("p", "s", "/m.yaml", "g", endpoint),
             mcp.add_catalog("c", endpoint), mcp.list_catalogs()]
     for out in outs:
         assert "https://root:***@h:8529" in str(out) and SECRET not in str(out)

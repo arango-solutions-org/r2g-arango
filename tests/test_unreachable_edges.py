@@ -33,6 +33,8 @@ from r2g.types import (
     Table,
 )
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 SRC = Path(__file__).resolve().parents[1] / "src" / "r2g"
 
 

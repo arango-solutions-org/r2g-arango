@@ -331,7 +331,7 @@ cp .env.example .env
 # Edit .env with your PostgreSQL and ArangoDB credentials
 ```
 
-The CLI auto-loads `.env` from the working directory. All connection flags (`--conn`, `--pg-conn`, `--endpoint`, `--database`, `--username`, `--password`) can be set via environment variables (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`). CLI flags override env vars.
+The CLI auto-loads `.env` from the working directory. All connection flags (`--conn`, `--pg-conn`, `--endpoint`, `--database`, `--username`, `--password`) can be set via environment variables (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`). CLI flags override env vars. The ArangoDB database has no default: name a dedicated one with `--database` or `ARANGO_DB`, not `_system`, which holds ArangoDB's own data.
 
 Snowflake accepts password URLs and Contextual Data Fabric-style key-pair URLs:
 
@@ -633,7 +633,7 @@ collection whole: `--drop-collections` with `--on-duplicate replace` (or `error`
 under its fingerprint. Give the file:
 
 ```bash
-r2g stream --source crm --config mapping.yaml --r2rml crm.r2rml.ttl --drop-collections
+r2g stream --source crm --config mapping.yaml --database crm --r2rml crm.r2rml.ttl --drop-collections
 ```
 
 and r2g:
@@ -913,7 +913,7 @@ A `TRUNCATE` is not captured: r2g logs `cdc_truncate_not_carried` (with `test_de
 Use `--conflict-policy` to control how write conflicts are handled:
 
 ```bash
-r2g cdc-start --pg-conn "..." schema.json mapping.yaml \
+r2g cdc-start --pg-conn "..." schema.json mapping.yaml --database mydb \
   --conflict-policy last_write_wins
 ```
 
@@ -949,7 +949,7 @@ r2g cdc-start --source crm schema.json mapping.yaml --database crm
 r2g cdc-start --source crm schema.json mapping.yaml --database crm --once
 
 # Streams in their own schema, so the reading role needs no CREATE rights on the data
-r2g cdc-start --source crm schema.json mapping.yaml --stream-schema R2G_CDC
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --stream-schema R2G_CDC
 ```
 
 r2g creates any missing stream (`R2G_<object>`; change the prefix with `--stream-prefix`, or pass
@@ -986,7 +986,7 @@ is.
 to know it was loaded through the R2RML its live query uses. Give that file:
 
 ```bash
-r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --r2rml crm.r2rml.ttl
 ```
 
 Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
@@ -1046,7 +1046,7 @@ changes again.
 `SELECT` on it and its change tracking on. Name each such object; the others keep their streams:
 
 ```bash
-r2g cdc-start --source crm schema.json mapping.yaml --changes ACCOUNT --changes CASES
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --changes ACCOUNT --changes CASES
 ```
 
 r2g never switches to this by itself. If creating a stream fails for lack of privileges, the error
