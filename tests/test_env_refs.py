@@ -24,6 +24,8 @@ from r2g.env_refs import (
 )
 from r2g.ui.server import create_app
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 SECRET = "Zq9xSecretKw7"
 SRC = Path(__file__).resolve().parents[1] / "src" / "r2g"
 

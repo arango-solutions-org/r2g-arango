@@ -129,8 +129,8 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     model, send `temperature` only when set, and raise `max_tokens`. PRD P10.6 promises
     `temperature=0`, so it needs an `OUTDATED-PRD` patch. Check the OpenAI default at the
     same time. *Test* (no `temperature` in the payload unless configured).
-33. **One default per setting.** `kafka-start` ignores all four `ARANGO_*` variables,
-    `project create` ignores the endpoint and database ones, and `bundle create` the database
+33. **One default per setting.** `kafka-start` ignores `ARANGO_ENDPOINT`, `ARANGO_USER` and
+    `ARANGO_PASSWORD`, `project create` ignores the endpoint one, and `bundle create` the database
     one (check whether that is deliberate: it asks for a database by design);
     `generate-import --on-duplicate` is `ignore` where every other path is `replace` (was
     unit 16); the default endpoint is `127.0.0.1` in three commands and `localhost` in the
@@ -195,8 +195,9 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 ## 4. Decisions
 
 - **17. `_system` as the default database.** PRD line 191 says new targets do not default to
-  it; the Studio and MCP both create them that way (run). Recommended: require a database for
-  targets and projects, and refuse `_system` in CLI and MCP loads.
+  it. The CLI and the MCP server now require a database name (#242). Still defaulting to
+  `_system`: the Studio API's project and target requests, and the library. Undecided:
+  whether CLI and MCP loads refuse `_system` when it is named. Recommended: they do.
 - **38. A mapping without PostgreSQL.** The CLI has no way from another registered source to a
   schema file, so the Snowflake quick start goes through the Studio. Recommended:
   `generate-config --source NAME`.
