@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from r2g.keys import row_key, sanitize_key_component
 from r2g.log import get_logger
+from r2g.pg_values import key_value
 from r2g.types import CollectionMapping, EdgeDefinition, LpgLayout, Schema, Table
 
 logger = get_logger(__name__)
@@ -34,6 +35,7 @@ class EdgeTransformer:
         #: selects one (r2g-arango#157): an edge's ``_from`` must name that document.
         self.source_key_fields = source_key_fields
         self.key_separator = key_separator
+        self._types = {c.name: c.data_type for c in source_table.columns}
         self.join_mode = join_mode
         # Collection names used to build ``_from`` / ``_to`` references. These
         # default to the source-table keys on ``edge_def`` (historical
@@ -115,6 +117,10 @@ class EdgeTransformer:
         )
         return cls(edge_def, table, key_separator=key_separator, join_mode=True)
 
+    def _key_part(self, column: str, value: Any) -> str:
+        """A foreign-key value as its part of the key it points at, which :func:`row_key` makes."""
+        return sanitize_key_component(key_value(value, self._types.get(column, "")))
+
     def _vertex_key_from_pk(self, row: Dict[str, Any]) -> str:
         return row_key(self.source_table, row, self.key_separator,
                        key_fields=self.source_key_fields)
@@ -135,7 +141,7 @@ class EdgeTransformer:
                 return None
             if isinstance(val, str) and val.strip() == "":
                 return None
-            fk_parts.append(sanitize_key_component(val))
+            fk_parts.append(self._key_part(ff, val))
 
         try:
             src_key = self._vertex_key_from_pk(row)
@@ -164,7 +170,7 @@ class EdgeTransformer:
                 return None
             if isinstance(v, str) and v.strip() == "":
                 return None
-            from_parts.append(sanitize_key_component(v))
+            from_parts.append(self._key_part(ff, v))
 
         to_parts: list[str] = []
         for tf in self.edge_def.to_fields:
@@ -176,7 +182,7 @@ class EdgeTransformer:
                 return None
             if isinstance(v, str) and v.strip() == "":
                 return None
-            to_parts.append(sanitize_key_component(v))
+            to_parts.append(self._key_part(tf, v))
 
         from_key = self.key_separator.join(from_parts)
         to_key = self.key_separator.join(to_parts)

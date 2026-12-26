@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable
+from decimal import Decimal
 from typing import Any
 
 from r2g.cdc.models import ChangeEvent, ChangeOperation
 from r2g.log import get_logger
-from r2g.pg_arrays import parse_pg_array
+from r2g.pg_values import pg_value
 
 logger = get_logger(__name__)
 
@@ -59,11 +60,11 @@ def settle_unsent(event: ChangeEvent, columns: Iterable[str]) -> None:
 
 
 def _typed(value: Any, pg_type: str) -> Any:
-    """*value* as the type the plugin names, where the text alone does not say: an array."""
-    if isinstance(value, str) and pg_type.endswith("[]"):
-        items = parse_pg_array(value, pg_type.removesuffix("[]"))
-        return value if items is None else items
-    return value
+    """*value* as the driver returns it for the type the plugin names, so that a change
+    writes what a load of the same row writes."""
+    if value is None or value is _UNSENT or isinstance(value, bool):
+        return value
+    return pg_value(str(value), pg_type)
 
 
 class TestDecodingParser:
@@ -222,10 +223,7 @@ class TestDecodingParser:
             return True, end
         if token == "false":
             return False, end
-        try:
-            return int(token) if "." not in token else float(token), end
-        except ValueError:
-            return token, end
+        return token, end  # a number: the column's type says how to read it
 
     @staticmethod
     def _read_quoted(text: str, pos: int) -> tuple[str, int]:
@@ -292,7 +290,8 @@ class Wal2JsonParser:
         """The row in ``<prefix>names`` / ``<prefix>types`` / ``<prefix>values``."""
         names, values = part.get(f"{prefix}names", []), part.get(f"{prefix}values", [])
         types = part.get(f"{prefix}types") or [""] * len(names)
-        return {n: _typed(v, ty) for n, v, ty in zip(names, values, types)}
+        return {n: _typed("\\x" + v if ty == "bytea" and v is not None else v, ty)
+                for n, v, ty in zip(names, values, types)}
 
     def parse_message(
         self,
@@ -300,7 +299,7 @@ class Wal2JsonParser:
         lsn: str | None = None,
     ) -> list[ChangeEvent]:
         try:
-            payload = json.loads(data)
+            payload = json.loads(data, parse_float=Decimal)  # keeps every digit
         except json.JSONDecodeError:
             logger.warning("wal2json_invalid_json", data=data[:120])
             return []

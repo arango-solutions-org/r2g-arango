@@ -118,10 +118,14 @@ class DumpReader:
         self.text_columns: dict[str, Any] = {}
         if table is not None:
             from r2g.config import pg_type_to_json_type
+            from r2g.pg_values import is_decimal
 
-            self.text_columns = text_overrides(
-                [c.name for c in table.columns if pg_type_to_json_type(c.data_type) == "string"]
-            )
+            # So is a decimal with a fraction: inferred, a key 1.50 became 1.5.
+            self.text_columns = text_overrides([
+                c.name for c in table.columns
+                if (kind := pg_type_to_json_type(c.data_type)) == "string"
+                or (kind == "float" and is_decimal(c.data_type))
+            ])
         # Text that reads as null besides an unquoted empty field, which Polars
         # already reads as null. None or empty adds nothing.
         self.null_values = tuple(null_values or ())

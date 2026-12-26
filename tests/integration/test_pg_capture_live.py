@@ -203,3 +203,90 @@ def test_fields_made_from_a_large_value_are_kept(source, writer, arango_test_db)
     ], configure=configure)
     assert captured == fresh
     assert captured["article"][0]["body_hash"] and captured["article"][0]["keywords"]
+
+
+#: A value of each type whose text can differ from what the driver returns, and some of the rest.
+KEYS = {
+    "num": ("numeric(10,2)", "1.50", "20.00"), "tiny": ("numeric", "0.00000001", "3"),
+    "big": ("numeric(30,0)", "123456789012345678901", "5"),
+    "dbl": ("double precision", "1", "1e20"), "rl": ("real", "1.1", "2"),
+    "bool": ("boolean", "true", "false"), "i8": ("bigint", "9007199254740993", "7"),
+    "tstz": ("timestamptz", "'2026-01-02 03:04:05.5+00'", "'2026-07-02 03:04:05+00'"),
+    "ts": ("timestamp", "'2026-01-02 03:04:05.25'", "'2026-01-02'"),
+    "tm": ("time", "'03:04:05.5'", "'03:04'"), "day": ("date", "'2026-01-02'", "'2026-01-03'"),
+    "iv": ("interval", "'1 day 2 hours'", "'1 mon'"),
+    "u": ("uuid", f"'{uuid.UUID(int=1)}'", f"'{uuid.UUID(int=2)}'"),
+    "by": ("bytea", "'\\xdead'", "'\\x00'"), "ip": ("inet", "'10.0.0.1'", "'10.0.0.0/8'"),
+    "vc": ("varchar(20)", "'1.50'", "'a b'"), "ch": ("char(3)", "'ab'", "'c'"),
+    "bits": ("bit(4)", "B'0101'", "B'1111'"),
+}
+
+
+def _every_type() -> tuple[str, list[str]]:
+    """Two tables per type, one keyed by it and one pointing at that, and a table without a
+    key, which is keyed by every column."""
+    ddl, changes = [], []
+    for name, (kind, one, two) in KEYS.items():
+        ddl += [f"CREATE TABLE p_{name} (k {kind} PRIMARY KEY, v text)",
+                f"CREATE TABLE c_{name} (id int PRIMARY KEY, k {kind} REFERENCES p_{name})",
+                f"INSERT INTO p_{name} VALUES ({one}, 'old'), ({two}, 'gone')",
+                f"INSERT INTO c_{name} VALUES (1, {one})"]
+        changes += [f"UPDATE p_{name} SET v = 'new' WHERE k = {one}",
+                    f"UPDATE c_{name} SET k = k WHERE id = 1",
+                    f"DELETE FROM p_{name} WHERE k = {two}"]
+    columns = ", ".join(f"{n} {kind}" for n, (kind, _, _) in KEYS.items())
+    ddl += [f"CREATE TABLE keyless ({columns}, arr numeric(4,1), js jsonb)",
+            "ALTER TABLE keyless REPLICA IDENTITY FULL"]
+    ones, twos = (", ".join(v[i] for v in KEYS.values()) for i in (1, 2))
+    ddl += [f"INSERT INTO keyless VALUES ({ones}, 1, '{{\"a\": 1.5}}'), ({twos}, NULL, '[]')"]
+    changes += ["DELETE FROM keyless WHERE num = 1.50",
+                f"INSERT INTO keyless VALUES ({ones}, 2.5, '{{\"a\": [true]}}')"]
+    return ";".join(ddl), changes
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Kolkata"])
+def test_every_key_type_has_one_key(source, writer, arango_test_db, monkeypatch, plugin, zone):
+    """An update of a row keyed by ``1.50`` wrote a second document, ``1.5``, and its delete
+    found none."""
+    monkeypatch.setenv("PGTZ", zone)
+    ddl, changes = _every_type()
+    captured, fresh, stats = captured_and_reloaded(
+        source, writer, arango_test_db, ddl, changes, plugin=plugin)
+    assert captured == fresh
+    assert stats.deltas_failed == 0 and len(fresh["keyless"]) == 2
+    assert all(len(fresh[f"p_{n}"]) == 1 for n in KEYS)
+
+
+def test_transform_all_writes_the_same_keys(source, writer, arango_test_db, tmp_path):
+    import json
+
+    import psycopg
+    from typer.testing import CliRunner
+
+    from r2g.main import app
+
+    with psycopg.connect(source, autocommit=True) as conn:
+        conn.execute(_every_type()[0])
+    connector = PostgresConnector(source)
+    schema = connector.get_schema()
+    config = ConfigManager.generate_default_config(schema)
+    StreamingPipeline(arango_writer=writer, schema=schema, config=config, pg_conn_string=source,
+                      drop_collections=True).run()
+    with connector.open_session() as session:
+        for table in schema.tables:
+            session.dump_table_to_csv(table, tmp_path / "in" / f"{table}.csv")
+    schema.save_to_file(str(tmp_path / "schema.json"))
+    ConfigManager.save_config(config, str(tmp_path / "mapping.yaml"))
+    result = CliRunner().invoke(app, [
+        "transform-all", "--schema", str(tmp_path / "schema.json"), "--config",
+        str(tmp_path / "mapping.yaml"), "--input-dir", str(tmp_path / "in"),
+        "--output-dir", str(tmp_path / "out")])
+    assert result.exit_code == 0, result.output
+    ends = ("_key", "_from", "_to")
+    streamed = {name: sorted([d.get(e) for e in ends] for d in docs)
+                for name, docs in _documents(arango_test_db[1], config).items()}
+    written = {name: sorted([d.get(e) for e in ends] for d in map(
+        json.loads, (tmp_path / "out" / f"{name}.jsonl").read_text().splitlines()))
+        for name in streamed}
+    assert written == streamed
