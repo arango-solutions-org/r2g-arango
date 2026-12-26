@@ -25,6 +25,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `__debezium_unavailable_value` (`kafka-start`). It now keeps the value it has, including fields computed
   from it. If the document's key is made from such a value, the change is refused and counted as failed.
   Documents already damaged are not repaired: reload tables with large values that you capture.
+- **`stream`, `cdc-start` and `transform-all` could give one row different keys (PRD P6.13).** `stream`
+  wrote the key `1.50` and `cdc-start` wrote `1.5`, so an update added a second document and a delete
+  removed nothing. This affected keys, and foreign keys pointing at them, of type `numeric` with a
+  fraction, floating point, `timestamp`, `timestamptz`, `time`, `interval`, `bytea` and, in
+  `transform-all`, `boolean`. A table without a primary key is keyed by every column, so it was affected
+  if it had any such column. All three now write the key `stream` writes. `cdc-start` also stores times,
+  intervals and `bytea` as `stream` does, and keeps every digit of a `numeric` key.
+
+  **Reload** a graph with such keys if you loaded it with `transform-all`, or have run `cdc-start` on it.
+  Empty the collections first: the old keys are not replaced. A graph loaded only by `stream` is right.
+  `generate-csv-import` cannot write these keys and now warns about the columns.
 
 ### Changed
 

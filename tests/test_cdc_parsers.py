@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 
 import pytest
 
@@ -37,7 +38,7 @@ class TestTestDecodingInsert:
         evt = p.parse_message(msg)
         assert evt is not None
         assert evt.new_row["id"] == 42
-        assert evt.new_row["price"] == 19.99
+        assert evt.new_row["price"] == Decimal("19.99")  # exact, as a load reads it
         assert evt.new_row["active"] is True
         assert evt.new_row["name"] == "Widget"
 
