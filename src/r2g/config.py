@@ -226,14 +226,17 @@ def _is_likely_join_table(table: Table) -> bool:
     return all(c.name.lower() in _JUNCTION_META for c in data_cols)
 
 
-def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
+def validate_config(
+    schema: Schema, config: MappingConfig, *, for_load: bool = False,
+) -> list[str]:
     """Validate a mapping config against a schema, returning a list of issues.
 
     Checks that every collection references a known table, every edge
     references valid collections and columns, and field lists only name
-    columns that exist in the source table.
+    columns that exist in the source table. ``for_load`` adds what only a load
+    refuses (:func:`unloaded_tables`).
     """
-    issues: list[str] = []
+    issues: list[str] = unloaded_tables(config) if for_load else []
     col_names_by_table: dict[str, set[str]] = {
         name: {c.name for c in table.columns} for name, table in schema.tables.items()
     }
@@ -575,13 +578,30 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     return out
 
 
+def unloaded_tables(config: MappingConfig) -> list[str]:
+    """Tables mapped with ``collection_type: edge``, whose rows no load writes.
+
+    The exports read that setting as "a link, not a class" and leave the table out, so
+    a mapping made only to be exported may use it, and ``validate_config`` accepts it. A
+    load is refused: it wrote nothing for the table and reported success.
+    """
+    return [
+        f"Collection '{name}' maps {cm.source_table} with collection_type: edge, which only the "
+        "exports use; a load would leave out its rows. Set collection_type: document (each "
+        "row becomes a document with an edge for each relationship in the mapping), or "
+        "remove the collection"
+        for name, cm in config.collections.items() if cm.collection_type == "edge"
+    ]
+
+
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
     document, every selected identity a load could not honour (:func:`key_field_issues`)
     every soft-delete setting it could not honour (P6.20) and every insert-only setting
-    that disagrees for one table (P6.21).
-    Every load path calls this; ``validate_config`` reports the same."""
-    problems = unreachable_edges(schema, config)
+    that disagrees for one table (P6.21), and every table it would leave out
+    (:func:`unloaded_tables`).
+    Every load path calls this; ``validate_config`` reports the same with ``for_load``."""
+    problems = unreachable_edges(schema, config) + unloaded_tables(config)
     if problems:
         raise UnreachableEdgeError("; ".join(problems))
 
