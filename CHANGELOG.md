@@ -7,6 +7,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`r2g bundle`: an offline load package for a Snowflake project (PRD P6.14, #78).** `create` turns
+  a project's saved mapping, pinned snapshot and ontology into a ZIP with every query and import
+  command it will run, and no rows or credentials. `inspect` checks it, `approve` records an approval
+  of exactly that ZIP, and `extract` and `load` run it. They refuse a changed package, another
+  package's approval, another account or r2g version, a key that repeats, and a target that already
+  holds documents. The documents are the ones a direct load stores.
+
 ## [0.22.0] — 2026-12-25
 
 ### Security
