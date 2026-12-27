@@ -23,7 +23,7 @@ found by reading and still needs a reproduction.
 | Order | Units | Why here |
 |---|---|---|
 | 1 | 26 | Security fixes, prepared privately |
-| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. 27 and 28 are independent. 13 follows 27: both change what the CDC parser hands on. 25 is independent. **On 2026-12-26:** 25 is merged (#238); 28 is open as #235; 27 (#236, #237) then 13 (#239) are an open stack to merge in that order |
+| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. **All merged 2026-12-26:** 27 (#236, #237), 28 (#235), 13 (#239), 25 (#238) |
 | 3 | 14, 11, 29, 40 | Loads that skip the project's own rules. 14 creates the shared load service that 11 then puts the gate in |
 | 4 | 31, 30 | 31 before 30: comparing every mapping field plans more reloads, and those must refuse a layout they cannot handle |
 | 5 | 32, 33, 34, 35 | Small and independent; any order |
@@ -45,34 +45,36 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 
 ### B. Silent data loss
 
-27. **PostgreSQL capture corrupts values that `test_decoding` writes specially**
-    (`cdc/parsers.py:117,148`). Run, against PostgreSQL 16 and ArangoDB 3.12:
+27. **PostgreSQL capture corrupts values that `test_decoding` writes specially** (fixed by #236
+    and #237, merged 2026-12-26; found at `cdc/parsers.py:117,148`). Run, against PostgreSQL 16
+    and ArangoDB 3.12:
     - updating any column of a row with a large out-of-line (TOAST) value replaces that
       value with the text `unchanged-toast-datum`;
     - an array column's update is stored as the text `]:'{a,b}'`, because the parser ends
       the type at the first `]` of `text[]`.
 
-    The marker is an unquoted token, so it can be told from real text. A column the source
-    did not send must be left as it is in the document, or taken from the old row when the
-    table has `REPLICA IDENTITY FULL`; today's whole-document replace cannot do that. Decide
-    what a field expression that reads such a column does. `wal2json` leaves the column out
-    of the change, so the same replace would drop the field: read, not run. *Test* (parser
-    cases, plus an integration test for both plugins).
-28. **One bad row loses the whole polled batch.** `handle_event` catches
-    `UnkeyableRowError` and counts it; `handle_transaction` (`cdc/handler.py:310`) does not.
-    The PostgreSQL slot has already moved on, so every other change in the poll is gone,
-    with `deltas_failed` still 0. Run: two unrelated committed transactions were lost. The
-    Kafka consumer uses the same path (read). Build deltas in one place for both. PRD P6.13
-    already says such a change is counted as failed. *Test.*
-13. **One `_key` rule for bulk, streaming and CDC.** The rule is written once
-    (`keys.row_key`), but the values reaching it differ by path. Run, live: with a
-    `numeric(10,2)` or `timestamptz` key, a CDC update after `stream` adds a second document
-    and a delete removes nothing. `double precision`, fractional `timestamp` and `boolean`
-    keys also differ between paths (run on each path's input types). `transform-all` differs
-    from `stream` the same way. Canonicalise by column type in `keys.py`, to the form
-    `stream` writes, for vertex keys and edge ends alike. Graphs already loaded with
-    `transform-all`, or already updated by CDC, keep their old keys: the release note must
-    say they need a reload. *Test* (every type, every path, equal keys).
+    The marker is an unquoted token, so it can be told from real text. A column the source did
+    not send must be left as it is in the document, or taken from the old row when the table
+    has `REPLICA IDENTITY FULL`; a whole-document replace cannot do that. #237 keeps the stored
+    value, for `wal2json` and Kafka too. A field expression that reads such a column keeps its
+    stored value as well; if it also reads other columns, the log says that value may be out of
+    date. *Test* (parser cases, plus an integration test for both plugins).
+28. **One bad row loses the whole polled batch** (fixed by #235, merged 2026-12-26).
+    `handle_event` caught `UnkeyableRowError` and counted it; `handle_transaction`
+    (`cdc/handler.py:310`) did not. The PostgreSQL slot had already moved on, so every other
+    change in the poll was gone, with `deltas_failed` still 0. Run: two unrelated committed
+    transactions were lost. The Kafka consumer used the same path (read). Deltas are now built
+    in one place for both. PRD P6.13 (a selected identity) and P3.1 (a primary key) state the
+    rule. *Test.*
+13. **One `_key` rule for bulk, streaming and CDC** (fixed by #239, merged 2026-12-26). The
+    rule is written once (`keys.row_key`), but the values reaching it differ by path. Run,
+    live: with a `numeric(10,2)` or `timestamptz` key, a CDC update after `stream` adds a
+    second document and a delete removes nothing. `double precision`, fractional `timestamp`
+    and `boolean` keys also differ between paths (run on each path's input types).
+    `transform-all` differs from `stream` the same way. Canonicalise by column type in
+    `keys.py`, to the form `stream` writes, for vertex keys and edge ends alike. Graphs already
+    loaded with `transform-all`, or already updated by CDC, keep their old keys: the release
+    note must say they need a reload. *Test* (every type, every path, equal keys).
 25. **A join table mapped as an edge collection loads nothing** (fixed by #238, merged 2026-12-26). The Studio can switch a join
     table's collection to an edge collection. The loaders write only `document` collections
     and the mapping's `edges`, and `EdgeTransformer.for_join_table` has no caller, so the
@@ -119,7 +121,7 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     `timestamptz[]` or `uuid[]` column stops the load with `not JSON serializable` (run, live).
     It fails loudly and loses nothing. Capture and `transform-all` already read such arrays, so
     choose one form for the elements across all three. *Test* (add them to the live
-    all-types test that #239 brings).
+    all-types test that #239 added).
 
 ### D. Small and independent
 
@@ -189,7 +191,7 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
   first, then r2g imports it. r2g's schema-diff type equality and CSV reader fixes belong
   there too.
 - **22, #126:** a keyed hash for keys built from sensitive columns. Design first; unit 13
-  changes the same function.
+  changed the same function.
 - **contextual-data-fabric** pins r2g only as the Forge generator; nothing here changes that.
 
 ## 4. Decisions
