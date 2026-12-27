@@ -438,11 +438,12 @@ def create_app(
     if require_auth:
         @app.middleware("http")
         async def _require_token(request: Request, call_next):
-            path = request.url.path
+            # The path the router will match, as in the control-plane check above.
+            path = get_route_path(request.scope)
             protected = (
                 path.startswith("/api/")
                 and path != "/api/health"
-                and not path.endswith("/stream")
+                and not _STREAM_ROUTE.match(path)
             )
             if protected and request.method != "OPTIONS":
                 if request.headers.get("authorization", "") != f"Bearer {token}":
