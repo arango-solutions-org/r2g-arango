@@ -50,6 +50,17 @@ def test_the_highest_of_two_spellings_is_used():
     assert tier_of(schema.tables["PEOPLE"].columns[1].classification) == "confidential"
 
 
+@pytest.mark.parametrize("given", [
+    {"PEOPLE": {"ID": INTERNAL}, "people": {"ssn": PII}},
+    {"PEOPLE": {"SSN": INTERNAL, "ssn": PII}},
+    {"PEOPLE": {"SSN": Classification(), "ssn": PII}},
+])
+def test_an_exact_name_does_not_hide_a_higher_level_in_another_case(given):
+    schema = _schema()
+    annotate_schema(schema, given)
+    assert sensitive_columns(schema) == {"PEOPLE.SSN"}
+
+
 def test_a_classification_that_finds_no_column_is_logged(monkeypatch):
     said = []
     monkeypatch.setattr(classification, "logger",
@@ -96,3 +107,29 @@ def test_the_sampler_reads_the_sources_classifications_too(pinned):
     assert sampler.sample_values("PEOPLE", "SSN") == []
     assert sampler.sample_values("PEOPLE", "ID") == ["1", "2"]
     assert not sensitive_columns(snap.schema_data)  # the caller's own snapshot is untouched
+
+
+def test_the_studio_reads_them_for_a_pinned_project(pinned, tmp_path):
+    from starlette.testclient import TestClient
+
+    from r2g.config import ConfigManager
+    from r2g.ui.server import create_app
+
+    ConfigManager.save_config(ConfigManager.generate_default_config(_schema()), tmp_path / "m.yaml")
+    pinned.update_source("s", classifications={"people": {"ssn": PII}})
+    client = TestClient(create_app(catalog_dir=str(tmp_path / "catalog")), base_url="http://localhost")
+    said = client.get("/api/projects/p/entitlements")
+    assert said.status_code == 200, said.text
+    assert [f["target_property"] for f in said.json()["above_threshold"]] == ["SSN"]
+
+
+def test_every_studio_route_reads_a_projects_snapshot_one_way():
+    """One route that read the pinned snapshot itself took a classified column for a public
+    one. ``get_snapshot`` is left for a request that names a snapshot and no project."""
+    import inspect
+
+    from r2g.ui import server
+
+    text = inspect.getsource(server)
+    assert text.count("catalog.get_project_snapshot(") == 1
+    assert text.count("catalog.get_snapshot(") == 2

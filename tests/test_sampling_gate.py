@@ -80,9 +80,9 @@ class _RecordingSampler:
 
 
 class TestSensitiveColumns:
-    def test_identifies_classified_columns_in_both_forms(self):
-        cols = sensitive_columns(_schema())
-        assert "users.email" in cols and "email" in cols
+    def test_a_column_is_named_with_its_table(self):
+        """A bare name would stand for the columns of that name in every other table."""
+        assert sensitive_columns(_schema()) == {"users.email"}
 
     def test_unclassified_columns_are_not_listed(self):
         cols = sensitive_columns(_schema())
@@ -98,8 +98,8 @@ class TestSensitiveColumns:
                    classification=Classification(tags=["Tier.Tier2"])))
         at_internal = sensitive_columns(sch, threshold="internal")
         at_restricted = sensitive_columns(sch, threshold="restricted")
-        assert "notes" in at_internal and "notes" not in at_restricted
-        assert "email" in at_internal and "email" in at_restricted
+        assert at_internal == {"users.email", "users.notes"}
+        assert at_restricted == {"users.email"}
 
 
 class TestGatedSampler:
@@ -113,6 +113,11 @@ class TestGatedSampler:
         assert g.sample_values("users", "email") == []
         assert g.delimiter_rate("users", "email", ",") is None
         assert inner.probed == [], f"sampler was called: {inner.probed}"
+
+    def test_a_column_of_the_same_name_in_another_table_is_probed(self):
+        inner, g = self._gated()
+        assert g.sample_values("suppliers", "email") == ["x"]
+        assert inner.probed == [("values", "suppliers", "email")]
 
     def test_unclassified_column_passes_through(self):
         inner, g = self._gated()

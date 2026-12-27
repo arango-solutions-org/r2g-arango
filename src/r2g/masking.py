@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from r2g.expressions import extract_bind_references
 from r2g.types import FieldExpression
 
 MASK_SENTINEL = "r2g:mask:"
@@ -70,12 +71,16 @@ def is_masking_expression(fx: FieldExpression) -> bool:
     The sentinel names the kind; the expression itself must be that kind's, over the
     one column it reads. The description is free text anyone editing the mapping can
     set, so a sentinel on any other expression (an identity copy, say) does not make
-    the field masked: the gate would otherwise load it in clear.
+    the field masked: the gate would otherwise load it in clear. Nor does one whose
+    source is not a column name but the text of an expression.
     """
     kind = mask_kind_of(fx)
     if kind not in MASK_KINDS or fx.engine != "aql" or len(fx.sources) != 1:
         return False
-    return fx.expression == make_mask_expression(fx.sources[0], kind).expression
+    column = fx.sources[0]
+    if fx.expression != make_mask_expression(column, kind).expression:
+        return False
+    return kind in ("redact", "nullify") or extract_bind_references(fx.expression) == [column]
 
 
 def mask_kind_of(fx: FieldExpression) -> Optional[str]:

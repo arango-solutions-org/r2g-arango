@@ -528,7 +528,8 @@ def create_app(
         )
 
     def _snapshot_for_project(project: Any) -> Any:
-        """Return the exact source snapshot a project was reviewed against."""
+        """The source snapshot a project was reviewed against, with the classifications
+        its source has been given since (:meth:`CatalogManager.get_project_snapshot`)."""
         snapshot_id = str(getattr(project, "schema_snapshot_id", "") or "")
         if not snapshot_id:
             raise HTTPException(
@@ -538,8 +539,8 @@ def create_app(
                     "the latest snapshot before continuing"
                 ),
             )
-        snapshot = catalog.get_snapshot(snapshot_id)
-        if snapshot is None or snapshot.source_name != project.source_name:
+        snapshot = catalog.get_project_snapshot(project)
+        if snapshot is None:
             raise HTTPException(
                 status_code=409,
                 detail=(

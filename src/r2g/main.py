@@ -4225,7 +4225,7 @@ def source_analyze_denorm(
         auto = sensitive_columns(snap.schema_data, threshold=sensitivity_threshold)
         if auto:
             console.print(
-                f"[dim]Phase 9: {len(auto) // 2} classified column(s) excluded from "
+                f"[dim]Phase 9: {len(auto)} classified column(s) excluded from "
                 f"sampling (use --allow-sensitive to include).[/dim]"
             )
         excluded = excluded | auto

@@ -117,10 +117,10 @@ def annotate_schema(
     the map are left untouched. Returns the number of columns annotated so the
     caller can report coverage.
 
-    A name is matched exactly, else without regard to case: a catalog may write
-    ``ssn`` for Snowflake's ``SSN``, and a classification that finds no column is a
-    sensitive column every gate takes for a public one. Classified names that still
-    match nothing are logged.
+    A name is matched without regard to case, unless it is exactly another column's: a
+    catalog may write ``ssn`` for Snowflake's ``SSN``, and a classification that finds no
+    column is a sensitive column every gate takes for a public one. The highest of those
+    found counts. Classified names that still match nothing are logged.
 
     ``keep_higher`` leaves a column whose present level is higher as it is.
     """
@@ -153,13 +153,11 @@ def annotate_schema(
 
 
 def _entries_for(name: str, entries: Iterable[str], names: Collection[str]) -> list[str]:
-    """The entry written exactly as ``name``, else each that differs from it only in case
-    and is not exactly another of ``names``."""
-    entries = list(entries)
-    if name in entries:
-        return [name]
+    """Each entry that is ``name``, or differs from it only in case and is not exactly
+    another of ``names``. ``name`` itself comes first."""
     low = name.casefold()
-    return [e for e in entries if e.casefold() == low and e not in names]
+    return sorted((e for e in entries if e == name or (e.casefold() == low and e not in names)),
+                  key=lambda e: e != name)
 
 
 def tier_of(
@@ -217,9 +215,8 @@ def sensitive_columns(
     """Columns at/above ``threshold``, as ``{"table.column", ...}`` (Phase 9).
 
     The single definition of "must not be value-sampled", so the sampling gate
-    and the load gate answer the same question the same way. Returns fully
-    qualified ``table.column`` names; callers that also accept bare column names
-    should union both forms.
+    and the load gate answer the same question the same way. Never a bare column name:
+    it would also stand for the columns of that name in every other table.
 
     Value sampling reads real rows to compute a statistic (FK value-overlap,
     functional-dependency ratios). Those statistics do not carry the values off
@@ -233,7 +230,6 @@ def sensitive_columns(
             level = tier_of(col.classification, tag_levels=tag_levels)
             if exceeds_threshold(level, threshold):
                 out.add(f"{tname}.{col.name}")
-                out.add(col.name)
     return frozenset(out)
 
 
