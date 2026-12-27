@@ -7,6 +7,28 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-12-27
+
+### Upgrading
+
+This release fixes security problems. After upgrading:
+
+- **Look at the entitlement report** of every project with classified columns, and load it again. A
+  classification now applies whatever the letter case of its name, and one made after the project was
+  created counts too, so columns that loaded in clear may now be left out.
+- **Generate your import scripts again**, set `ARANGO_PASSWORD` where they run, and delete old scripts
+  that hold a password, or change it.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+- **Rewrite field expressions for `ksql` or `python`** for `aql`. Loads now refuse them; before, the
+  column was loaded unchanged.
+- **Check any mapping you exported from the visualizer page.** The export dropped field expressions,
+  masks included.
+- **Treat old logs, load histories and dead-letter files as holding source data.** They may repeat row
+  values, and upgrading does not clean them.
+- **Empty and reload** tables you capture whose foreign or primary keys changed at the source, and,
+  with `wal2json`, those truncated there. `--plugin wal2json` now needs wal2json 2.0 or later.
+- **Update the `mcp` package** to 1.23 or later if you pin it.
+
 ### Security
 
 - **The sensitivity gate could load a classified column it had not reported (PRD P9.5).** Where a field
@@ -2525,7 +2547,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...v0.22.0
