@@ -61,6 +61,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `source infer-fks` skips. All of them now skip columns classified `confidential` or above.
   `shared-keys infer` and `source suggest-keys` gain `--allow-sensitive` and `--sensitivity-threshold`;
   the Studio has no override.
+- **AI suggestions with samples sent `confidential` values to the model's provider (PRD P10.2, P11.10).**
+  `ontology suggest --sample`, and the Studio's version, skipped only `restricted` columns. They now
+  skip every column classified `confidential` or above, and `--ground` no longer reads them either (it
+  sent counts, not values). The model still sees a `confidential` column's name and type. If you
+  sampled a source that has such columns, example values from them were in the prompt.
 - **The MCP server over SSE could be reached by a web page when it had no token**, with mcp 1.20 to
   1.22: they did not check which host name a request was addressed to. The `mcp` extra now needs 1.23
   or later, and r2g sets the check itself.
