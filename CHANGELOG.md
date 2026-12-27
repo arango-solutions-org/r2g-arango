@@ -7,6 +7,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`--plugin wal2json` needs wal2json 2.0 or later (PRD P3.1).** `cdc-start` now reads its format 2.
+  With 1.0 every poll fails with `cdc_poll_error`, and no change is lost. Existing replication slots
+  work as they are. For this plugin `--batch-size` now counts rows, plus two per transaction, where it
+  counted transactions.
+
+### Fixed
+
+- **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
+  0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both
+  plugins now log `cdc_truncate_not_carried` for each table. If you capture with `wal2json`, reload any
+  table that was truncated at the source.
+
 ## [0.24.0] — 2026-12-26
 
 ### Upgrading

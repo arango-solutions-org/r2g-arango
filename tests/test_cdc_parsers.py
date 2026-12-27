@@ -352,7 +352,7 @@ class TestWal2JsonEdgeCases:
     def test_unknown_kind_skipped(self):
         p = Wal2JsonParser()
         data = json.dumps({
-            "change": [{"kind": "truncate", "schema": "public", "table": "users"}],
+            "change": [{"kind": "message", "transactional": True, "prefix": "p", "content": "hello"}],
         })
         events = p.parse_message(data)
         assert events == []
@@ -362,3 +362,39 @@ class TestWal2JsonEdgeCases:
         data = json.dumps({"change": []})
         events = p.parse_message(data)
         assert events == []
+
+
+class TestWal2JsonFormat2:
+    """Messages wal2json 2.7 sent from PostgreSQL 16, shortened."""
+
+    COLUMNS = (
+        '{"name":"id","type":"integer","value":1},{"name":"n","type":"numeric(10,2)","value":12.50},'
+        '{"name":"by","type":"bytea","value":"00ff"},{"name":"a","type":"integer[]","value":"{1,NULL}"},'
+        '{"name":"Weird \\"N","type":"text","value":"w"},{"name":"nn","type":"text","value":null}')
+    ROW = {"id": 1, "n": Decimal("12.50"), "by": b"\x00\xff", "a": [1, None], 'Weird "N': "w", "nn": None}
+    IDENTITY = '"identity":[{"name":"id","type":"integer","value":1}]'
+
+    @pytest.mark.parametrize("message, operation, new, old", [
+        (f'{{"action":"I","schema":"public","table":"ty","columns":[{COLUMNS}]}}',
+         ChangeOperation.INSERT, ROW, None),
+        (f'{{"action":"U","schema":"public","table":"ty","columns":[{COLUMNS}],{IDENTITY}}}',
+         ChangeOperation.UPDATE, ROW, {"id": 1}),
+        (f'{{"action":"D","schema":"public","table":"ty",{IDENTITY}}}',
+         ChangeOperation.DELETE, None, {"id": 1}),
+    ], ids=["insert", "update", "delete"])
+    def test_a_change(self, message, operation, new, old):
+        (evt,) = Wal2JsonParser().parse_message(message, lsn="0/1")
+        assert (evt.operation, evt.table_name, evt.schema_name, evt.lsn) == (operation, "ty", "public", "0/1")
+        assert repr(evt.new_row) == repr(new) and evt.old_row == old
+
+    @pytest.mark.parametrize("message, warned", [
+        ('{"action":"T","schema":"public","table":"a"}', [("cdc_truncate_not_carried", "a")]),
+        ('{"action":"B"}', []),
+        ('{"action":"C"}', []),
+        ('{"action":"M","transactional":true,"prefix":"p","content":"hello"}', []),
+    ], ids=["truncate", "begin", "commit", "message"])
+    def test_what_is_not_a_row(self, monkeypatch, message, warned):
+        seen: list[tuple[str, str]] = []
+        monkeypatch.setattr("r2g.cdc.parsers.logger.warning", lambda event, **k: seen.append((event, k["table"])))
+        assert Wal2JsonParser().parse_message(message) == []
+        assert seen == warned
