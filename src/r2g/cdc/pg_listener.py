@@ -8,7 +8,7 @@ CDCHandler.
 Two output plugins are supported:
 
 - ``test_decoding`` -- built-in to PostgreSQL, no extensions required.
-- ``wal2json`` -- requires the wal2json extension to be installed.
+- ``wal2json`` -- requires the wal2json extension, 2.0 or later, to be installed.
 
 The listener runs a polling loop that sleeps when no changes are
 available and processes changes in transaction-grouped batches when
@@ -206,12 +206,13 @@ class PGReplicationListener:
         """Consume pending changes and return parsed ChangeEvents."""
         conn = self._connect()
         events: list[ChangeEvent] = []
+        options = Wal2JsonParser.OPTIONS if self.plugin == "wal2json" else ()
 
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT lsn, xid, data "
-                "FROM pg_logical_slot_get_changes(%s, NULL, %s)",
-                (self.slot_name, self.batch_size),
+                f"FROM pg_logical_slot_get_changes(%s, NULL, %s{', %s' * len(options)})",
+                (self.slot_name, self.batch_size, *options),
             )
             rows = cur.fetchall()
 

@@ -4,7 +4,7 @@ Converts raw text/JSON output from logical replication slots into
 ChangeEvent objects.  Two plugins are supported:
 
 - ``test_decoding`` (built-in to PostgreSQL, no extensions needed)
-- ``wal2json`` (format-version 1, requires the wal2json extension)
+- ``wal2json`` (requires the wal2json extension, 2.0 or later)
 """
 
 from __future__ import annotations
@@ -67,6 +67,12 @@ def _typed(value: Any, pg_type: str) -> Any:
     return pg_value(str(value), pg_type)
 
 
+def _warn_truncated(table: str) -> None:
+    """Say that *table* was emptied at the source, which capture does not carry (P3.1)."""
+    logger.warning("cdc_truncate_not_carried", table=table,
+                   detail="its documents are still in the graph; reload the table")
+
+
 class TestDecodingParser:
     """Parse ``test_decoding`` textual output into ChangeEvents.
 
@@ -103,8 +109,7 @@ class TestDecodingParser:
         op_str, rest = m[2], m[3]
         if op_str == "TRUNCATE":
             for _, table in tables:
-                logger.warning("cdc_truncate_not_carried", table=table,
-                               detail="its documents are still in the graph; reload the table")
+                _warn_truncated(table)
             return None
         schema, table = tables[0]
         operation = ChangeOperation(op_str)
@@ -246,10 +251,13 @@ class TestDecodingParser:
 
 
 # ======================================================================
-# wal2json format-version 1
+# wal2json
 # ======================================================================
 
 _KIND_MAP = {
+    "I": ChangeOperation.INSERT,
+    "U": ChangeOperation.UPDATE,
+    "D": ChangeOperation.DELETE,
     "insert": ChangeOperation.INSERT,
     "update": ChangeOperation.UPDATE,
     "delete": ChangeOperation.DELETE,
@@ -257,41 +265,44 @@ _KIND_MAP = {
 
 
 class Wal2JsonParser:
-    """Parse ``wal2json`` (format-version 1) JSON output.
+    """Parse ``wal2json`` JSON output.
 
-    Each call to ``pg_logical_slot_get_changes`` returns one JSON object
-    per transaction with a ``change`` array.  Example::
+    r2g asks for format-version 2, one JSON object per change::
 
-        {
-          "xid": 42,
-          "change": [
-            {
-              "kind": "insert",
-              "schema": "public",
-              "table": "users",
-              "columnnames": ["id", "name"],
-              "columntypes": ["integer", "text"],
-              "columnvalues": [1, "Alice"]
-            }
-          ]
-        }
+        {"action": "U", "schema": "public", "table": "users",
+         "columns": [{"name": "id", "type": "integer", "value": 1},
+                     {"name": "name", "type": "text", "value": "Alice"}],
+         "identity": [{"name": "id", "type": "integer", "value": 1}]}
 
-    For UPDATE/DELETE, old key values appear under ``oldkeys``::
+    ``action`` is ``I``, ``U``, ``D`` or ``T`` (a TRUNCATE, one object per table), or marks
+    where a transaction begins and commits (``B``, ``C``). ``identity`` holds the old key.
 
-        "oldkeys": {
-          "keynames": ["id"],
-          "keytypes": ["integer"],
-          "keyvalues": [1]
-        }
+    Format-version 1, one object per transaction, is read too. It holds the same rows, but
+    says nothing at all of a TRUNCATE, so r2g does not ask for it::
+
+        {"change": [{"kind": "update", "schema": "public", "table": "users",
+                     "columnnames": ["id"], "columntypes": ["integer"], "columnvalues": [1],
+                     "oldkeys": {"keynames": ["id"], "keytypes": ["integer"], "keyvalues": [1]}}]}
     """
 
+    #: The arguments ``pg_logical_slot_get_changes`` takes for this format. They belong to the
+    #: call and not to the slot, so a slot made by an earlier r2g works as it is.
+    OPTIONS = ("format-version", "2")
+
     @staticmethod
-    def _row(part: dict[str, Any], prefix: str) -> dict[str, Any]:
-        """The row in ``<prefix>names`` / ``<prefix>types`` / ``<prefix>values``."""
-        names, values = part.get(f"{prefix}names", []), part.get(f"{prefix}values", [])
-        types = part.get(f"{prefix}types") or [""] * len(names)
+    def _row(change: dict[str, Any], *, old: bool) -> dict[str, Any]:
+        """The new row of *change*, or its old key (the old row under REPLICA IDENTITY FULL)."""
+        columns: Iterable[tuple[str, str, Any]]
+        if "action" in change:
+            listed = change.get("identity" if old else "columns") or []
+            columns = [(c["name"], c.get("type", ""), c["value"]) for c in listed]
+        else:
+            part, prefix = (change.get("oldkeys", {}), "key") if old else (change, "column")
+            names = part.get(f"{prefix}names", [])
+            columns = zip(names, part.get(f"{prefix}types") or [""] * len(names),
+                          part.get(f"{prefix}values", []))
         return {n: _typed("\\x" + v if ty == "bytea" and v is not None else v, ty)
-                for n, v, ty in zip(names, values, types)}
+                for n, ty, v in columns}
 
     def parse_message(
         self,
@@ -304,27 +315,28 @@ class Wal2JsonParser:
             logger.warning("wal2json_invalid_json", data=data[:120])
             return []
 
-        changes = payload.get("change", [])
+        changes = [payload] if "action" in payload else payload.get("change", [])
         xid = payload.get("xid")
         events: list[ChangeEvent] = []
 
         for change in changes:
-            kind = change.get("kind", "")
+            kind = change.get("action") or change.get("kind", "")
+            schema = change.get("schema", "public")
+            table = change.get("table", "")
+            if kind == "T":
+                _warn_truncated(table)
             op = _KIND_MAP.get(kind)
             if op is None:
                 continue
-
-            schema = change.get("schema", "public")
-            table = change.get("table", "")
 
             new_row: dict[str, Any] | None = None
             old_row: dict[str, Any] | None = None
 
             if op in (ChangeOperation.INSERT, ChangeOperation.UPDATE):
-                new_row = self._row(change, "column")
+                new_row = self._row(change, old=False)
 
             if op in (ChangeOperation.UPDATE, ChangeOperation.DELETE):
-                old_row = self._row(change.get("oldkeys", {}), "key") or None
+                old_row = self._row(change, old=True) or None
 
             events.append(
                 ChangeEvent(

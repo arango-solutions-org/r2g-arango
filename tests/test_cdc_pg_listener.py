@@ -217,6 +217,18 @@ class TestPollOnce:
         assert events[0].table_name == "users"
         assert events[0].new_row["name"] == "Alice"
 
+    @pytest.mark.parametrize("plugin, options", [
+        ("test_decoding", ()), ("wal2json", ("format-version", "2"))])  # 1 leaves a TRUNCATE out
+    def test_poll_asks_wal2json_for_format_2(self, handler, plugin, options):
+        listener = PGReplicationListener("postgresql://test", handler, plugin=plugin, batch_size=7)
+        with patch.object(listener, "_connect") as connect:
+            cursor = connect.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = []
+            assert listener.poll_once() == []
+        (query, params), _ = cursor.execute.call_args
+        assert params == (listener.slot_name, 7, *options)
+        assert query.count("%s") == len(params)
+
     @patch("r2g.cdc.pg_listener.pg_connect")
     def test_poll_empty(self, mock_connect, handler):
         mock_conn = MagicMock()

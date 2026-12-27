@@ -34,6 +34,9 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `introspect_target_graph` still reads it. The Python library still accepts `_system` when named.
 
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
+  For `wal2json` this needed its format 2, because format 1 leaves a `TRUNCATE` out. **To upgrade:**
+  `--plugin wal2json` now needs wal2json 2.0 or later. With 1.0 every poll fails with
+  `cdc_poll_error`, and no change is lost. Existing replication slots work as they are.
 
 ### Fixed
 

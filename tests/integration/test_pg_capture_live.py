@@ -205,6 +205,24 @@ def test_fields_made_from_a_large_value_are_kept(source, writer, arango_test_db)
     assert captured["article"][0]["body_hash"] and captured["article"][0]["keywords"]
 
 
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+def test_a_truncate_is_logged(source, writer, arango_test_db, monkeypatch, plugin):
+    """It is not carried, so the log is the only sign that the graph keeps the old rows."""
+    warned: list[tuple[str, str]] = []
+    monkeypatch.setattr("r2g.cdc.parsers.logger.warning",
+                        lambda event, **k: warned.append((event, k.get("table"))))
+    captured, _, stats = captured_and_reloaded(source, writer, arango_test_db, """
+        CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE "B b" (id int PRIMARY KEY);
+        CREATE TABLE child (id int PRIMARY KEY, a_id int REFERENCES a);
+        INSERT INTO a VALUES (1); INSERT INTO "B b" VALUES (1);
+    """, [
+        'TRUNCATE a, "B b" CASCADE',  # empties child too
+        'BEGIN; INSERT INTO a VALUES (2); TRUNCATE "B b"; INSERT INTO a VALUES (3); COMMIT',
+    ], plugin=plugin)
+    assert warned == [("cdc_truncate_not_carried", t) for t in ("a", "B b", "child", "B b")]
+    assert [d["_key"] for d in captured["a"]] == ["1", "2", "3"] and stats.deltas_failed == 0
+
+
 #: A value of each type whose text can differ from what the driver returns, and some of the rest.
 KEYS = {
     "num": ("numeric(10,2)", "1.50", "20.00"), "tiny": ("numeric", "0.00000001", "3"),
