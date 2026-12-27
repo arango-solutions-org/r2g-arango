@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 
 from r2g.config import ConfigManager
@@ -374,3 +377,43 @@ class TestInferredKeyProvenance:
         posts = next(t for t in visualizer._build_tables_data() if t["name"] == "posts")
         provenance = {fk["constraint_name"]: fk["key_provenance"] for fk in posts["foreignKeys"]}
         assert provenance["inferred:posts_author_id_fk"] == "inferred"
+
+
+HOSTILE = [
+    "</script><script>alert(1)</script>",
+    "<img src=x onerror=alert(1)>",
+    '" autofocus onfocus="alert(1)',
+    "<!--<script>",
+    "/* __STATS__ */",
+]
+
+
+@pytest.mark.parametrize("name", HOSTILE)
+def test_a_name_stays_data_in_the_page(name, tmp_path):
+    schema = Schema(tables={name: Table(name=name, primary_key=[name], columns=[
+        Column(name=name, data_type=name, is_nullable=False, is_primary_key=True)])})
+    config = MappingConfig(
+        collections={name: CollectionMapping(source_table=name, target_collection=name)},
+        edges=[EdgeDefinition(edge_collection=name, from_collection=name, to_collection=name,
+                              from_fields=[name], to_fields=[name])])
+    page = MappingVisualizer(schema, config).generate(str(tmp_path / "m.html"))
+    plain = MappingVisualizer(Schema(tables={}), MappingConfig(collections={}, edges=[])).generate(
+        str(tmp_path / "plain.html"))
+    # The page has the tags of one with no names in it: none was added.
+    assert page.count("<") == plain.count("<")
+    data = {m[1]: json.loads(m[2]) for m in re.finditer(r"^const (\w+Data) = (.*);$", page, re.M)}
+    assert set(data) == {"graphData", "tablesData", "edgesData", "configData"}
+    assert data["tablesData"][0]["name"] == name  # and it is still the whole name
+
+
+def test_markup_is_built_from_escaped_names():
+    """Everything put into the page's markup is escaped, or a number or the page's own text."""
+    from r2g.generators.visualizer import _HTML_TEMPLATE
+
+    own = re.compile(r"stats\.\w+|d\.columns|edges\.length|i|\w+\.is\w+ \?.*|c\.nullable \?.*|isExcl \?.*",
+                     re.S)
+    literals = [m for m in re.findall(r"`((?:[^`$]|\$\{(?:[^{}`]|`[^`]*`)*\})*)`", _HTML_TEMPLATE) if "<" in m]
+    assert len(literals) > 10
+    for literal in literals:
+        for value in re.findall(r"\$\{((?:[^{}`]|`[^`]*`)*)\}", literal):
+            assert value.startswith("esc(") or own.fullmatch(value), value
