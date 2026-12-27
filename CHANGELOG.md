@@ -15,8 +15,8 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was named. They now stop and ask for `--database` or `ARANGO_DB`, dry runs included. The MCP tools
   `create_project` and `add_target` require it too, as the argument before the endpoint.
   `kafka-start` and `project create` now read `ARANGO_DB`; they ignored it. **To upgrade:** name the
-  database in any script that relied on the default. `_system` is still accepted when named, and an
-  `.env` copied from an earlier `.env.example` still names it: change `ARANGO_DB` there.
+  database in any script that relied on the default. An `.env` copied from an earlier `.env.example`
+  still names `_system`, which is now refused (see below): change `ARANGO_DB` there.
   `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
   not, so create it before running one.
 - **The Studio API and the Python library require it too.** `POST /api/targets` without `database`
@@ -25,6 +25,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ArangoIntrospector`, `ArangoImportGenerator` and `CsvImportGenerator` raise `ValueError` without a
   database; the order of their arguments is unchanged. The Forge's ArangoDB loader scripts exit 2
   when `ARANGO_DB` is not set. Existing catalogs already store the name and need no change.
+- **The CLI and the MCP server refuse `_system` when it is named (PRD §5),** as Studio loads already
+  did. Every command with `--database` exits 2, dry runs and import scripts included, whether the
+  name came from the option or from `ARANGO_DB`. The MCP tools `create_project` and `add_target`
+  return an error, and `start_load` refuses a project saved with `_system` earlier. Spellings that
+  the client resolves to `_system`, such as `%5Fsystem`, are refused too, in the Studio as well.
+  **To upgrade:** load into a dedicated database; a graph already in `_system` stays there, and
+  `introspect_target_graph` still reads it. The Python library still accepts `_system` when named.
 
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
 

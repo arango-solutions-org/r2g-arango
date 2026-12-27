@@ -38,7 +38,7 @@ from r2g.generators.arangoimport import IMPORT_GUARD, ArangoImportGenerator, _gu
 from r2g.governance import DEFAULT_THRESHOLD, apply_sensitivity_gate, build_entitlement_report
 from r2g.keys import row_key_columns
 from r2g.ontology_import import OntologyImportError, compile_ontology_mapping, load_normalized_ontology
-from r2g.security import redact_connection_string, without_userinfo
+from r2g.security import redact_connection_string, refuse_system_database, without_userinfo
 from r2g.snapshot import is_offline, overlay_fingerprint
 from r2g.soft_delete import SoftDeletes
 from r2g.transformers.node_transformer import NodeTransformer
@@ -158,8 +158,10 @@ def _target_identity(catalog: CatalogManager, project: Project) -> dict[str, str
     target = catalog.get_target(project.target_name) if project.target_name else None
     if target is None:
         raise BundleError(f"Project '{project.name}' has no registered ArangoDB target")
-    if target.database == "_system":
-        raise BundleError("The target is the _system database; use a dedicated one")
+    try:
+        refuse_system_database(target.database)
+    except ValueError as err:
+        raise BundleError(str(err)) from err
     endpoint = without_userinfo(target.endpoint)[0]
     if redact_connection_string(endpoint) != endpoint:
         raise BundleError(

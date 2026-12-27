@@ -309,6 +309,19 @@ class TestSnowflakeCustomer360Preset:
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "arango_target_required"
 
+    @pytest.mark.parametrize("database", ["_system", "%5Fsystem"])
+    def test_refuses_the_system_database(self, client, monkeypatch, tmp_path, database):
+        self._set_environment(monkeypatch, tmp_path)
+        client.post("/api/targets", json={"name": "sys", "database": database})
+
+        response = client.post(
+            "/api/demo-presets/snowflake-customer-360/install",
+            json={"target_name": "sys"},
+        )
+
+        assert response.status_code == 400
+        assert "not _system" in response.json()["detail"]
+
     def test_install_is_idempotent_and_preserves_env_references(
         self, client, catalog_dir, monkeypatch, tmp_path
     ):

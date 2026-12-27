@@ -331,7 +331,7 @@ cp .env.example .env
 # Edit .env with your PostgreSQL and ArangoDB credentials
 ```
 
-The CLI auto-loads `.env` from the working directory. All connection flags (`--conn`, `--pg-conn`, `--endpoint`, `--database`, `--username`, `--password`) can be set via environment variables (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`). CLI flags override env vars. The ArangoDB database has no default: name a dedicated one with `--database` or `ARANGO_DB`, not `_system`, which holds ArangoDB's own data.
+The CLI auto-loads `.env` from the working directory. All connection flags (`--conn`, `--pg-conn`, `--endpoint`, `--database`, `--username`, `--password`) can be set via environment variables (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`). CLI flags override env vars. The ArangoDB database has no default: name a dedicated one with `--database` or `ARANGO_DB`; `_system` is refused, which holds ArangoDB's own data.
 
 Snowflake accepts password URLs and Contextual Data Fabric-style key-pair URLs:
 

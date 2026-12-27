@@ -19,6 +19,7 @@ from mcp.server.fastmcp import FastMCP
 
 from r2g import control_plane
 from r2g.log import ensure_logging, omit_mcp_contents
+from r2g.security import refuse_system_database
 
 if control_plane.mode():
     raise RuntimeError(control_plane.MCP_REFUSED)
@@ -185,11 +186,12 @@ def create_project(
         name: Unique project name
         source_name: Name of a registered source
         mapping_config_path: Path to the YAML mapping config file
-        arango_database: Target ArangoDB database name. Use a dedicated database, not _system
+        arango_database: Target ArangoDB database name. A dedicated one; _system is refused
         arango_endpoint: ArangoDB server URL
     """
     mgr = _get_catalog()
     try:
+        refuse_system_database(arango_database)
         project = mgr.create_project(
             name, source_name, mapping_config_path,
             arango_endpoint=arango_endpoint, arango_database=arango_database,
@@ -222,7 +224,7 @@ def add_target(
 
     Args:
         name: Unique name for the target
-        database: Database name. Use a dedicated database, not _system
+        database: Database name. A dedicated one; _system is refused
         endpoint: ArangoDB HTTP endpoint URL
         username: ArangoDB username
         password: ArangoDB password
@@ -230,6 +232,7 @@ def add_target(
     """
     mgr = _get_catalog()
     try:
+        refuse_system_database(database)
         target = mgr.add_target(name, endpoint, database, username, password, description)
         return {"status": "created", "target": _redact_target(target.model_dump(mode="json"))}
     except ValueError as e:
@@ -695,6 +698,7 @@ def start_load(
     from r2g.streaming.pipeline import StreamingPipeline
 
     try:
+        refuse_system_database(project.arango_database)  # one saved before create_project refused it
         config = ConfigManager.load_config(project.mapping_config_path)
         from r2g.config import refuse_unreachable_edges
 
