@@ -57,6 +57,9 @@ class EntitlementField(BaseModel):
     mask_kind: Optional[str] = None
     # Set by the gate: the field was excluded from the load.
     excluded: bool = False
+    # Columns that would load as this same property if its expression were not there.
+    # For the gate, so not part of the report anyone reads.
+    hidden_columns: list[str] = Field(default_factory=list, exclude=True, repr=False)
 
 
 class KeyExposure(BaseModel):
@@ -198,6 +201,7 @@ def build_entitlement_report(
                     tier=tier,
                     masked=fx.target in mask_by_target,
                     mask_kind=mask_by_target.get(fx.target),
+                    hidden_columns=[c for c in kept if cm.field_mappings.get(c, c) == fx.target],
                 )
             )
             seen_targets.add(fx.target)
@@ -412,7 +416,8 @@ def apply_sensitivity_gate(
     The gate is the migration's refusal to *silently* launder sensitive data: by
     default the contributing source columns of every above-threshold, unmasked
     field are added to that collection's ``exclude_fields`` for the run, and the
-    field's expression, if it has one, is removed. Passing
+    field's expression, if it has one, is removed, with any column that would then load
+    as the same property in its place. Passing
     ``allow_sensitive=True`` is the explicit opt-out (config returned unchanged).
 
     Returns ``(gated_config, excluded_fields)`` where each excluded field has
@@ -431,7 +436,7 @@ def apply_sensitivity_gate(
             if (cm.source_table != field.source_table
                     or cm.target_collection != field.target_collection):
                 continue
-            for col in field.source_columns:
+            for col in [*field.source_columns, *field.hidden_columns]:
                 if col not in cm.exclude_fields:
                     cm.exclude_fields.append(col)
             # An expression reads its columns from the row, excluded or not, so the

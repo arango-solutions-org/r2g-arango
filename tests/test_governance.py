@@ -394,6 +394,59 @@ class TestTheGateCoversFieldExpressions:
                               gated.collections["customer"]).transform_row(self.ROW)
         assert "a@b.c" not in str(doc)
 
+    @pytest.mark.parametrize("renamed", [False, True])
+    def test_a_sensitive_column_under_a_removed_expression_is_not_loaded(self, renamed):
+        """An expression hides the plain column that has the same property. Taking the
+        expression away must not bring that column back: nothing reported it."""
+        from r2g.transformers.node_transformer import NodeTransformer
+
+        target = "contact" if renamed else "email"
+        cfg = MappingConfig(collections={"customer": CollectionMapping(
+            source_table="customer", target_collection="Customer",
+            field_mappings={"email": target} if renamed else {},
+            field_expressions=[FieldExpression(target=target, sources=["loyalty_tier"],
+                                               expression="UPPER(@loyalty_tier)")])})
+        gated, _ = apply_sensitivity_gate(cfg, build_entitlement_report(cfg, _schema()))
+        doc = NodeTransformer(_schema().tables["customer"],
+                              gated.collections["customer"]).transform_row(self.ROW)
+        assert target not in doc and "a@b.c" not in str(doc) and "gold" not in str(doc).lower()
+        assert build_entitlement_report(gated, _schema()).above_threshold == []
+
+    def test_no_mapping_loads_a_sensitive_value_or_leaves_the_gate_more_to_do(self):
+        """Random mappings: after the gate, no sensitive value is in the document, and
+        rating the gated mapping again finds nothing."""
+        import random
+
+        from r2g.transformers.node_transformer import NodeTransformer
+
+        rng = random.Random(20261226)
+        columns = ["first_name", "email", "loyalty_tier"]
+        names = [*columns, "a", "b"]
+        for _ in range(1500):
+            cm = CollectionMapping(
+                source_table="customer", target_collection="Customer",
+                field_mappings={c: rng.choice(names) for c in columns if rng.random() < 0.4},
+                exclude_fields=[c for c in columns if rng.random() < 0.2],
+                include_fields=rng.choice([None, None, ["id", *rng.sample(columns, 2)]]),
+                field_expressions=[rng.choice([
+                    make_mask_expression(rng.choice(columns), "redact"),
+                    FieldExpression(target=rng.choice(names), sources=[rng.choice(columns)]),
+                    FieldExpression(target=rng.choice(names), sources=rng.sample(columns, 2),
+                                    expression=f"UPPER(@{rng.choice(columns)})"),
+                ]) for _ in range(rng.randrange(4))],
+            )
+            cfg = MappingConfig(collections={"customer": cm})
+            gated, _ = apply_sensitivity_gate(cfg, build_entitlement_report(cfg, _schema()))
+            doc = NodeTransformer(_schema().tables["customer"],
+                                  gated.collections["customer"]).transform_row(self.ROW)
+            said = str(doc).lower()
+            assert "a@b.c" not in said and "gold" not in said, cm
+            assert build_entitlement_report(gated, _schema()).above_threshold == [], cm
+
+    def test_the_report_does_not_show_the_gates_own_bookkeeping(self):
+        report = build_entitlement_report(_config(), _schema())
+        assert "hidden_columns" not in report.model_dump_json()
+
     def test_a_mask_is_loaded_and_other_expressions_untouched(self):
         assert self._loaded(make_mask_expression("email", "redact"))["email"] == "***"
         upper = FieldExpression(target="shout", sources=["first_name"],
