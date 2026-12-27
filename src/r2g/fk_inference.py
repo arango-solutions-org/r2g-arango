@@ -450,11 +450,11 @@ class CsvValueSampler(_RsaCsvValueSampler):
             )
         except Exception as err:  # noqa: BLE001 - no measurement, as for any other source
             logger.warning("csv_sampler_read_failed", table=table, columns=columns,
-                           error=polars_problem(err))
+                           error=polars_problem(err, columns))
             return None
         if not frame.columns:
             return None
-        return frame.rename({n: r for n, r in renames.items() if n in frame.columns})
+        return frame.rename({to_polars[c]: c for c in columns if c in to_polars})
 
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""

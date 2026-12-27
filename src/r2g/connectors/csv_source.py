@@ -356,8 +356,9 @@ def rows_since(frame: pl.DataFrame, column: str, value: str) -> pl.DataFrame:
     """
     if column not in frame.columns:
         raise RuntimeError(
-            f"--since-column '{column}' is not a column of this CSV table "
-            f"(columns: {', '.join(frame.columns)})"
+            # Not the names it does have: without its header, they are the first row.
+            f"--since-column '{column}' is not a column of this CSV table, which has "
+            f"{frame.width} column(s); check the name, the delimiter and the header line"
         )
     dtype = frame.schema[column]
     col = pl.col(column)

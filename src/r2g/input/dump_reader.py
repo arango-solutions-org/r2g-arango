@@ -4,7 +4,7 @@ import csv
 import re
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Generator, Iterator, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, Generator, Iterator, Mapping, Optional, Sequence
 
 import polars as pl
 
@@ -50,31 +50,36 @@ _PARSE_PLACE = re.compile(r"at column '([^'\n]*)' \(column number (\d+)\)")
 _CAST_PLACE = re.compile(r"failed in column '([^'\n]*)' for \d+ out of \d+ values")
 
 
-def polars_problem(err: Exception) -> str:
+def polars_problem(err: Exception, known: Collection[str] = ()) -> str:
     """What a Polars error says is wrong, without the file's values.
 
     Polars repeats what it could not read. After an unclosed quote that is the
     whole rest of the file, classified columns included, and the message goes to
-    logs, load history and the API. So only the kind of problem and the column
-    are taken from it, and any wording not known here gives just the error's type.
+    logs, load history and the API. So only the kind of problem and the column's
+    number are taken from it, and any wording not known here gives just the error's
+    type. The column's name is given only when it is one of ``known``: a file without
+    the header it was said to have has its first row's values for names.
     """
     text = str(err)
     if getattr(err, _VALUE_FREE_MARK, False):  # already said by without_file_values
         return text
-    for known in _VALUE_FREE:
-        if text.startswith(known):
-            return known
+    for message in _VALUE_FREE:
+        if text.startswith(message):
+            return message
     # The value comes before the place in one message and after it in the other.
     parse = _PARSE_PLACE.findall(text) if text.startswith("could not parse ") else []
     if parse:
         column, number = parse[-1]
+        named = f" ('{column}')" if column in known else ""
         return (
-            f"could not parse a value in column '{column}' (column number {number}); "
+            f"could not parse a value in column number {number}{named}; "
             "look for an unclosed or stray quote, or a value of another type"
         )
     cast = _CAST_PLACE.search(text) if text.startswith("conversion from ") else None
     if cast:
-        return f"could not convert a value in column '{cast.group(1)}'"
+        column = cast.group(1)
+        return "could not convert a value " + (
+            f"in column '{column}'" if column in known else "to its column's type")
     return f"Polars could not read it ({type(err).__name__})"
 
 
