@@ -29,6 +29,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
     with `FULL`.
   - `log_and_skip` and `fail` now write the new edge or document. Before, `log_and_skip` skipped it and
     `fail` stopped.
+- **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
+  large value (roughly 2 kB and up) out of an UPDATE unless the table has `REPLICA IDENTITY FULL`. Each
+  UPDATE then wrote a version without that field, and nothing was logged. The new version now takes the
+  value from the one before it, also when the primary key changed, or from the document a bulk load
+  wrote. If neither has it, r2g logs `cdc_document_incomplete`. Upgrading does not repair versions
+  already written. To find the rows whose current version lacks a field, here `body`, run
+  `FOR d IN <collection> FILTER d.expired >= 9e18 AND !HAS(d, "body") RETURN d._proxy`. Then, with
+  capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`): each gets a complete new version. Older versions stay
+  incomplete.
 - **`--conflict-policy last_write_wins` let old changes overwrite newer ones (PRD P3.4).** Only an
   INSERT was compared with the stored document, so an UPDATE or DELETE that arrived late was applied.
   Positions were also compared as text, where `0/10000000` sorts before `0/9000000`, so a newer INSERT

@@ -253,7 +253,7 @@ class CDCHandler:
                 applier.apply_insert(delta.collection, delta.document)
             elif delta.operation == ArangoOperation.REPLACE:
                 applier.apply_update(delta.collection, delta.document,
-                                     keep_fields=delta.keep_fields)
+                                     keep_fields=delta.keep_fields, moved_from=delta.moved_from)
             elif delta.operation == ArangoOperation.DELETE:
                 applier.apply_delete(delta.collection, delta.effective_key)
             self.stats.deltas_applied += 1

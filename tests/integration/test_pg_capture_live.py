@@ -79,6 +79,7 @@ def _documents(db, config) -> dict[str, list[dict]]:
 def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str],
                           plugin: str = "test_decoding", configure=lambda config: None,
                           policy: ConflictPolicy = ConflictPolicy.SOURCE_WINS,
+                          temporal: bool = False,
                           apply=lambda handler, events: handler.handle_events(events)):
     """Load the tables *ddl* makes, capture *changes*, then load again from scratch.
 
@@ -97,7 +98,7 @@ def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: lis
             StreamingPipeline(arango_writer=writer, schema=schema, config=config,
                               pg_conn_string=source, drop_collections=True).run()
 
-        handler = CDCHandler(writer, schema, config, conflict_policy=policy)
+        handler = CDCHandler(writer, schema, config, conflict_policy=policy, temporal=temporal)
         listener = PGReplicationListener(source, handler, plugin=plugin,
                                          slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
         try:
@@ -208,6 +209,28 @@ def test_fields_made_from_a_large_value_are_kept(source, writer, arango_test_db)
     ], configure=configure)
     assert captured == fresh
     assert captured["article"][0]["body_hash"] and captured["article"][0]["keywords"]
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+def test_a_temporal_version_has_the_large_values(source, writer, arango_test_db, plugin):
+    """Each UPDATE wrote a version without them, whether the row was loaded before capture
+    started (1, 2) or captured (3, 4), and whether or not its key changed (2, 4)."""
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, f"""
+        {ARTICLE}
+        INSERT INTO article SELECT 2, 'old', {_big('c')}, NULL;
+    """, [
+        f"INSERT INTO article SELECT i, 'old', {_big('d')} || i, NULL FROM generate_series(3, 4) i",
+        "UPDATE article SET title = 'new'",
+        "UPDATE article SET id = id * 10 WHERE id IN (2, 4)",
+        "UPDATE article SET title = 'newer'",
+    ], plugin=plugin, temporal=True)
+    versions = [d for d in captured["article"] if "_proxy" in d]
+    assert len(versions) == 12 and all(len(v["body"]) >= 9600 for v in versions)
+    added = {"_key", "_proxy", "_version", "created", "expired"}
+    live = {v["_proxy"]: {k: x for k, x in v.items() if k not in added}
+            for v in versions if "ttlExpireAt" not in v}
+    assert live == {d.pop("_key"): d for d in fresh["article"]}
+    assert stats.deltas_failed == 0
 
 
 @pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
