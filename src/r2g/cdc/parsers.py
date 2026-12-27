@@ -102,7 +102,7 @@ class TestDecodingParser:
 
         m = _HEADER_RE.match(data)
         if m is None:
-            logger.warning("test_decoding_unparseable", data=data[:40])
+            logger.warning("test_decoding_unparseable", length=len(data))  # not the text: it holds the row
             return None
 
         tables = [(_unquote_ident(s), _unquote_ident(t)) for s, t in _TABLE_RE.findall(m[1])]
@@ -312,7 +312,7 @@ class Wal2JsonParser:
         try:
             payload = json.loads(data, parse_float=Decimal)  # keeps every digit
         except json.JSONDecodeError:
-            logger.warning("wal2json_invalid_json", data=data[:120])
+            logger.warning("wal2json_invalid_json", length=len(data))  # not the text: it holds the row
             return []
 
         changes = [payload] if "action" in payload else payload.get("change", [])

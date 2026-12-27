@@ -87,7 +87,7 @@ class DebeziumParser:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning("debezium_invalid_json", data=str(raw)[:120])
+                logger.warning("debezium_invalid_json", length=len(raw))  # not the text: it holds the row
                 return None
         else:
             payload = raw
@@ -167,7 +167,7 @@ class FlatJsonParser:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning("flat_json_invalid", data=str(raw)[:120])
+                logger.warning("flat_json_invalid", length=len(raw))  # not the text: it holds the row
                 return None
         else:
             payload = raw

@@ -133,9 +133,14 @@ def _redact_dlq_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """Mask source-row VALUES in a DLQ entry returned to API clients.
 
     Failed rows can contain PII; expose only which fields were present (and the
-    error/collection metadata needed to debug), not their values.
+    error/collection metadata needed to debug), not their values. ArangoDB's own error
+    quotes the whole document it rejected, so that part is left out too.
     """
+    from r2g.dlq import without_document
+
     out = dict(entry)
+    if isinstance(out.get("error"), str):
+        out["error"] = without_document(out["error"])
     row = out.get("row")
     if isinstance(row, dict):
         out["row_fields"] = sorted(row.keys())

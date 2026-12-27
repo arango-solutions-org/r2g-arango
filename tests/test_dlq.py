@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import importlib
 import json
+from unittest.mock import patch
+
+import pytest
 
 from r2g.dlq import DeadLetterQueue
 
@@ -151,3 +155,52 @@ class TestPipelineDlqWiring:
         pipeline._flush_batch(writer, "users", [{"_key": "1"}])
 
         assert pipeline.errors["users"] == ["boom"]
+
+
+DETAIL = ("at position 1: creating document failed with error 'unique constraint violated', "
+          'offending document: {"_key":"1","ssn":"999-88-7777"}')
+
+
+def test_the_api_shows_why_a_row_failed_and_none_of_its_values():
+    from r2g.ui.server import _redact_dlq_entry
+
+    shown = _redact_dlq_entry({"collection": "people", "error": DETAIL, "row": {}})
+    assert shown["error"] == ("at position 1: creating document failed with error "
+                              "'unique constraint violated'")
+    assert _redact_dlq_entry({"error": "timeout", "row": {}})["error"] == "timeout"
+
+
+def test_the_file_is_its_owners_only(tmp_path):
+    import stat
+
+    dlq = DeadLetterQueue("load", dlq_dir=tmp_path)
+    dlq.record_failure("people", {"ssn": "999-88-7777"}, "failed")
+    assert stat.S_IMODE(dlq.path.stat().st_mode) == 0o600
+
+
+def test_a_value_that_does_not_fit_its_type_is_not_logged():
+    from r2g.transformers import node_transformer
+    from r2g.types import CollectionMapping, Column, FieldExpression, Table
+
+    table = Table(name="p", primary_key=["id"], columns=[
+        Column(name="id", data_type="integer"), Column(name="ssn", data_type="integer")])
+    for expression in (None, FieldExpression(target="x", sources=["ssn"], expression="@ssn"),
+                       FieldExpression(target="x", sources=["ssn"], expression="UPPER(@ssn)")):
+        mapping = CollectionMapping(source_table="p", target_collection="p",
+                                    field_expressions=[expression] if expression else [])
+        with patch.object(node_transformer, "logger") as log:
+            node_transformer.NodeTransformer(table, collection_mapping=mapping).transform_row(
+                {"id": 1, "ssn": "999-88-7777"})
+        assert log.warning.call_args_list and "999-88" not in str(log.mock_calls)
+
+
+@pytest.mark.parametrize("parser, method", [
+    ("cdc.parsers.Wal2JsonParser", "parse_message"), ("cdc.parsers.TestDecodingParser", "parse_message"),
+    ("cdc.kafka_parser.DebeziumParser", "parse"), ("cdc.kafka_parser.FlatJsonParser", "parse")])
+def test_an_unreadable_change_is_logged_without_its_text(parser, method):
+    module, name = parser.rsplit(".", 1)
+    module = importlib.import_module(f"r2g.{module}")
+    made = getattr(module, name)()
+    with patch.object(module, "logger") as log:
+        getattr(made, method)('{"ssn": "999-88-7777"')
+    assert log.warning.call_count == 1 and "999-88" not in str(log.mock_calls)

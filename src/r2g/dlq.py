@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,16 @@ from typing import Any
 from r2g.log import get_logger
 
 logger = get_logger(__name__)
+
+
+def without_document(detail: str) -> str:
+    """ArangoDB's text for a document it rejected, without the document it quotes: the
+    position and the reason are left. For text that leaves this machine."""
+    return detail.partition(", offending document:")[0]
+
+
+def _owner_only(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 class DeadLetterQueue:
@@ -38,7 +49,8 @@ class DeadLetterQueue:
             "error": error,
             "row": row,
         }
-        with self._path.open("a", encoding="utf-8") as f:
+        # It holds source rows, so it is its owner's only, as catalog.json is.
+        with open(self._path, "a", encoding="utf-8", opener=_owner_only) as f:
             f.write(json.dumps(entry, default=str) + "\n")
         self._count += 1
 
