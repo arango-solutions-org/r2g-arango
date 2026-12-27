@@ -6,7 +6,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
@@ -17,6 +17,7 @@ from r2g import approval_bundle as ab
 from r2g.config import UnreachableEdgeError
 from r2g.governance import DEFAULT_THRESHOLD
 from r2g.log import get_logger
+from r2g.security import one_line
 
 bundle_app = typer.Typer(help="Offline load packages: build, review, approve, run")
 console = Console()
@@ -39,6 +40,21 @@ def _reported(doing: str) -> Iterator[None]:
         log.exception("bundle_failed", doing=doing)
         console.print(f"[red]{doing} failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
+
+
+def _shown(text: str) -> str:
+    """A name from a package, as text that cannot move the cursor or hide."""
+    return escape(one_line(text))
+
+
+#: How ``inspect`` names each list of sensitive columns in ``preflight.json``.
+_SENSITIVE = (
+    ("Sensitive columns left out", "columns_left_out"),
+    ("Sensitive columns loaded as they are", "columns_loaded"),
+    ("Sensitive columns loaded masked", "columns_loaded_masked"),
+    ("Sensitive columns read but not loaded", "columns_read_not_loaded"),
+    ("Sensitive columns used as keys, so their values are loaded", "sensitive_columns_in_keys"),
+)
 
 
 def _write_new(path: Path, data: bytes) -> None:
@@ -86,11 +102,16 @@ def create(
     console.print(f"[green]Wrote[/green] {escape(str(output))}")
     console.print(f"Content root: {built.content_root}", soft_wrap=True)
     if built.excluded:
-        console.print(f"[yellow]Sensitive columns left out:[/yellow] {escape(', '.join(built.excluded))}")
+        console.print(f"[yellow]Sensitive columns left out:[/yellow] {_shown(', '.join(built.excluded))}")
+    if built.fields_left_out:
+        console.print(
+            "[yellow]Fields not loaded, since each reads a sensitive column:[/yellow] "
+            + _shown(", ".join(built.fields_left_out))
+        )
     if built.sensitive_keys:
         console.print(
             "[yellow]Sensitive columns used as keys, so their values are loaded:[/yellow] "
-            + escape(", ".join(built.sensitive_keys))
+            + _shown(", ".join(built.sensitive_keys))
         )
 
 
@@ -101,26 +122,37 @@ def inspect(package: Path = _PACKAGE) -> None:
         bundle = ab.open_bundle(package)
         plan, preflight = bundle.plan, bundle.preflight
     source, target = plan["source"], plan["target"]
-    console.print("[green]Every file matches the manifest.[/green]")
+    console.print("[green]The package is what r2g writes from its mapping and snapshot.[/green]")
     console.print(f"Content root: {bundle.content_root}", soft_wrap=True)
-    console.print(f"Built with r2g {bundle.manifest['r2g_version']}, project {escape(bundle.manifest['project'])}")
-    console.print(escape(f"From: {source['account']} {source['database']}.{source['schema']}"))
-    console.print(escape(f"To:   {target['endpoint']} {target['database']} as {target['username']}"))
+    console.print(f"Built with r2g {bundle.manifest['r2g_version']}, project {_shown(bundle.manifest['project'])}")
+    console.print(_shown(f"From: {source['account']} {source['database']}.{source['schema']}"), soft_wrap=True)
+    console.print(_shown(f"To:   {target['endpoint']} {target['database']} as {target['username']}"), soft_wrap=True)
     table = Table()
     table.add_column("Table")
     table.add_column("Key")
     table.add_column("Columns read", justify="right")
     for item in plan["tables"]:
-        table.add_row(escape(item["table"]), escape(", ".join(item["key"])), str(len(item["columns"])))
+        table.add_row(_shown(item["table"]), _shown(", ".join(item["key"])), str(len(item["columns"])))
     console.print(table)
     kinds = [o["kind"] for o in plan["objects"]]
     console.print(f"Loads {kinds.count('document')} document and {kinds.count('edge')} edge collections.")
-    for label, names in (
-        ("Sensitive columns left out", preflight["columns_left_out"]),
-        ("Sensitive columns used as keys", preflight["sensitive_columns_in_keys"]),
-    ):
-        if names:
-            console.print(f"[yellow]{label}:[/yellow] {escape(', '.join(names))}")
+    for label, name in _SENSITIVE:
+        if preflight[name]:
+            console.print(f"[yellow]{label}:[/yellow] {_shown(', '.join(preflight[name]))}")
+    odd = sorted({n for n in _names(plan) if one_line(n) != n})
+    if odd:
+        console.print(
+            "[yellow]Names with control or invisible characters, which other programs may show "
+            f"as something else:[/yellow] {_shown(', '.join(odd))}"
+        )
+
+
+def _names(plan: dict[str, Any]) -> Iterator[str]:
+    for item in plan["tables"]:
+        yield item["table"]
+        yield from item["columns"]
+    for item in plan["objects"]:
+        yield item["collection"]
 
 
 @bundle_app.command("approve")
@@ -146,7 +178,7 @@ def extract(package: Path = _PACKAGE, approval: Path = _APPROVAL, runtime: Path 
         bundle = ab.open_bundle(package)
         ab.check_approval(bundle, approval)
         receipt = bundle_runtime.extract(
-            bundle, _secret(ab.SOURCE_ENV), runtime, progress=lambda m: console.print(escape(m))
+            bundle, _secret(ab.SOURCE_ENV), runtime, progress=lambda m: console.print(_shown(m))
         )
     rows = sum(t["rows_read"] for t in receipt["tables"])
     console.print(
@@ -165,14 +197,14 @@ def load(package: Path = _PACKAGE, approval: Path = _APPROVAL, runtime: Path = _
         record = ab.check_approval(bundle, approval)
         report = bundle_runtime.load(
             bundle, _secret("ARANGO_PASSWORD"), runtime, record,
-            progress=lambda m: console.print(escape(m)),
+            progress=lambda m: console.print(_shown(m)),
         )
     table = Table()
     table.add_column("Collection")
     table.add_column("Stored", justify="right")
     table.add_column("Links to no document", justify="right")
     for item in report["collections"]:
-        table.add_row(escape(item["collection"]), f"{item['stored']:,}",
+        table.add_row(_shown(item["collection"]), f"{item['stored']:,}",
                       str(item.get("pointing_at_no_document", "")))
     console.print(table)
     console.print("[green]Every extracted row was loaded.[/green]")
