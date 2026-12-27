@@ -122,7 +122,9 @@ def row_key(
             val = row.get(col)
             if val is None:
                 error = UnkeyableRowError if key_fields else ValueError
-                raise error(f"Row missing key value for column '{col}': {row}")
+                # The column only: this text reaches logs, load history and the API, and
+                # the row holds columns the mapping or the sensitivity gate leaves out.
+                raise error(f"Row missing key value for column '{col}'")
             parts.append(sanitize_key_component(key_value(val, _data_type(table, col))))
         return separator.join(parts)
     # shortcut: identical rows of a key-less table share one key and collapse to one
