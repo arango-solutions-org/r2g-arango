@@ -9,6 +9,40 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`--plugin wal2json` needs wal2json 2.0 or later (PRD P3.1).** `cdc-start` now reads its format 2.
+  With 1.0 every poll fails with `cdc_poll_error`, and no change is lost. Existing replication slots
+  work as they are. For this plugin `--batch-size` now counts rows, plus two per transaction, where it
+  counted transactions.
+
+### Fixed
+
+- **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
+  0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both
+  plugins now log `cdc_truncate_not_carried` for each table. If you capture with `wal2json`, reload any
+  table that was truncated at the source.
+
+## [0.24.0] — 2026-12-26
+
+### Upgrading
+
+Some copies hold wrong or duplicate documents that this release does not repair. After upgrading:
+
+- **Empty and reload** a graph loaded with `transform-all`, or kept current with `cdc-start`, whose keys
+  are of a type listed under "different keys" below.
+- **Reload** tables you capture that have quoted names, array or bit columns, or large values, and
+  tables with array columns loaded with `transform-all`.
+- **Reload** the tables captured in any session whose log shows `cdc_poll_error` with "Row missing key
+  value".
+- **Change** any `collection_type: edge` in a mapping to `document`, then load again. Loads now refuse
+  the setting; before, they left those rows out.
+- **Name a dedicated ArangoDB database** wherever you relied on the default, in commands, scripts, MCP
+  calls, the Studio API and the Python library. Nothing falls back to `_system` any more, and the
+  command line and MCP server refuse it. If your graph is in `_system`, load it into another database.
+
+Otherwise, a graph loaded only by `stream` needs no reload.
+
+### Changed
+
 - **The ArangoDB database is required; nothing defaults to `_system` any more (PRD §5).** `stream`,
   `cdc-start`, `kafka-start`, `selective-reload`, `generate-import`, `generate-csv-import` and
   `project create` wrote to, or were set up for, ArangoDB's own `_system` database when no database
@@ -32,11 +66,7 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client resolves to `_system`, such as `%5Fsystem`, are refused too, in the Studio as well.
   **To upgrade:** load into a dedicated database; a graph already in `_system` stays there, and
   `introspect_target_graph` still reads it. The Python library still accepts `_system` when named.
-
 - **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
-  For `wal2json` this needed its format 2, because format 1 leaves a `TRUNCATE` out. **To upgrade:**
-  `--plugin wal2json` now needs wal2json 2.0 or later. With 1.0 every poll fails with
-  `cdc_poll_error`, and no change is lost. Existing replication slots work as they are.
 
 ### Fixed
 
@@ -2400,7 +2430,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.0...v0.21.1
