@@ -33,6 +33,12 @@ def coerce_boolean(value: Any) -> bool:
     return bool(value)
 
 
+def _log_coerce_failed(name: str, column: Column, err: Exception) -> None:
+    # Not the error's text, which quotes the value: the column may be one a mask hides.
+    logger.warning("coerce_failed", column=name, data_type=column.data_type,
+                   error_type=type(err).__name__)
+
+
 class NodeTransformer:
     def __init__(
         self,
@@ -77,13 +83,13 @@ class NodeTransformer:
                     self._compiled_expressions.append((fx, None))
                     continue
                 if fx.engine != "aql":
-                    logger.warning(
-                        "field_expression_engine_unsupported",
-                        target=fx.target,
-                        engine=fx.engine,
+                    # Never the source value in its place: an expression that hashes a
+                    # column would load it in clear. Loads refuse the mapping before they
+                    # write (config.engine_issues); this is for a caller that did not check.
+                    raise ExpressionError(
+                        f"Collection '{collection_mapping.target_collection}': the expression "
+                        f"for '{fx.target}' is written for {fx.engine}, which r2g cannot run"
                     )
-                    self._compiled_expressions.append((fx, None))
-                    continue
                 try:
                     compiled = compile_expression(fx.expression)
                 except ExpressionError as err:
@@ -255,7 +261,7 @@ class NodeTransformer:
             try:
                 coerced = self._coerce_value(raw, column)
             except (TypeError, ValueError) as e:
-                logger.warning("coerce_failed", column=src_name, error=str(e))
+                _log_coerce_failed(src_name, column, e)
                 coerced = raw
             tgt_name = self._mapping.field_mappings.get(src_name, src_name)
             if tgt_name in expression_targets:
@@ -291,7 +297,7 @@ class NodeTransformer:
             try:
                 return self._coerce_value(raw, column)
             except (TypeError, ValueError) as e:
-                logger.warning("coerce_failed", column=src_name, error=str(e))
+                _log_coerce_failed(src_name, column, e)
                 return raw
 
         env: Dict[str, Any] = {}
@@ -305,7 +311,7 @@ class NodeTransformer:
             try:
                 env[src_name] = self._coerce_value(raw, column)
             except (TypeError, ValueError) as e:
-                logger.warning("coerce_failed", column=src_name, error=str(e))
+                _log_coerce_failed(src_name, column, e)
                 env[src_name] = raw
         for ref in compiled.references:
             env.setdefault(ref, row.get(ref))

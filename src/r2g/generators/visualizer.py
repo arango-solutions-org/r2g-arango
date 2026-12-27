@@ -9,8 +9,10 @@ Renders:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from r2g.config import edge_end_collections
 from r2g.fk_inference import key_provenance
@@ -276,14 +278,15 @@ class MappingVisualizer:
         config_data = self._build_config_data()
         generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-        html = _HTML_TEMPLATE.replace("/* __GRAPH_DATA__ */", json.dumps(graph_data))
-        html = html.replace("/* __TABLES_DATA__ */", json.dumps(tables_data))
-        html = html.replace("/* __EDGES_DATA__ */", json.dumps(edges_data))
-        html = html.replace("/* __CONFIG_DATA__ */", json.dumps(config_data))
-        html = html.replace("/* __GENERATED_AT__ */", generated_at)
-        html = html.replace(
-            "/* __STATS__ */",
-            json.dumps({
+        # In one pass, so a name that looks like a placeholder is not filled in as one.
+        values = {
+            "GRAPH_DATA": _script_json(graph_data),
+            "TABLES_DATA": _script_json(tables_data),
+            "EDGES_DATA": _script_json(edges_data),
+            "CONFIG_DATA": _script_json(config_data),
+            "SAVED_MAPPING": _script_json(self.config.model_dump(mode="json")),
+            "GENERATED_AT": generated_at,
+            "STATS": _script_json({
                 "tables": len(self.schema.tables),
                 "collections": len([
                     c for c in self.config.collections.values()
@@ -291,12 +294,19 @@ class MappingVisualizer:
                 ]),
                 "edges": len(self.config.edges),
             }),
-        )
+        }
+        html = re.sub(r"/\* __([A-Z_]+)__ \*/", lambda m: values[m[1]], _HTML_TEMPLATE)
 
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(html, encoding="utf-8")
         return html
+
+
+def _script_json(value: Any) -> str:
+    """``value`` as JSON that can stand inside a ``<script>``: a ``</script>`` or ``<!--`` in
+    a table or column name would otherwise end the script, or change how the page is read."""
+    return json.dumps(value).replace("<", "\\u003c")
 
 
 _HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -636,8 +646,12 @@ const graphData = /* __GRAPH_DATA__ */;
 const tablesData = /* __TABLES_DATA__ */;
 const edgesData = /* __EDGES_DATA__ */;
 const configData = /* __CONFIG_DATA__ */;
+const savedMapping = /* __SAVED_MAPPING__ */;
 const stats = /* __STATS__ */;
 const generatedAt = "/* __GENERATED_AT__ */";
+
+// Names come from the source and the mapping: text in this page, never markup.
+const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
 const typeBadgeColors = {
   "integer":"#6366f1","bigint":"#6366f1","smallint":"#6366f1","serial":"#6366f1",
@@ -726,11 +740,11 @@ node.append("text").attr("class", "col-count").attr("dy", 12)
 node.on("mouseover", (e, d) => {
   const edges = graphData.links.filter(l =>
     (l.source.id || l.source) === d.id || (l.target.id || l.target) === d.id);
-  tooltip.innerHTML = `<h3>${d.id}</h3>` +
-    `<div class="detail">Source: ${d.sourceTable}</div>` +
-    `<div class="detail">Columns: ${d.columns} | PK: ${d.pk.join(", ") || "–"}</div>` +
+  tooltip.innerHTML = `<h3>${esc(d.id)}</h3>` +
+    `<div class="detail">Source: ${esc(d.sourceTable)}</div>` +
+    `<div class="detail">Columns: ${d.columns} | PK: ${esc(d.pk.join(", ") || "–")}</div>` +
     `<div class="detail" style="margin-top:6px">Edges (${edges.length}):</div>` +
-    edges.map(ed => `<div class="detail">  → ${ed.edgeCollection}</div>`).join("");
+    edges.map(ed => `<div class="detail">  → ${esc(ed.edgeCollection)}</div>`).join("");
   tooltip.classList.add("visible");
 }).on("mousemove", e => {
   tooltip.style.left = (e.pageX + 12) + "px";
@@ -775,9 +789,9 @@ const tablesGrid = document.getElementById("tables-grid");
 tablesData.forEach(t => {
   let html = `<div class="table-card">
     <div class="table-card-header">
-      <h3>${t.name}</h3>
+      <h3>${esc(t.name)}</h3>
       <span class="arrow">→</span>
-      <span class="target">${t.targetCollection}</span>
+      <span class="target">${esc(t.targetCollection)}</span>
       ${t.isJoinTable ? '<span class="badge badge-join">join</span>' : ''}
     </div>`;
   t.columns.forEach(c => {
@@ -785,10 +799,10 @@ tablesData.forEach(t => {
     html += `<div class="col-row">
       ${c.isPk ? '<span class="col-badge pk-badge">PK</span>' : ''}
       ${c.isFk ? '<span class="col-badge fk-badge">FK</span>' : ''}
-      <span class="col-name">${c.name}</span>
-      <span class="col-type" style="background:${bgColor}">${c.type}</span>
+      <span class="col-name">${esc(c.name)}</span>
+      <span class="col-type" style="background:${esc(bgColor)}">${esc(c.type)}</span>
       ${c.nullable ? '<span class="nullable-badge">NULL</span>' : ''}
-      ${c.isFk ? `<span class="fk-target">→ ${c.fkTarget}</span>` : ''}
+      ${c.isFk ? `<span class="fk-target">→ ${esc(c.fkTarget)}</span>` : ''}
     </div>`;
   });
   html += '</div>';
@@ -799,12 +813,12 @@ tablesData.forEach(t => {
 const edgesTbody = document.getElementById("edges-tbody");
 edgesData.forEach(e => {
   edgesTbody.innerHTML += `<tr>
-    <td class="edge-name">${e.edgeCollection}</td>
-    <td class="edge-from">${e.fromCollection}</td>
+    <td class="edge-name">${esc(e.edgeCollection)}</td>
+    <td class="edge-from">${esc(e.fromCollection)}</td>
     <td class="edge-arrow">→</td>
-    <td class="edge-to">${e.toCollection}</td>
-    <td class="edge-field">${e.fromField}</td>
-    <td>${e.toField}</td>
+    <td class="edge-to">${esc(e.toCollection)}</td>
+    <td class="edge-field">${esc(e.fromField)}</td>
+    <td>${esc(e.toField)}</td>
   </tr>`;
 });
 
@@ -817,15 +831,15 @@ function renderEditor() {
   collContainer.innerHTML = "";
   for (const [key, coll] of Object.entries(editState.collections)) {
     const excluded = new Set(coll.excludeFields || []);
-    let html = `<div class="editor-card" data-key="${key}">
+    let html = `<div class="editor-card" data-key="${esc(key)}">
       <div class="editor-card-header">
         <label>Source</label>
-        <span style="color:var(--text-muted);font-size:13px">${coll.sourceTable}</span>
+        <span style="color:var(--text-muted);font-size:13px">${esc(coll.sourceTable)}</span>
         <label style="margin-left:12px">Target</label>
-        <input class="editor-input coll-name-input" data-key="${key}"
-               value="${coll.targetCollection}" style="width:160px">
+        <input class="editor-input coll-name-input" data-key="${esc(key)}"
+               value="${esc(coll.targetCollection)}" style="width:160px">
         <label class="editor-toggle" style="margin-left:auto">
-          <input type="checkbox" class="join-toggle" data-key="${key}"
+          <input type="checkbox" class="join-toggle" data-key="${esc(key)}"
                  ${coll.isJoinTable ? "checked" : ""}>
           Join table
         </label>
@@ -834,8 +848,8 @@ function renderEditor() {
     (coll.allFields || []).forEach(f => {
       const isExcl = excluded.has(f);
       html += `<span class="field-chip ${isExcl ? 'excluded' : ''}"
-                     data-key="${key}" data-field="${f}">
-        ${f} <span class="chip-x">${isExcl ? '✕' : '✓'}</span>
+                     data-key="${esc(key)}" data-field="${esc(f)}">
+        ${esc(f)} <span class="chip-x">${isExcl ? '✕' : '✓'}</span>
       </span>`;
     });
     html += `</div></div>`;
@@ -871,13 +885,13 @@ function renderEditor() {
     edgeHtml += `<div class="editor-edge-row">
       <label>Name</label>
       <input class="editor-input edge-name-input" data-idx="${i}"
-             value="${e.edgeCollection}" style="width:220px">
+             value="${esc(e.edgeCollection)}" style="width:220px">
       <span style="color:var(--text-muted)">
-        <span style="color:var(--accent)">${e.fromCollection}</span>
-        → <span style="color:var(--green)">${e.toCollection}</span>
+        <span style="color:var(--accent)">${esc(e.fromCollection)}</span>
+        → <span style="color:var(--green)">${esc(e.toCollection)}</span>
       </span>
       <span style="color:var(--text-muted);font-size:11px;margin-left:auto">
-        ${e.fromField} → ${e.toField}
+        ${esc(e.fromField)} → ${esc(e.toField)}
       </span>
     </div>`;
   });
@@ -891,89 +905,51 @@ function renderEditor() {
   });
 }
 
-function toYaml(obj, indent) {
-  indent = indent || 0;
-  const pad = "  ".repeat(indent);
-  if (obj === null || obj === undefined) return pad + "null\n";
-  if (typeof obj === "boolean") return obj ? "true" : "false";
-  if (typeof obj === "number") return String(obj);
-  if (typeof obj === "string") {
-    if (/[:\[\]{},#&*!|>'"%@`\n]/.test(obj) || obj === "" || obj.trim() !== obj)
-      return JSON.stringify(obj);
-    return obj;
-  }
-  if (Array.isArray(obj)) {
-    if (obj.length === 0) return "[]\n";
-    let s = "\n";
-    obj.forEach(item => {
-      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
-        const keys = Object.keys(item);
-        s += pad + "- " + keys[0] + ": " + toYaml(item[keys[0]], indent + 2) + "\n";
-        keys.slice(1).forEach(k => {
-          s += pad + "  " + k + ": " + toYaml(item[k], indent + 2) + "\n";
-        });
-      } else {
-        s += pad + "- " + toYaml(item, indent + 1) + "\n";
-      }
-    });
-    return s;
-  }
-  if (typeof obj === "object") {
-    const keys = Object.keys(obj);
-    if (keys.length === 0) return "{}\n";
-    let s = "\n";
-    keys.forEach(k => {
-      const v = obj[k];
-      if (v === null || v === undefined) return;
-      if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0) {
-        s += pad + k + ":" + toYaml(v, indent + 1);
-      } else if (Array.isArray(v) && v.length > 0) {
-        s += pad + k + ":" + toYaml(v, indent + 1);
-      } else if (Array.isArray(v) && v.length === 0) {
-        s += pad + k + ": []\n";
-      } else if (typeof v === "object" && Object.keys(v).length === 0) {
-        s += pad + k + ": {}\n";
-      } else {
-        s += pad + k + ": " + toYaml(v, indent + 1) + "\n";
-      }
-    });
-    return s;
-  }
-  return String(obj);
+// One key or value. Written bare only when no reader could take it for anything but text:
+// a name with a line break or a colon in it would otherwise add settings of its own.
+function yamlScalar(value) {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  const text = String(value);
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(text) && !/^(y|n|yes|no|on|off|true|false|null)$/i.test(text))
+    return text;
+  return JSON.stringify(text).replace(/[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
+function toYaml(value, indent) {
+  const pad = "  ".repeat(indent);
+  if (value === null || typeof value !== "object") return " " + yamlScalar(value) + "\n";
+  if (Array.isArray(value)) {
+    if (value.length === 0) return " []\n";
+    return "\n" + value.map(item => pad + "-" + toYaml(item, indent + 1)).join("");
+  }
+  const entries = Object.entries(value);
+  if (entries.length === 0) return " {}\n";
+  return "\n" + entries.map(([k, v]) => pad + yamlScalar(k) + ":" + toYaml(v, indent + 1)).join("");
+}
+
+// The whole saved mapping with this page's edits, so that nothing the page does not show,
+// such as a field's masking expression, is lost from the exported file.
 function exportYaml() {
-  const out = {
-    source_schema: editState.sourceSchema,
-    key_separator: editState.keySeparator,
-    collections: {},
-    edges: [],
-  };
-  if (Object.keys(editState.typeOverrides || {}).length > 0) {
-    out.type_overrides = editState.typeOverrides;
-  }
+  const out = JSON.parse(JSON.stringify(savedMapping));
   for (const [key, c] of Object.entries(editState.collections)) {
-    const entry = {
-      source_table: c.sourceTable,
-      target_collection: c.targetCollection,
-      collection_type: c.collectionType,
-      is_join_table: c.isJoinTable,
-    };
-    if (Object.keys(c.fieldMappings || {}).length > 0) entry.field_mappings = c.fieldMappings;
-    if ((c.excludeFields || []).length > 0) entry.exclude_fields = c.excludeFields;
-    if (c.includeFields) entry.include_fields = c.includeFields;
-    out.collections[key] = entry;
-  }
-  editState.edges.forEach(e => {
-    out.edges.push({
-      edge_collection: e.edgeCollection,
-      from_collection: e.fromCollection,
-      to_collection: e.toCollection,
-      from_field: e.fromField,
-      to_field: e.toField,
+    const saved = out.collections[key], before = savedMapping.collections[key];
+    // An end that names this collection follows its new name. Compared as it was saved:
+    // two collections may have taken each other's names.
+    savedMapping.edges.forEach((e, i) => {
+      for (const end of ["from", "to"]) {
+        if (e[end + "_collection"] === before.source_table
+            && e[end + "_target_collection"] === before.target_collection)
+          out.edges[i][end + "_target_collection"] = c.targetCollection;
+      }
     });
-  });
-  return toYaml(out, 0).trim() + "\n";
+    saved.target_collection = c.targetCollection;
+    saved.is_join_table = c.isJoinTable;
+    saved.exclude_fields = c.excludeFields || [];
+  }
+  editState.edges.forEach((e, i) => { out.edges[i].edge_collection = e.edgeCollection; });
+  return toYaml(out, 0).trimStart();
 }
 
 document.getElementById("btn-export").addEventListener("click", () => {

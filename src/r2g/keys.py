@@ -98,6 +98,12 @@ def row_key_columns(table: Any, *, key_fields: Sequence[str] | None) -> list[str
     return list(table.primary_key) or [c.name for c in table.columns]
 
 
+def shown_key(key: str, *, holds_row: bool) -> str:
+    """``key`` as a log shows it. The key of a table with no identity is its whole row
+    (:func:`row_key`), so a digest of it, which still tells two rows apart."""
+    return f"sha256:{hashlib.sha256(key.encode()).hexdigest()[:16]}" if holds_row and key else key
+
+
 def _data_type(table: Any, column: str) -> str:
     return next((c.data_type for c in table.columns if c.name == column), "")
 
@@ -122,7 +128,9 @@ def row_key(
             val = row.get(col)
             if val is None:
                 error = UnkeyableRowError if key_fields else ValueError
-                raise error(f"Row missing key value for column '{col}': {row}")
+                # The column only: this text reaches logs, load history and the API, and
+                # the row holds columns the mapping or the sensitivity gate leaves out.
+                raise error(f"Row missing key value for column '{col}'")
             parts.append(sanitize_key_component(key_value(val, _data_type(table, col))))
         return separator.join(parts)
     # shortcut: identical rows of a key-less table share one key and collapse to one

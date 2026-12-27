@@ -512,6 +512,7 @@ r2g generate-import \
 ```
 
 This produces an executable `import.sh` (documents first, then edges) and an arangosh graph creation script.
+Neither generator writes the password into its script: set `ARANGO_PASSWORD` where you run it.
 
 ### 4b. Optional: the arangox loader
 
@@ -733,7 +734,7 @@ r2g stream --dry-run \
 | `entitlements report` | List a project's mapped fields at/above a sensitivity threshold with source lineage (mosaic = max-of-contributors). The report itself changes no load; [which loads leave these fields out](#which-loads-leave-sensitive-fields-out) depends on the path (`--threshold`, `--json`) |
 | `entitlements emit` | Emit the Phase 9c governance artifacts under `<project>/governance/`: `classification-manifest.json`, `suggested-rbac.json` (collection grants by clearance), `policy.rego` (OPA stub), `lineage.json`, and (with `--tier-layout`) `tier-layout.json`. r2g emits; the serving layer enforces (`--threshold`, `--out`, `--tier-layout`, `--no-rego`) |
 | `catalog resync-classifications` | Re-pull classifications/owners/tier from the catalog a source was imported from, refresh the stored map + `classifications_synced_at`, and re-merge onto the latest snapshot's columns (counters source-policy drift) |
-| `ontology suggest` | **(Phase 10)** Propose a richer target ontology (vertex-vs-edge, implicit relationships, clearer names) from the snapshot; prints the proposal + a diff vs the current mapping + validation/provenance notes. Two engines via `--engine`: **`llm`** (default) asks a model to propose (metadata-only; Phase-9 Restricted/PII columns redacted, never sampled; providers OpenAI/Anthropic/OpenAI-compatible+local via `--provider`/`--base-url`; `--sample` grounds with non-sensitive example values, `--ground` adds Phase-11 denormalization findings; needs `r2g-arango[llm]` + the provider key), and **`rsa`** which derives a conceptual model **deterministically and offline** via `relational-schema-analyzer` (semantic names, join-table detection, FK relationships, confidence/provenance; add `--refine` to LLM-improve it; needs `r2g-arango[ontology]`). Either way every proposal is validated/repaired against the real schema so it always yields a loadable mapping, and nothing is written without `--apply` (`--domain`, `--model`, `--api-key`, `--samples-per-column`, `--yes`, `--json`) |
+| `ontology suggest` | **(Phase 10)** Propose a richer target ontology (vertex-vs-edge, implicit relationships, clearer names) from the snapshot; prints the proposal + a diff vs the current mapping + validation/provenance notes. Two engines via `--engine`: **`llm`** (default) asks a model to propose (metadata-only; Phase-9 Restricted/PII columns redacted, `confidential` and above never sampled; providers OpenAI/Anthropic/OpenAI-compatible+local via `--provider`/`--base-url`; `--sample` grounds with non-sensitive example values, `--ground` adds Phase-11 denormalization findings; needs `r2g-arango[llm]` + the provider key), and **`rsa`** which derives a conceptual model **deterministically and offline** via `relational-schema-analyzer` (semantic names, join-table detection, FK relationships, confidence/provenance; add `--refine` to LLM-improve it; needs `r2g-arango[ontology]`). Either way every proposal is validated/repaired against the real schema so it always yields a loadable mapping, and nothing is written without `--apply` (`--domain`, `--model`, `--api-key`, `--samples-per-column`, `--yes`, `--json`) |
 
 The load API also accepts `emit_governance` / `tier_layout` to drop the artifact set on a governed load.
 
@@ -746,6 +747,15 @@ A field at or above the threshold (`confidential` by default) that no mask cover
 | Studio load and migration, `bundle create` | Left out, unless you allow it |
 | `cdc-start`, `kafka-start` | Copied, unless you pass `--govern` |
 | `stream`, `selective-reload`, `transform-*`, the generated import scripts, the MCP server's `start_load` | **Copied.** Exclude or mask the field in the mapping |
+
+#### Which columns are sampled
+
+`source infer-fks --sample`, `source analyze-denorm --sample`, `shared-keys infer --sample` and
+`source suggest-keys` read values from the source to score what they propose. They skip every column
+classified `confidential` or above; `--sensitivity-threshold` moves the line and `--allow-sensitive`
+reads them all. The Studio's versions always skip them, and so does
+`ontology suggest`, whose `--sample` values go to the model's provider. A column's classification is the higher of the one in the snapshot and the one
+last synced from the catalog, whatever the case of its name.
 
 ### `r2g target` — ArangoDB targets
 
@@ -771,7 +781,7 @@ Build a project's load as a ZIP that someone else can inspect, approve and run. 
 | Command | Description |
 |---|---|
 | `bundle create` | Build a project's load package; connects to nothing (`--output`) |
-| `bundle inspect` | Check a package's files and show what it would do |
+| `bundle inspect` | Check a package's files, and that its queries, import commands and reports are the ones its mapping gives; show what it would do. Needs the r2g version that built it |
 | `bundle approve` | Record an approval of exactly this package (`--approver`, `--output`) |
 | `bundle extract` | Read the approved package's rows from Snowflake (`--approval`, `--runtime`; connection string in `R2G_BUNDLE_SOURCE`) |
 | `bundle load` | Load the extracted rows into the approved target (`--approval`, `--runtime`; password in `ARANGO_PASSWORD`) |
@@ -780,7 +790,7 @@ Build a project's load as a ZIP that someone else can inspect, approve and run. 
 
 | Command | Description |
 |---|---|
-| `shared-keys infer` | Propose keys shared by two or more catalog sources (`--source`, `--sample`, `--min-confidence`) |
+| `shared-keys infer` | Propose keys shared by two or more catalog sources (`--source`, `--sample`, `--min-confidence`; [classified columns](#which-columns-are-sampled) are not sampled) |
 | `forge generate` | Generate a schema and synthetic data from an ontology, for PostgreSQL, Snowflake, ClickHouse or ArangoDB (`--ontology`, `--dialect`, `--seed`, `--rows-per-entity`, `--bulk`) |
 
 ### `r2g catalog` — external data catalog discovery (Phase 8a)
@@ -1188,7 +1198,7 @@ r2g is a reference application (see the Status note near the top): well-tested, 
 
 - **Supported sources: PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, ClickHouse, and CSV directories** (Kafka is supported for streaming sync via `kafka-start` and introspection in the catalog). Schema introspection, FK inference (with value-overlap sampling on PostgreSQL, MySQL, SQL Server, and CSV), dump export (`r2g source dump`), and streaming into ArangoDB (`r2g stream --source …`) work across these backends through a common `SourceConnector` / `SourceSession` abstraction. MySQL is gated on the optional `r2g-arango[mysql]` extra (pure-Python `pymysql`, also covers MariaDB); SQL Server on `r2g-arango[sqlserver]` (pure-Python `pymssql`); Snowflake on `r2g-arango[snowflake]`; ClickHouse on `r2g-arango[clickhouse]` (pure-Python `clickhouse-connect`). PostgreSQL, MySQL, and SQL Server are verified end-to-end against live servers in the integration suite; ClickHouse is checked there with generated schemas and data; Snowflake password/key-pair snapshot, reviewed-key overlay, mapping, dump, and streaming paths are field-validated against the live Customer 360 demo. Delta Lake tables are read by `cdc-start` only. No SQLite or Oracle support yet.
 - **External data catalog discovery (Phase 8a):** connect to an [OpenMetadata](https://open-metadata.org) catalog (`r2g-arango[openmetadata]`) to browse its database/schema/Kafka assets and import a selection as an r2g source — see `r2g catalog`. Distinct from r2g's internal catalog; read-only; credentials stay with the user (the catalog supplies host/db, not secrets). AWS Glue and Atlan are planned next (see [docs/PRD.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) Phase 8).
-- **Ontology derivation (Phase 10):** an *optional* way to **propose** a richer target graph from the introspected schema — the engine proposes, the deterministic pipeline disposes. Two engines: an **LLM engine** (`r2g-arango[llm]`; OpenAI, Anthropic/Claude, or any OpenAI-compatible/local endpoint like Ollama, vLLM, LM Studio), and a **deterministic engine** (`r2g-arango[ontology]`) that runs the shared [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer) — the introspection core originally extracted from r2g — to derive a conceptual model (semantic collection names, join-table detection, foreign-key relationships, confidence/provenance) **offline, from structure alone** (no rows, no network); add `--refine` to LLM-improve it. The LLM path is metadata-only (no row data; Phase-9 Restricted/PII columns redacted to name-only and never sampled), prompt-injection-hardened; opt-in `--sample`/`--ground` add non-sensitive example values and Phase-11 denormalization findings. Both engines' proposals are validated/repaired against the real schema so a proposal can never load a hallucinated table or column, flowing through the **same** `validate_config` → mapper-review → loader path as Auto-Map (still the default); nothing is applied without explicit confirmation. Use it from the CLI (`r2g ontology suggest --engine {llm,rsa}`) or the **Mapping Studio**: a "Suggest model (AI)" action (Actions menu / canvas right-click / `m`) opens a floating review panel — pick the engine, accept or reject each suggestion per item, then apply the selection as an editable draft to review and Save.
+- **Ontology derivation (Phase 10):** an *optional* way to **propose** a richer target graph from the introspected schema — the engine proposes, the deterministic pipeline disposes. Two engines: an **LLM engine** (`r2g-arango[llm]`; OpenAI, Anthropic/Claude, or any OpenAI-compatible/local endpoint like Ollama, vLLM, LM Studio), and a **deterministic engine** (`r2g-arango[ontology]`) that runs the shared [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer) — the introspection core originally extracted from r2g — to derive a conceptual model (semantic collection names, join-table detection, foreign-key relationships, confidence/provenance) **offline, from structure alone** (no rows, no network); add `--refine` to LLM-improve it. The LLM path is metadata-only (no row data; Phase-9 Restricted/PII columns redacted to name-only, `confidential` and above never sampled), prompt-injection-hardened; opt-in `--sample`/`--ground` add non-sensitive example values and Phase-11 denormalization findings. Both engines' proposals are validated/repaired against the real schema so a proposal can never load a hallucinated table or column, flowing through the **same** `validate_config` → mapper-review → loader path as Auto-Map (still the default); nothing is applied without explicit confirmation. Use it from the CLI (`r2g ontology suggest --engine {llm,rsa}`) or the **Mapping Studio**: a "Suggest model (AI)" action (Actions menu / canvas right-click / `m`) opens a floating review panel — pick the engine, accept or reject each suggestion per item, then apply the selection as an editable draft to review and Save.
 - **Data validation is opt-in** -- orphaned foreign key references (FK values pointing to non-existent PKs) will produce edges to vertices that don't exist in ArangoDB. Use `validate-data` before import to catch these, but it is not enforced automatically.
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
 - **Self-referential FKs** -- these work but produce edges within the same collection (e.g., `orders.referrer_id -> customers.id` creates `orders_to_customers_referrer_id`). This is correct but may be unexpected.
@@ -1261,7 +1271,7 @@ environment variables (see [.env.example](https://github.com/arango-solutions-or
 
 | Variable | Effect |
 |---|---|
-| `R2G_ALLOWED_HOSTS` | Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
+| `R2G_ALLOWED_HOSTS` | Studio only. Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
 | `R2G_API_TOKEN` | Require `Authorization: Bearer <token>` on the UI API and the MCP SSE transport. A token is auto-generated and printed when binding to a non-loopback address. |
 | `R2G_CORS_ORIGINS` | Comma-separated allow-list of CORS origins for the UI (default: same-origin only). |
 | `R2G_CATALOG_DIR` | Directory holding the catalog (`catalog.json`), its `secret.key` and the dead-letter queue (default: `~/.r2g`). |
@@ -1319,7 +1329,8 @@ endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`), written the sam
 endpoint, add a target with its own password.
 
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
-token; only the network-exposed SSE transport is gated.
+token. Over SSE, a server without a token answers only requests addressed to `localhost`, `127.0.0.1`
+or `[::1]`; one with a token answers to any name, and every request must carry the token.
 
 ## License
 

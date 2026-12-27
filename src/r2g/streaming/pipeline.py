@@ -27,6 +27,7 @@ from r2g.connectors.session import SourceSession
 from r2g.freshness import strip_fingerprints
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger
+from r2g.security import error_number
 from r2g.soft_delete import SoftDeletes
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -417,30 +418,35 @@ class StreamingPipeline:
             if len(results) != len(docs) or not all(isinstance(r, dict) for r in results):
                 raise ValueError(f"expected {len(docs)} objects, got {len(results)} results")
         except Exception as exc:  # noqa: BLE001
-            reason = f"AQL delegation failed, batch not loaded: {exc}"
+            # What the expression raised may repeat a value (ASSERT, TOKENS), so only the
+            # error's number is told; the dead-letter file keeps the text.
+            what = error_number(exc)
+            reason = f"AQL delegation failed, batch not loaded: {what}"
             with self._lock:
                 errs = self.errors.setdefault(collection, [])
                 if len(errs) < 50:
                     errs.append(reason)
-            self._reject_batch(collection, docs, reason)
+            self._reject_batch(collection, docs, reason, detail=str(exc))
             logger.warning(
                 "aql_delegation_failed",
                 collection=collection,
                 rows=len(docs),
-                error=str(exc),
+                error=what,
             )
             return False
         for doc, computed in zip(docs, results):
             doc.update(computed)
         return True
 
-    def _reject_batch(self, collection: str, docs: list[dict[str, Any]], reason: str) -> None:
+    def _reject_batch(
+        self, collection: str, docs: list[dict[str, Any]], reason: str, detail: str | None = None
+    ) -> None:
         """Record each document of a batch that will not be imported in the DLQ."""
         if self.dlq is None:
             return
         try:
             for doc in docs:
-                self.dlq.record_failure(collection, doc, reason)
+                self.dlq.record_failure(collection, doc, reason, detail=detail)
         except Exception:  # noqa: BLE001
             logger.warning("dlq_record_failed", collection=collection)
 

@@ -36,7 +36,14 @@ from typing import Any, Iterator, Optional, Sequence
 import polars as pl
 
 from r2g.env_refs import shown
-from r2g.input.dump_reader import DumpReader, header_renames, text_overrides, wide_integer_columns
+from r2g.input.dump_reader import (
+    DumpReader,
+    header_renames,
+    polars_problem,
+    text_overrides,
+    wide_integer_columns,
+    without_file_values,
+)
 from r2g.log import get_logger
 from r2g.naming import singularize
 from r2g.security import masked_errors, redact, redact_connection_string, secrets_in
@@ -186,7 +193,7 @@ class CsvConnector:
         return files
 
     def get_schema(self) -> Schema:
-        with masked_errors(self.connection_string, source_type="csv"):
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
             return self._read_schema()
 
     def _read_schema(self) -> Schema:
@@ -247,7 +254,8 @@ class CsvConnector:
                 file_schema = pl.Schema({renames.get(n, n): t for n, t in file_schema.items()})
             pk = self._detect_primary_key(table_name, lazy, file_schema)
         except Exception as e:  # noqa: BLE001
-            error = redact(str(e), secrets_in(self.connection_string, source_type="csv"))
+            problem = polars_problem(e) if isinstance(e, pl.exceptions.PolarsError) else str(e)
+            error = redact(problem, secrets_in(self.connection_string, source_type="csv"))
             logger.error("csv_introspect_failed", file=path.name, error=error)
             raise RuntimeError(f"Failed to read CSV file for '{table_name}': {error}") from None
 
@@ -348,8 +356,9 @@ def rows_since(frame: pl.DataFrame, column: str, value: str) -> pl.DataFrame:
     """
     if column not in frame.columns:
         raise RuntimeError(
-            f"--since-column '{column}' is not a column of this CSV table "
-            f"(columns: {', '.join(frame.columns)})"
+            # Not the names it does have: without its header, they are the first row.
+            f"--since-column '{column}' is not a column of this CSV table, which has "
+            f"{frame.width} column(s); check the name, the delimiter and the header line"
         )
     dtype = frame.schema[column]
     col = pl.col(column)
@@ -447,7 +456,7 @@ class CsvSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> int:
-        with masked_errors(self.connection_string, source_type="csv"):
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
             if since_column and since_value is not None:
                 return int(self._frame_since(table, since_column, since_value).height)
             return self._reader(table).row_count()
@@ -460,7 +469,7 @@ class CsvSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
-        with masked_errors(self.connection_string, source_type="csv"):
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
             yield from self._stream(table, since_column, since_value)
 
     def _stream(
@@ -481,7 +490,7 @@ class CsvSession:
         *,
         header: bool = True,
     ) -> int:
-        with masked_errors(self.connection_string, source_type="csv"):
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
             return self._dump(table, out_path)
 
     def _dump(self, table: str, out_path: Path) -> int:

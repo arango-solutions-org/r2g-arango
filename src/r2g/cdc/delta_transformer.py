@@ -41,6 +41,7 @@ class OwnedScope:
     collection; ``None`` means the whole collection is the table's.
     ``shared_with`` lists other source tables that also write to the
     collection without any field telling their documents apart.
+    ``key_holds_row`` says some of the keys are whole rows, which no log may show.
     """
 
     collection: str
@@ -48,6 +49,7 @@ class OwnedScope:
     match_field: str | None = None
     match_value: str | None = None
     shared_with: tuple[str, ...] = ()
+    key_holds_row: bool = False
 
 
 class DeltaTransformer:
@@ -125,6 +127,15 @@ class DeltaTransformer:
             lpg=self._lpg,
         )
 
+    def key_holds_row(self, table_name: str, edge: EdgeDefinition | None = None) -> bool:
+        """Whether a key built from *table_name* is a whole row: the table has no identity,
+        or an edge from it points at one that has none."""
+        def no_identity(name: str) -> bool:
+            table = self.schema.tables.get(name)
+            return (table is not None and not table.primary_key
+                    and not any(cm.key_fields for cm in self._cms_by_table.get(name, ())))
+        return no_identity(table_name) or (edge is not None and no_identity(edge.to_collection))
+
     def _build_edge_transformer(
         self, table_name: str, edge_def: EdgeDefinition
     ) -> EdgeTransformer | None:
@@ -190,11 +201,18 @@ class DeltaTransformer:
         if not cms:
             return []
         edge_defs = self._edges_by_source.get(table_name, [])
+
+        def holds_row(edges: Sequence[EdgeDefinition]) -> bool:
+            return any(self.key_holds_row(table_name, e) for e in edges)
+
+        rows_as_keys = self.key_holds_row(table_name)
         if self._lpg is not None:
-            scopes = [OwnedScope(self._lpg.node_collection, False, self._lpg.source_field, table_name)]
+            scopes = [OwnedScope(self._lpg.node_collection, False, self._lpg.source_field,
+                                 table_name, key_holds_row=rows_as_keys)]
             if edge_defs:
                 scopes.append(
-                    OwnedScope(self._lpg.edge_collection, True, self._lpg.source_field, table_name)
+                    OwnedScope(self._lpg.edge_collection, True, self._lpg.source_field,
+                               table_name, key_holds_row=holds_row(edge_defs))
                 )
             return scopes
 
@@ -204,7 +222,8 @@ class DeltaTransformer:
                 c.source_table for c in self.config.collections.values()
                 if c.target_collection == target and c.source_table != table_name
             })
-            scopes.append(OwnedScope(target, False, shared_with=tuple(others)))
+            scopes.append(OwnedScope(target, False, shared_with=tuple(others),
+                                     key_holds_row=rows_as_keys))
         for coll in sorted({e.edge_collection for e in edge_defs}):
             writers = {
                 e.from_collection for e in self.config.edges
@@ -213,7 +232,9 @@ class DeltaTransformer:
                 c.source_table for c in self.config.collections.values()
                 if c.is_join_table and c.target_collection == coll
             }
-            scopes.append(OwnedScope(coll, True, shared_with=tuple(sorted(writers))))
+            scopes.append(OwnedScope(
+                coll, True, shared_with=tuple(sorted(writers)),
+                key_holds_row=holds_row([e for e in edge_defs if e.edge_collection == coll])))
         return scopes
 
     def _document_key_from_row(
@@ -297,6 +318,7 @@ class DeltaTransformer:
                     document={k: v for k, v in doc.items() if k not in keep},
                     key=key,
                     keep_fields=sorted(keep),
+                    key_holds_row=self.key_holds_row(table_name),
                     may_be_new=moved_from is not None,
                     moved_from=moved_from,
                 ))
@@ -305,6 +327,7 @@ class DeltaTransformer:
                         operation=ArangoOperation.DELETE,
                         collection=self._node_collection(cm),
                         key=moved_from,
+                        key_holds_row=self.key_holds_row(table_name),
                         vacated=True,
                     ))
             self._emit_edge_upserts(deltas, removals, table_name, event, arango_op)
@@ -374,6 +397,7 @@ class DeltaTransformer:
                     operation=ArangoOperation.DELETE,
                     collection=self._node_collection(cm),
                     key=doc_key,
+                    key_holds_row=self.key_holds_row(table_name),
                 ))
         self._emit_edge_deletes(deltas, table_name, row)
 
@@ -415,6 +439,7 @@ class DeltaTransformer:
                         removals.append(ArangoDelta(
                             operation=ArangoOperation.DELETE, collection=collection,
                             is_edge=True, key=before, vacated=True,
+                            key_holds_row=self.key_holds_row(table_name, edge_def),
                         ))
                 elif identity <= old.keys() and (
                         was := _ref(edge_xform, old)) != _ref(edge_xform, row):
@@ -436,6 +461,7 @@ class DeltaTransformer:
                     is_edge=True,
                     document=edge_doc,
                     key=key,
+                    key_holds_row=self.key_holds_row(table_name, edge_def),
                     may_be_new=before != key,
                 ))
         for (collection, now), edge_def in unknown.items():
@@ -463,6 +489,7 @@ class DeltaTransformer:
                         collection=self._edge_collection(edge_def),
                         is_edge=True,
                         key=edge_doc.get("_key"),
+                        key_holds_row=self.key_holds_row(table_name, edge_def),
                     ))
             elif identity <= row.keys() and (ref := _ref(edge_xform, row)) is not None:
                 self._append_other_edges(deltas, edge_def, ref)
@@ -499,6 +526,7 @@ class DeltaTransformer:
             collection=self._edge_collection(edge_def),
             is_edge=True,
             from_ref=ref,
+            key_holds_row=self.key_holds_row(edge_def.from_collection, edge_def),
             keep_keys=list(keep),
             match={self._lpg.source_field: edge_def.from_collection} if self._lpg else {},
         ))

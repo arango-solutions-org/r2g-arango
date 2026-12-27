@@ -65,7 +65,7 @@ from relational_schema_analyzer.overlay import OVERLAY_CONSTRAINT_PREFIX as OVER
 from r2g.env_refs import EnvRefError, expand_env_vars
 from r2g.log import get_logger
 from r2g.naming import edge_collection_name as _edge_name
-from r2g.types import EdgeDefinition, ForeignKey, Schema
+from r2g.types import Classification, EdgeDefinition, ForeignKey, Schema
 
 
 def _masked(sampler: Any, err: BaseException) -> str:
@@ -260,10 +260,26 @@ class GatedSampler:
             return []
         return self._inner.sample_values(table, column, limit)
 
+    def column_stats(self, table: str, columns: Sequence[str], *, sample: bool):
+        allowed = [c for c in columns if not self._blocked(table, c)]
+        if len(allowed) == len(columns):
+            return self._inner.column_stats(table, columns, sample=sample)
+        read = self._inner.column_stats(table, allowed, sample=sample) if allowed else None
+        if read is None:
+            return None
+        # One answer covers the whole table, so a classified column is reported as
+        # holding nothing, which no key may, and the others are still judged.
+        rows = next(iter(read.values()))[0]
+        return {c: read.get(c, (rows, 0, 0)) for c in columns}
+
+    def combo_stats(self, table: str, columns: Sequence[str], *, sample: bool):
+        if self._blocked(table, *columns):
+            return None
+        return self._inner.combo_stats(table, columns, sample=sample)
+
     def __getattr__(self, name: str) -> Any:
-        # Anything not explicitly gated passes through, so the wrapper cannot
-        # silently drop a probe added later — but a NEW value probe would then
-        # be ungated, which is why every known probe is listed above.
+        # Anything not explicitly gated passes through, so a value probe added later
+        # would be ungated: TestEveryProbeIsGated fails until it is listed above.
         return getattr(self._inner, name)
 
 
@@ -273,12 +289,20 @@ def gated_sampler(
     *,
     allow_sensitive: bool = False,
     threshold: str = "confidential",
+    classifications: Optional[dict[str, dict[str, Classification]]] = None,
 ) -> Any:
-    """Wrap ``sampler`` with the Phase-9 gate unless explicitly allowed."""
+    """Wrap ``sampler`` with the Phase-9 gate unless explicitly allowed.
+
+    ``classifications`` are the source's own, where they may be newer than ``schema``'s; a
+    column is taken at the higher of the two.
+    """
     if sampler is None or allow_sensitive or schema is None:
         return sampler
-    from r2g.classification import sensitive_columns
+    from r2g.classification import annotate_schema, sensitive_columns
 
+    if classifications:
+        schema = schema.model_copy(deep=True)
+        annotate_schema(schema, classifications, keep_higher=True)
     excluded = sensitive_columns(schema, threshold=threshold)
     if not excluded:
         return sampler
@@ -386,10 +410,8 @@ class SQLServerValueSampler(_RsaSQLServerValueSampler):
 class CsvValueSampler(_RsaCsvValueSampler):
     """RSA's CSV FK/denorm sampler plus r2g's ``sample_values`` probe.
 
-    ``sample_values`` leaves out the source's null markers (``\\N`` by default),
-    as the CSV source reads them. RSA's own overlap and denormalisation probes
-    still read them as values, so a column of ``\\N`` can veto a valid key:
-    arango-solutions-org/relational-schema-analyzer#47.
+    Every probe leaves out the source's null markers (``\\N`` by default), as the CSV
+    source reads them; RSA did not before arango-solutions-org/relational-schema-analyzer#47.
     """
 
     def __init__(self, *args: Any, null_values: Optional[Sequence[str]] = None, **kwargs: Any):
@@ -399,27 +421,40 @@ class CsvValueSampler(_RsaCsvValueSampler):
         self.null_values = tuple(DEFAULT_NULL_VALUES if null_values is None else null_values)
 
     def _read_columns(self, table: str, columns: list[str], *, bounded: bool = True):
-        """RSA's column read, asked for by the real column names (#216).
+        """RSA's column read, done here for two reasons; ``None`` if unreadable.
 
-        r2g names a column from a header with a doubled quote as the file
-        means it (``odd "name"``); RSA before arango-solutions-org/
-        relational-schema-analyzer#133 reads it under Polars's name
-        (``odd ""name""``). Ask RSA for Polars's name and hand the frame back
-        under the name asked for, which RSA's probes then look up. RSA with
-        #133 accepts Polars's name too, so this works with either.
+        r2g reads the file itself, so that a problem with it is logged by r2g and in
+        ``polars_problem``'s words. And r2g names a column from a header with a
+        doubled quote as the file means it (``odd "name"``, #216); RSA before
+        arango-solutions-org/relational-schema-analyzer#133 reads it under Polars's
+        name (``odd ""name""``). So ask for Polars's name and rename the result.
         """
-        from r2g.input.dump_reader import header_renames
+        import polars as pl
+
+        from r2g.input.dump_reader import header_renames, polars_problem
 
         path = self._resolve(table)
-        renames = header_renames(path, self.delimiter, self.has_header) if path is not None else {}
-        if not renames:
-            return super()._read_columns(table, columns, bounded=bounded)
-        to_polars = {real: name for name, real in renames.items()}
-        asked = [to_polars.get(c, c) for c in columns]
-        frame = super()._read_columns(table, asked, bounded=bounded)
-        if frame is None:
+        if path is None:
             return None
-        return frame.rename({a: c for a, c in zip(asked, columns) if a != c and a in frame.columns})
+        renames = header_renames(path, self.delimiter, self.has_header)
+        to_polars = {real: name for name, real in renames.items()}
+        try:
+            frame = pl.read_csv(
+                str(path),
+                separator=self.delimiter,
+                has_header=self.has_header,
+                columns=[to_polars.get(c, c) for c in columns],
+                n_rows=self.limit if bounded else None,
+                infer_schema_length=0,  # every column as its raw text
+                null_values=list(self.null_values) or None,
+            )
+        except Exception as err:  # noqa: BLE001 - no measurement, as for any other source
+            logger.warning("csv_sampler_read_failed", table=table, columns=columns,
+                           error=polars_problem(err, columns))
+            return None
+        if not frame.columns:
+            return None
+        return frame.rename({to_polars[c]: c for c in columns if c in to_polars})
 
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""
@@ -488,18 +523,31 @@ def create_value_sampler(
     return None
 
 
-def source_value_sampler(source: Any, pg_schema: str, limit: int):
+def source_value_sampler(
+    source: Any,
+    snapshot: Any,
+    limit: int,
+    *,
+    allow_sensitive: bool = False,
+    threshold: str = "confidential",
+):
     """:func:`create_value_sampler` for a catalog source (its type, connection and params).
 
-    ``pg_schema`` is the snapshot's namespace, so probes read the tables it describes.
+    ``snapshot`` gives the namespace whose tables the probes read, and with the source the
+    columns' classifications: the sampler never reads one at or above ``threshold`` unless
+    ``allow_sensitive``. The gate is here, so no caller can leave it out.
     """
     try:
-        return create_value_sampler(
+        sampler = create_value_sampler(
             source.source_type,
             source.connection_string,
-            pg_schema=pg_schema,
+            pg_schema=snapshot.pg_schema,
             source_params=source.source_params,
             limit=limit,
+        )
+        return gated_sampler(
+            sampler, snapshot.schema_data, allow_sensitive=allow_sensitive, threshold=threshold,
+            classifications=getattr(source, "classifications", None),
         )
     except EnvRefError:  # names a variable, never a value
         raise

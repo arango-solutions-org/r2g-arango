@@ -394,6 +394,85 @@ class TestTheGateCoversFieldExpressions:
                               gated.collections["customer"]).transform_row(self.ROW)
         assert "a@b.c" not in str(doc)
 
+    @pytest.mark.parametrize("renamed", [False, True])
+    def test_a_sensitive_column_under_a_removed_expression_is_not_loaded(self, renamed):
+        """An expression hides the plain column that has the same property. Taking the
+        expression away must not bring that column back: nothing reported it."""
+        from r2g.transformers.node_transformer import NodeTransformer
+
+        target = "contact" if renamed else "email"
+        cfg = MappingConfig(collections={"customer": CollectionMapping(
+            source_table="customer", target_collection="Customer",
+            field_mappings={"email": target} if renamed else {},
+            field_expressions=[FieldExpression(target=target, sources=["loyalty_tier"],
+                                               expression="UPPER(@loyalty_tier)")])})
+        gated, _ = apply_sensitivity_gate(cfg, build_entitlement_report(cfg, _schema()))
+        doc = NodeTransformer(_schema().tables["customer"],
+                              gated.collections["customer"]).transform_row(self.ROW)
+        assert target not in doc and "a@b.c" not in str(doc) and "gold" not in str(doc).lower()
+        assert build_entitlement_report(gated, _schema()).above_threshold == []
+
+    def test_the_gate_keeps_the_mask_in_another_mapping_of_the_table(self):
+        """Two mappings of one table may write one collection. The field left out of the
+        first has the same property as the second's mask, which must stay."""
+        from r2g.transformers.node_transformer import NodeTransformer
+
+        mask = make_mask_expression("email", "hash")
+        mask.target = "contact"
+        cfg = MappingConfig(collections={
+            "a": CollectionMapping(
+                source_table="customer", target_collection="Customer",
+                exclude_fields=["email"], field_expressions=[FieldExpression(
+                    target="contact", sources=["loyalty_tier"], expression="@loyalty_tier")]),
+            "b": CollectionMapping(
+                source_table="customer", target_collection="Customer",
+                field_mappings={"email": "contact"}, field_expressions=[mask])})
+        gated, _ = apply_sensitivity_gate(cfg, build_entitlement_report(cfg, _schema()))
+        table = _schema().tables["customer"]
+        first, second = (NodeTransformer(table, gated.collections[k]).transform_row(self.ROW)
+                         for k in ("a", "b"))
+        assert "contact" not in first
+        assert len(second["contact"]) == 32 and "a@b.c" not in str(second)
+
+    def test_no_mapping_loads_a_sensitive_value_or_leaves_the_gate_more_to_do(self):
+        """Random mappings, two of one table into one collection: after the gate, no
+        sensitive value is in a document, and rating the gated mapping again finds nothing."""
+        import random
+
+        from r2g.transformers.node_transformer import NodeTransformer
+
+        rng = random.Random(20261226)
+        columns = ["first_name", "email", "loyalty_tier"]
+        names = [*columns, "a", "b"]
+
+        def mapping():
+            return CollectionMapping(
+                source_table="customer", target_collection="Customer",
+                field_mappings={c: rng.choice(names) for c in columns if rng.random() < 0.4},
+                exclude_fields=[c for c in columns if rng.random() < 0.2],
+                include_fields=rng.choice([None, None, ["id", *rng.sample(columns, 2)]]),
+                field_expressions=[rng.choice([
+                    make_mask_expression(rng.choice(columns), "redact"),
+                    FieldExpression(target=rng.choice(names), sources=[rng.choice(columns)]),
+                    FieldExpression(target=rng.choice(names), sources=rng.sample(columns, 2),
+                                    expression=f"UPPER(@{rng.choice(columns)})"),
+                ]) for _ in range(rng.randrange(4))],
+            )
+
+        for _ in range(1500):
+            cfg = MappingConfig(collections={"a": mapping(), "b": mapping()})
+            gated, _ = apply_sensitivity_gate(cfg, build_entitlement_report(cfg, _schema()))
+            for cm in gated.collections.values():
+                doc = NodeTransformer(_schema().tables["customer"], cm).transform_row(self.ROW)
+                said = str(doc).lower()
+                assert "a@b.c" not in said and "gold" not in said, cfg
+            assert build_entitlement_report(gated, _schema()).above_threshold == [], cfg
+
+    def test_the_report_does_not_show_the_gates_own_bookkeeping(self):
+        report = build_entitlement_report(_config(), _schema())
+        said = report.model_dump_json()
+        assert "hidden_columns" not in said and "mapping_key" not in said
+
     def test_a_mask_is_loaded_and_other_expressions_untouched(self):
         assert self._loaded(make_mask_expression("email", "redact"))["email"] == "***"
         upper = FieldExpression(target="shout", sources=["first_name"],
@@ -407,6 +486,9 @@ class TestTheGateCoversFieldExpressions:
                         description="r2g:mask:redact"),
         FieldExpression(target="email", sources=["email"], expression="MD5(TO_STRING(@email))",
                         description="r2g:mask:hash", engine="python"),
+        # The text a mask of that "column" would have, which is no mask at all.
+        make_mask_expression("nothing)) ?? ((@email", "hash"),
+        make_mask_expression("email)) ?? ((@email", "tokenize"),
     ])
     def test_a_mask_marker_alone_does_not_make_a_field_masked(self, fx):
         assert not is_masking_expression(fx)

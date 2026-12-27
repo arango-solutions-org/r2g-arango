@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from r2g.expressions import ExpressionError
 from r2g.transformers.node_transformer import NodeTransformer
 from r2g.types import CollectionMapping, Column, FieldExpression, Table
 
@@ -394,41 +395,22 @@ class TestAqlDelegation:
         assert '"slug":' in query
         assert "@first_name" not in query
 
-    def test_non_aql_engine_is_not_delegated(self):
-        table = self._people_table()
+    @pytest.mark.parametrize("engine", ["ksql", "python"])
+    def test_an_expression_for_another_engine_is_refused(self, engine):
+        # Loading the source value in its place would load in clear a column the
+        # expression hashes (PRD P5c.1.4).
         mapping = CollectionMapping(
             source_table="people",
-            target_collection="people",
+            target_collection="persons",
             field_expressions=[
                 FieldExpression(
-                    target="x", sources=["first_name"],
-                    expression="first_name.upper()", engine="python",
+                    target="first_name", sources=["first_name"],
+                    expression="MD5(TO_STRING(@first_name))", engine=engine,
                 )
             ],
         )
-        transformer = NodeTransformer(table, collection_mapping=mapping)
-        assert transformer.has_delegated_expressions is False
-
-    def test_non_aql_engine_falls_back_to_identity(self):
-        table = self._people_table()
-        mapping = CollectionMapping(
-            source_table="people",
-            target_collection="people",
-            field_expressions=[
-                FieldExpression(
-                    target="first_name",
-                    sources=["first_name"],
-                    expression="first_name.upper()",
-                    engine="python",
-                )
-            ],
-        )
-        transformer = NodeTransformer(table, collection_mapping=mapping)
-        result = transformer.transform_row(
-            {"id": 1, "first_name": "ada", "last_name": "L", "age": 1}
-        )
-
-        assert result["first_name"] == "ada"
+        with pytest.raises(ExpressionError, match=f"'persons'.*'first_name'.*{engine}"):
+            NodeTransformer(self._people_table(), collection_mapping=mapping)
 
 
 @pytest.mark.parametrize("text, expected", [

@@ -20,15 +20,18 @@ It operates purely on already-annotated :class:`~r2g.types.Schema` columns and a
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Collection, Iterable, Optional
 
 from pydantic import BaseModel, Field
 
+from r2g.log import get_logger
 from r2g.naming import edge_collection_name as _edge_name
 from r2g.types import Classification, CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 if TYPE_CHECKING:
     from r2g.config import EdgeEnd
+
+logger = get_logger(__name__)
 
 # Ordered low→high. Index is the rank; comparisons use the rank.
 SENSITIVITY_ORDER: tuple[str, ...] = ("public", "internal", "confidential", "restricted")
@@ -104,25 +107,57 @@ def _level_for_fqn(fqn: str, tag_levels: dict[str, str]) -> Optional[str]:
 def annotate_schema(
     schema: Schema,
     classifications: dict[str, dict[str, Classification]],
+    *,
+    keep_higher: bool = False,
 ) -> int:
     """Stamp ``Column.classification`` onto a schema from a resolved map.
 
     Mutates ``schema`` in place, merging ``classifications`` (table → column →
     :class:`Classification`) onto matching columns. Tables/columns absent from
     the map are left untouched. Returns the number of columns annotated so the
-    caller can report coverage. Matching is exact on table and column names.
+    caller can report coverage.
+
+    A name is matched without regard to case, unless it is exactly another column's: a
+    catalog may write ``ssn`` for Snowflake's ``SSN``, and a classification that finds no
+    column is a sensitive column every gate takes for a public one. The highest of those
+    found counts. Classified names that still match nothing are logged.
+
+    ``keep_higher`` leaves a column whose present level is higher as it is.
     """
+    def rank(clf: Optional[Classification]) -> int:
+        return sensitivity_rank(tier_of(clf))
+
     annotated = 0
-    for table_name, col_map in classifications.items():
-        table = schema.tables.get(table_name)
-        if table is None:
-            continue
+    used: set[tuple[str, str]] = set()
+    for table_name, table in schema.tables.items():
+        columns = {c.name for c in table.columns}
+        tables = _entries_for(table_name, classifications, schema.tables)
         for column in table.columns:
-            clf = col_map.get(column.name)
-            if clf is not None and not clf.is_empty:
-                column.classification = clf
-                annotated += 1
+            found = [(t, c) for t in tables for c in _entries_for(column.name, classifications[t], columns)]
+            used.update(found)
+            given = [clf for t, c in found if not (clf := classifications[t][c]).is_empty]
+            if not given:
+                continue
+            highest = max(given, key=rank)
+            if keep_higher and rank(highest) <= rank(column.classification):
+                continue
+            column.classification = highest
+            annotated += 1
+    unmatched = sorted(
+        f"{table}.{column}" for table, col_map in classifications.items()
+        for column, clf in col_map.items() if not clf.is_empty and (table, column) not in used
+    )
+    if unmatched and not keep_higher:  # once, when they are first applied
+        logger.warning("classifications_match_no_column", count=len(unmatched), names=unmatched[:20])
     return annotated
+
+
+def _entries_for(name: str, entries: Iterable[str], names: Collection[str]) -> list[str]:
+    """Each entry that is ``name``, or differs from it only in case and is not exactly
+    another of ``names``. ``name`` itself comes first."""
+    low = name.casefold()
+    return sorted((e for e in entries if e == name or (e.casefold() == low and e not in names)),
+                  key=lambda e: e != name)
 
 
 def tier_of(
@@ -180,9 +215,8 @@ def sensitive_columns(
     """Columns at/above ``threshold``, as ``{"table.column", ...}`` (Phase 9).
 
     The single definition of "must not be value-sampled", so the sampling gate
-    and the load gate answer the same question the same way. Returns fully
-    qualified ``table.column`` names; callers that also accept bare column names
-    should union both forms.
+    and the load gate answer the same question the same way. Never a bare column name:
+    it would also stand for the columns of that name in every other table.
 
     Value sampling reads real rows to compute a statistic (FK value-overlap,
     functional-dependency ratios). Those statistics do not carry the values off
@@ -196,7 +230,6 @@ def sensitive_columns(
             level = tier_of(col.classification, tag_levels=tag_levels)
             if exceeds_threshold(level, threshold):
                 out.add(f"{tname}.{col.name}")
-                out.add(col.name)
     return frozenset(out)
 
 

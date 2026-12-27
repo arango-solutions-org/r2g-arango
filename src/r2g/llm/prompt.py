@@ -5,8 +5,9 @@ system prompt. Three guardrails are baked in here:
 
 1. **Privacy / redaction.** When Phase-9 classifications are present, columns at
    or above the redaction threshold (default ``restricted``) are emitted
-   *name-only* — no data type, never sampled — so sensitive semantics do not
-   leave the environment. Sampling is out of scope for 10a regardless.
+   *name-only* — no data type — so sensitive semantics do not leave the
+   environment. Values are held back one level earlier: a column at or above
+   the sampling threshold (default ``confidential``) never has an example shown.
 2. **Injection hardening.** Schema-derived text (table/column names) is fenced
    inside an explicit data block and the system prompt instructs the model to
    treat everything in that block as untrusted *data*, never as instructions.
@@ -26,9 +27,13 @@ from r2g.types import Schema
 # hard stop well before a provider's context limit, not exact accounting.
 DEFAULT_TOKEN_BUDGET = 12000
 
-# Sensitivity level at or above which a column is emitted name-only and never
-# sampled. Matches the Phase-9 lattice ordering.
+# Sensitivity level at or above which a column is emitted name-only. Matches the
+# Phase-9 lattice ordering.
 DEFAULT_REDACTION_THRESHOLD = "restricted"
+
+# Sensitivity level at or above which a column's values are never read for a prompt.
+# The same line as every other sampler and the load gate.
+DEFAULT_SAMPLING_THRESHOLD = "confidential"
 
 # Fence delimiting untrusted schema text from instructions. Any occurrence of
 # this sentinel inside the data is neutralized so it cannot close the block.
@@ -112,15 +117,15 @@ def build_schema_digest(
     samples: Optional[dict[str, dict[str, list]]] = None,
     samples_per_column: int = DEFAULT_SAMPLES_PER_COLUMN,
     redaction_threshold: str = DEFAULT_REDACTION_THRESHOLD,
+    sampling_threshold: str = DEFAULT_SAMPLING_THRESHOLD,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
 ) -> str:
     """Build a compact, redacted, injection-hardened schema digest.
 
     When ``include_samples`` is set and ``samples`` (``table → column → values``)
     is provided, a few example values are appended per column — but **only** for
-    columns below ``redaction_threshold``. Restricted/PII columns are never
-    sampled (they are emitted name-only), so opt-in sampling can never leak
-    sensitive values. Raises :class:`ValueError` if the rendered digest exceeds
+    columns below ``sampling_threshold``, whatever ``samples`` holds. Columns at or
+    above ``redaction_threshold`` are emitted name-only. Raises :class:`ValueError` if the rendered digest exceeds
     ``token_budget``.
     """
     do_sample = include_samples and bool(samples)
@@ -153,7 +158,7 @@ def build_schema_digest(
                 parts.append("nullable")
             if level != "public":
                 parts.append(f"sensitivity={level}")
-            if do_sample:
+            if do_sample and not exceeds_threshold(level, sampling_threshold):
                 preview = _render_samples(
                     table_samples.get(col.name, []), per_column=samples_per_column
                 )

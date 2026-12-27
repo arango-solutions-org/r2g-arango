@@ -105,7 +105,14 @@ run_import() {
       not_emptied="${not_emptied%%"/$label/"*}/${not_emptied#*"/$label/"}"
       set -- "$@" --overwrite true ;;
   esac
-  local output created
+  # Each argument whole: a column name may hold the text " --overwrite true ".
+  local output created arg option="" overwrites=""
+  for arg in "$@"; do
+    if [ "$option" = "--overwrite" ]; then
+      if [ "$arg" = "true" ]; then overwrites=yes; else overwrites=""; fi
+    fi
+    option="$arg"
+  done
   if ! output="$("$@" 2>&1)"; then
     printf '%s\n' "$output" >&2
     echo "FAILED: $label (arangoimport returned non-zero)" >&2
@@ -119,10 +126,9 @@ run_import() {
     exit 1
   fi
   created="$(printf '%s\n' "$output" | sed -n 's|^created: *\([0-9][0-9]*\).*|\1|p' | tail -1)"
-  case " $* " in
-    *" --overwrite true "*)
-      [ "$errors" -gt 0 ] || [ "${created:-0}" -gt 0 ] || not_emptied="$not_emptied$label/" ;;
-  esac
+  if [ -n "$overwrites" ] && [ "$errors" -eq 0 ] && [ "${created:-0}" -eq 0 ]; then
+    not_emptied="$not_emptied$label/"
+  fi
   [ "$errors" -eq 0 ] && return 0
   # An edge whose foreign key is NULL reaches the server as the bare prefix
   # ("customers/") and is rejected; it has nothing to point to, so skipping it
@@ -208,9 +214,11 @@ run_arangox() {
     echo "FAILED: $label (no ok result from arangox; cannot confirm every row loaded)" >&2
     exit 1
   fi
-  case " $* " in
-    *" --overwrite "*) [ "$batches" -gt 0 ] || check_emptied "$label" ;;
-  esac
+  local arg overwrites=""
+  for arg in "$@"; do  # each argument whole: a column name may hold the text
+    if [ "$arg" = "--overwrite" ]; then overwrites=yes; fi
+  done
+  if [ -n "$overwrites" ] && [ "$batches" -eq 0 ]; then check_emptied "$label"; fi
   [ "$skipped" -eq 0 ] && return 0
   if [ "$policy" = "null-fk-ok" ]; then
     echo "NOTE: $label skipped $skipped edge(s) whose foreign key is NULL (nothing to link to)."
@@ -276,6 +284,23 @@ def _import_overwrites(overwrite: bool, collection: str, emptied: set[str]) -> b
     first = collection not in emptied
     emptied.add(collection)
     return overwrite and first
+
+
+#: The target in a script that reads it from the environment, with ``@`` doubled as
+#: :func:`_client_arg` does: ArangoDB's tools would read ``@NAME@`` in a user name as the
+#: value of that variable, and send it to the server.
+_CLIENT_TARGET = ('"${ARANGO_ENDPOINT//@/@@}"', '"${ARANGO_DB//@/@@}"', '"${ARANGO_USER//@/@@}"')
+
+
+def _client_arg(value: str) -> str:
+    """``value`` as one shell word that ``arangoimport`` or ``arangosh`` reads back unchanged.
+
+    They replace ``@NAME@`` in any option with that environment variable, which is how the
+    password reaches them (``PASSWORD_ENV_REF``), so a table or column so named would put
+    the password into a collection or field name. ``@@`` is their escape for ``@``.
+    arangox reads options as they are: use ``shlex.quote`` alone for it.
+    """
+    return shlex.quote(value.replace("@", "@@"))
 
 
 def _shell_comment(text: str) -> str:
@@ -374,7 +399,10 @@ def _script_environment(
         # client tool resolves from its own environment. A plain assignment is
         # a shell variable only: a password baked into the script would never
         # reach arangoimport, and the import would fail with HTTP 401.
-        _bash_env_default("ARANGO_PASSWORD", "" if secret_safe else password),
+        # One was given and is not written here, so say so rather than fail with HTTP 401.
+        ': "${ARANGO_PASSWORD?set it: this script does not hold the password}"'
+        if secret_safe and password
+        else _bash_env_default("ARANGO_PASSWORD", "" if secret_safe else password),
         "export ARANGO_PASSWORD",
     ]
 
@@ -406,10 +434,10 @@ def _build_jsonl_import_command(
     # The ARANGO_PASSWORD export at the top of the script supplies it in both
     # credential modes.
     server_values = (
-        ('"$ARANGO_ENDPOINT"', '"$ARANGO_DB"', '"$ARANGO_USER"', PASSWORD_ENV_REF)
+        (*_CLIENT_TARGET, PASSWORD_ENV_REF)
         if environment_credentials
         else (
-            *(shlex.quote(value) for value in (endpoint, database, username)),
+            *(_client_arg(value) for value in (endpoint, database, username)),
             PASSWORD_ENV_REF,
         )
     )
@@ -424,17 +452,17 @@ def _build_jsonl_import_command(
         "--server.password",
         server_values[3],
         "--file",
-        shlex.quote(file_path),
+        _client_arg(file_path),
         "--type",
         "jsonl",
         "--collection",
-        shlex.quote(collection_name),
+        _client_arg(collection_name),
         "--create-collection",
         "true" if create_collection else "false",
         "--create-collection-type",
         resolved_type,
         "--on-duplicate",
-        shlex.quote(on_duplicate),
+        _client_arg(on_duplicate),
         "--threads",
         str(threads),
     ]
@@ -639,11 +667,11 @@ def _build_graph_creation_arangosh(
         "echo " + shlex.quote(f"Creating named graph {graph_name}..."),
         (
             "arangosh"
-            ' --server.endpoint "$ARANGO_ENDPOINT"'
-            ' --server.database "$ARANGO_DB"'
-            ' --server.username "$ARANGO_USER"'
+            f" --server.endpoint {_CLIENT_TARGET[0]}"
+            f" --server.database {_CLIENT_TARGET[1]}"
+            f" --server.username {_CLIENT_TARGET[2]}"
             f" --server.password {PASSWORD_ENV_REF}"
-            f" --javascript.execute-string {shlex.quote(js_code)}"
+            f" --javascript.execute-string {_client_arg(js_code)}"
         ),
     ]
 
@@ -679,6 +707,17 @@ def _render_graph_shell(
         *_graph_creation_lines(config, graph_name, loader),
     ]
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _write_script(path: Path, content: str, *, private: bool) -> None:
+    """Write an executable script; a ``private`` one, which holds the password, is never
+    readable by anyone but its owner, even while it is being written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if private:
+        path.touch(mode=0o700)
+        os.chmod(path, 0o700)
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o700 if private else 0o755)
 
 
 @dataclass(frozen=True)
@@ -1064,18 +1103,22 @@ class ArangoImportGenerator:
         output_path: str,
         overwrite_on_initial: bool = True,
         graph_name: str | None = None,
+        *,
+        secret_safe: bool = True,
     ) -> str:
-        """Render, write, and make executable an import bash script."""
+        """Render, write, and make executable an import bash script.
+
+        The script reads ``ARANGO_PASSWORD`` when it runs. ``secret_safe=False`` writes
+        the password into it, and makes it readable by its owner only.
+        """
         content = self.render_script(
             overwrite_on_initial=overwrite_on_initial,
             graph_name=graph_name,
-            secret_safe=False,
+            secret_safe=secret_safe,
         )
         out = Path(output_path)
         try:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(content, encoding="utf-8")
-            os.chmod(out, 0o755)
+            _write_script(out, content, private=not secret_safe)
         except OSError as e:
             logger.exception(
                 "failed_to_write_arangoimport_script",
@@ -1246,7 +1289,7 @@ class CsvImportGenerator:
                 not col.is_nullable
                 or (self.loader == "arangox" and arango_dt != "string")
             ):
-                flags.extend(["--datatype", shlex.quote(f"{col.name}={arango_dt}")])
+                flags.extend(["--datatype", self._arg(f"{col.name}={arango_dt}")])
         return flags
 
     def nullable_text_columns(self) -> tuple[str, ...]:
@@ -1358,6 +1401,10 @@ class CsvImportGenerator:
         table_output_file(Path(self.data_dir), table_name)
         return f"{self.data_dir.rstrip('/')}/{table_name}.csv"
 
+    def _arg(self, value: str) -> str:
+        """``value`` as one word of the loader's command, read back as it stands."""
+        return shlex.quote(value) if self.loader == "arangox" else _client_arg(value)
+
     def _command_head(self, file_path: str, collection: str, *, edge: bool) -> list[str]:
         """The loader's command up to the CSV shaping options, which both spell alike."""
         if self.loader == "arangox":
@@ -1373,12 +1420,12 @@ class CsvImportGenerator:
         return [
             "arangoimport",
             *self._server_flags_for_script(),
-            "--file", shlex.quote(file_path),
+            "--file", self._arg(file_path),
             "--type", "csv",
-            "--collection", shlex.quote(collection),
+            "--collection", self._arg(collection),
             "--create-collection", "true",
             "--create-collection-type", "edge" if edge else "document",
-            "--on-duplicate", shlex.quote(self.on_duplicate),
+            "--on-duplicate", self._arg(self.on_duplicate),
         ]
 
     def _overwrite_flags(self, overwrite: bool) -> list[str]:
@@ -1388,9 +1435,9 @@ class CsvImportGenerator:
 
     def _server_flags_for_script(self) -> list[str]:
         return [
-            "--server.endpoint", '"$ARANGO_ENDPOINT"',
-            "--server.database", '"$ARANGO_DB"',
-            "--server.username", '"$ARANGO_USER"',
+            "--server.endpoint", _CLIENT_TARGET[0],
+            "--server.database", _CLIENT_TARGET[1],
+            "--server.username", _CLIENT_TARGET[2],
             "--server.password", PASSWORD_ENV_REF,
         ]
 
@@ -1423,23 +1470,23 @@ class CsvImportGenerator:
             if pk_cols[0] in renames:
                 parts.extend([
                     "--merge-attributes",
-                    shlex.quote(f"_key=[{pk_cols[0]}]"),
+                    self._arg(f"_key=[{pk_cols[0]}]"),
                 ])
             else:
-                parts.extend(["--translate", shlex.quote(f"{pk_cols[0]}=_key")])
-            parts.extend(["--datatype", shlex.quote(f"{pk_cols[0]}=string")])
+                parts.extend(["--translate", self._arg(f"{pk_cols[0]}=_key")])
+            parts.extend(["--datatype", self._arg(f"{pk_cols[0]}=string")])
         elif len(pk_cols) > 1:
             merge_expr = self._merge_expression(pk_cols)
             parts.extend([
-                "--merge-attributes", shlex.quote(f"_key={merge_expr}"),
+                "--merge-attributes", self._arg(f"_key={merge_expr}"),
             ])
             for pk in pk_cols:
-                parts.extend(["--datatype", shlex.quote(f"{pk}=string")])
+                parts.extend(["--datatype", self._arg(f"{pk}=string")])
 
         for source, target in renames.items():
             parts.extend([
                 "--translate",
-                shlex.quote(f"{source}={target}"),
+                self._arg(f"{source}={target}"),
             ])
 
         parts.extend(self._datatype_flags(table_name, exclude_cols=set(pk_cols)))
@@ -1475,31 +1522,31 @@ class CsvImportGenerator:
 
         # PK → _from: force string so _id references resolve correctly
         if len(pk_cols) == 1:
-            parts.extend(["--translate", shlex.quote(f"{pk_cols[0]}=_from")])
-            parts.extend(["--datatype", shlex.quote(f"{pk_cols[0]}=string")])
+            parts.extend(["--translate", self._arg(f"{pk_cols[0]}=_from")])
+            parts.extend(["--datatype", self._arg(f"{pk_cols[0]}=string")])
         elif len(pk_cols) > 1:
             merge_expr = self._merge_expression(pk_cols)
             parts.extend([
-                "--merge-attributes", shlex.quote(f"_from={merge_expr}"),
+                "--merge-attributes", self._arg(f"_from={merge_expr}"),
             ])
             for pk in pk_cols:
-                parts.extend(["--datatype", shlex.quote(f"{pk}=string")])
+                parts.extend(["--datatype", self._arg(f"{pk}=string")])
 
         # FK → _to: single column uses --translate, composite uses --merge-attributes
         if len(from_fields) == 1:
-            parts.extend(["--translate", shlex.quote(f"{from_fields[0]}=_to")])
-            parts.extend(["--datatype", shlex.quote(f"{from_fields[0]}=string")])
+            parts.extend(["--translate", self._arg(f"{from_fields[0]}=_to")])
+            parts.extend(["--datatype", self._arg(f"{from_fields[0]}=string")])
         else:
             merge_expr = self._merge_expression(from_fields)
             parts.extend([
-                "--merge-attributes", shlex.quote(f"_to={merge_expr}"),
+                "--merge-attributes", self._arg(f"_to={merge_expr}"),
             ])
             for ff in from_fields:
-                parts.extend(["--datatype", shlex.quote(f"{ff}=string")])
+                parts.extend(["--datatype", self._arg(f"{ff}=string")])
 
         parts.extend([
-            "--from-collection-prefix", shlex.quote(f"{from_collection}/"),
-            "--to-collection-prefix", shlex.quote(f"{to_collection}/"),
+            "--from-collection-prefix", self._arg(f"{from_collection}/"),
+            "--to-collection-prefix", self._arg(f"{to_collection}/"),
         ])
 
         keep: set[str] = {"_from", "_to"}
@@ -1508,7 +1555,7 @@ class CsvImportGenerator:
             keep.add(pk_cols[0])
         for col_name in all_cols:
             if col_name not in keep and col_name not in pk_cols:
-                parts.extend(["--remove-attribute", shlex.quote(col_name)])
+                parts.extend(["--remove-attribute", self._arg(col_name)])
 
         parts.extend(self._overwrite_flags(overwrite))
         return " \\\n    ".join(parts)
@@ -1818,18 +1865,21 @@ class CsvImportGenerator:
         output_path: str,
         overwrite_on_initial: bool = True,
         graph_name: str | None = None,
+        *,
+        secret_safe: bool = True,
     ) -> str:
-        """Render, write, and make executable a direct-CSV import script."""
+        """Render, write, and make executable a direct-CSV import script.
+
+        ``secret_safe`` is as for :meth:`ArangoImportGenerator.generate_script`.
+        """
         content = self.render_script(
             overwrite_on_initial=overwrite_on_initial,
             graph_name=graph_name,
-            secret_safe=False,
+            secret_safe=secret_safe,
         )
         out = Path(output_path)
         try:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(content, encoding="utf-8")
-            os.chmod(out, 0o755)
+            _write_script(out, content, private=not secret_safe)
         except OSError as e:
             logger.exception(
                 "failed_to_write_csv_import_script",

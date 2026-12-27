@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.keys import shown_key
 from r2g.log import get_logger
 from r2g.temporal.models import (
     FIELD_CREATED,
@@ -186,7 +187,8 @@ class TemporalApplier:
         proxy_key = self.naming.proxy_key(base_key, document)
         current = self._find_current_version(entity_collection, proxy_key)
         if current is None:
-            logger.debug("temporal_delete_no_current", collection=entity_collection, key=base_key)
+            logger.debug("temporal_delete_no_current", collection=entity_collection,
+                         key=shown_key(base_key, holds_row=True))
             return
         self._expire_version(entity_collection, current["_key"], now)
 

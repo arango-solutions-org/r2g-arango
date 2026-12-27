@@ -572,3 +572,25 @@ class TestGraphEdgeDefinitions:
             {"edge_collection": "returnOf", "from_vertex_collections": ["returns"],
              "to_vertex_collections": ["orders"]},
         ]
+
+
+@pytest.mark.parametrize("engine", ["ksql", "python"])
+def test_an_expression_no_load_can_run_is_refused_before_a_load(engine):
+    """PRD P5c.1.4. The check and every load say so; loading the source value in its
+    place would load in clear a column the expression hashes."""
+    from r2g.config import UnreachableEdgeError, refuse_unreachable_edges
+    from r2g.types import FieldExpression
+
+    schema = Schema(tables={"t": Table(
+        name="t", columns=[Column(name="id", data_type="int"), Column(name="ssn", data_type="text")],
+        primary_key=["id"])})
+    config = MappingConfig(collections={"t": CollectionMapping(
+        source_table="t", target_collection="People", field_expressions=[FieldExpression(
+            target="ssn", sources=["ssn"], expression="MD5(@ssn)", engine=engine)])})
+    for issues in (validate_config(schema, config), validate_config(schema, config, for_load=True)):
+        assert any("'People'" in i and "'ssn'" in i and engine in i for i in issues)
+    with pytest.raises(UnreachableEdgeError, match=engine):
+        refuse_unreachable_edges(schema, config)
+    # Blank text is a plain copy whatever language it is marked with.
+    config.collections["t"].field_expressions[0].expression = " "
+    assert validate_config(schema, config) == []

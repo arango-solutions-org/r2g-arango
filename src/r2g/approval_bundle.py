@@ -9,6 +9,11 @@ The content root is the SHA-256 of ``manifest.json``, which lists the SHA-256 of
 other file. Any changed input is a different root, so an approval of the old one does not
 cover it. The same inputs give the same ZIP, byte for byte.
 
+Building and opening share one step, :func:`_assemble`: it checks a package's inputs and
+writes every file from them. Opening writes the whole package again that way and refuses
+it unless it comes out the same, byte for byte, so what a person reviews is what runs and
+the reports in it are true of it.
+
 The checksums and the approval record catch mix-ups and changes. They are not a
 signature: someone who can rewrite the ZIP and the approval can make them agree.
 """
@@ -19,7 +24,9 @@ import hashlib
 import io
 import json
 import re
+import unicodedata
 import zipfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,15 +37,43 @@ from urllib.parse import unquote, urlsplit
 import yaml
 
 from r2g import __version__
-from r2g.catalog import CatalogManager, Project, SchemaSnapshot, SourceConfig
-from r2g.config import ConfigManager, refuse_unreachable_edges, validate_config
+from r2g.catalog import (
+    CatalogManager,
+    OntologyBundle,
+    Project,
+    SchemaSnapshot,
+    SourceConfig,
+    validate_project_name,
+)
+from r2g.classification import SENSITIVITY_ORDER, exceeds_threshold, tier_of
+from r2g.config import (
+    ConfigManager,
+    UnreachableEdgeError,
+    refuse_unreachable_edges,
+    validate_config,
+)
 from r2g.connectors.base import quote_double
-from r2g.expressions import extract_bind_references
+from r2g.expressions import ExpressionError, extract_bind_references
 from r2g.generators.arangoimport import IMPORT_GUARD, ArangoImportGenerator, _guarded
-from r2g.governance import DEFAULT_THRESHOLD, apply_sensitivity_gate, build_entitlement_report
+from r2g.governance import (
+    DEFAULT_THRESHOLD,
+    EntitlementReport,
+    apply_sensitivity_gate,
+    build_entitlement_report,
+)
 from r2g.keys import row_key_columns
-from r2g.ontology_import import OntologyImportError, compile_ontology_mapping, load_normalized_ontology
-from r2g.security import redact_connection_string, refuse_system_database, without_userinfo
+from r2g.ontology_import import (
+    OntologyImportError,
+    canonical_digest,
+    canonical_json,
+    compile_ontology_mapping,
+)
+from r2g.security import (
+    one_line,
+    redact_connection_string,
+    refuse_system_database,
+    without_userinfo,
+)
 from r2g.snapshot import is_offline, overlay_fingerprint
 from r2g.soft_delete import SoftDeletes
 from r2g.transformers.node_transformer import NodeTransformer
@@ -59,6 +94,11 @@ EXTRACT_SQL = "extract.sql"
 IMPORT_SCRIPT = "import.sh"
 README = "README.md"
 
+#: The mapping an imported ontology became, and the names r2g gives the documents it was
+#: imported from.
+NORMALIZED_ONTOLOGY = "ontology/normalized.json"
+_ONTOLOGY_DOCUMENT = re.compile(r"ontology/(source|equivalent)/[A-Za-z0-9_.-]+")
+
 #: Set by ``r2g bundle load`` once its checks pass; the import script refuses without it.
 VERIFIED_ENV = "R2G_BUNDLE_CONTENT_ROOT"
 
@@ -72,6 +112,7 @@ _ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 # a mistyped URL can leave part of its password where the account or database belongs.
 _ACCOUNT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_VERSION = re.compile(r"[0-9A-Za-z.+-]{1,40}")
 
 
 class BundleError(ValueError):
@@ -154,20 +195,47 @@ def _source_identity(
     return {"type": "snowflake", **{p: identity[p] for p in ("account", "database", "schema")}}
 
 
+def _check_source(source: dict[str, str]) -> None:
+    """Refuse a source other than one :func:`_source_identity` gives."""
+    account, database, schema = source["account"], source["database"], source["schema"]
+    if (
+        source != {"type": "snowflake", "account": account, "database": database, "schema": schema}
+        or not _ACCOUNT.fullmatch(account) or normalized_account(account) != account
+        or any(not _NAME.fullmatch(n) or n.upper() != n for n in (database, schema))
+    ):
+        raise BundleError("The package's Snowflake source is not one r2g writes")
+
+
 def _target_identity(catalog: CatalogManager, project: Project) -> dict[str, str]:
     target = catalog.get_target(project.target_name) if project.target_name else None
     if target is None:
         raise BundleError(f"Project '{project.name}' has no registered ArangoDB target")
+    identity = {
+        "endpoint": without_userinfo(target.endpoint)[0], "database": target.database,
+        "username": target.username,
+    }
+    _check_target(identity)
+    return identity
+
+
+def _check_target(target: dict[str, str]) -> None:
+    """Refuse a target that is not a plain endpoint, database and user."""
+    endpoint, database, username = target["endpoint"], target["database"], target["username"]
+    if target != {"endpoint": endpoint, "database": database, "username": username}:
+        raise BundleError("The package's target is not one r2g writes")
     try:
-        refuse_system_database(target.database)
+        refuse_system_database(database)
     except ValueError as err:
         raise BundleError(str(err)) from err
-    endpoint = without_userinfo(target.endpoint)[0]
-    if redact_connection_string(endpoint) != endpoint:
-        raise BundleError(
-            f"The endpoint of target '{target.name}' is not a plain URL such as https://host:8529"
-        )
-    return {"endpoint": endpoint, "database": target.database, "username": target.username}
+    if without_userinfo(endpoint)[0] != endpoint or redact_connection_string(endpoint) != endpoint:
+        raise BundleError("The target's endpoint is not a plain URL such as https://host:8529")
+    for what, value in (("endpoint", endpoint), ("database", database), ("user", username)):
+        # It could show a reviewer another target. Not the two joiners that emoji and Persian
+        # names hold: what a reviewer reads shows those as escapes (one_line).
+        if any(unicodedata.category(c) in ("Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp")
+               for c in value if c not in "\u200c\u200d"):
+            raise BundleError(f"The target's {what} holds a control or invisible character")
+
 
 
 # ── The plan ─────────────────────────────────────────────────────────
@@ -325,13 +393,14 @@ This package reads {tables} Snowflake tables or views and loads {documents} docu
 {edges} edge collections into ArangoDB. It holds no rows and no credentials.
 
 - From: account `{account}`, `{source_database}.{schema}`
-- To: `{endpoint}`, database `{target_database}`, as user `{username}`
+- To: {endpoint}, database {target_database}, as user {username}
 
 ## Review it
 
 - `extract.sql`: every query that will run.
 - `mapping.yaml`: how tables become collections and links.
-- `preflight.json`: what was checked, and which sensitive columns were left out.
+- `preflight.json`: what was checked, and each sensitive column: left out, masked, loaded or
+  used in a key.
 - `import.sh`: the import commands. `schema/` and `ontology/` hold what the mapping was built from.
 
 ## Run it
@@ -379,6 +448,212 @@ r2g never deletes loaded data.
 SOURCE_ENV = "R2G_BUNDLE_SOURCE"
 
 
+def _code(text: str) -> str:
+    """``text`` as Markdown code, whatever backticks or invisible characters it holds."""
+    text = one_line(text)
+    fence = "`" * (max((len(run) for run in re.findall("`+", text)), default=0) + 1)
+    pad = " " if "`" in text else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _derived_files(plan: dict[str, Any], mapping: MappingConfig, project: str) -> dict[str, bytes]:
+    """What a person reviews and what runs, all written from one plan."""
+    kinds = [o["kind"] for o in plan["objects"]]
+    source, target = plan["source"], plan["target"]
+    return {
+        PLAN: _json(plan),
+        EXTRACT_SQL: _extract_sql(plan).encode("utf-8"),
+        IMPORT_SCRIPT: _import_script(plan, mapping).encode("utf-8"),
+        README: _README.format(
+            project=project, tables=len(plan["tables"]), documents=kinds.count("document"),
+            edges=kinds.count("edge"), account=source["account"],
+            source_database=source["database"], schema=source["schema"],
+            endpoint=_code(target["endpoint"]), target_database=_code(target["database"]),
+            username=_code(target["username"]), version=__version__, source_env=SOURCE_ENV,
+        ).encode("utf-8"),
+    }
+
+
+def _sensitive_keys(report: EntitlementReport) -> list[str]:
+    return sorted({f"{k.source_table}.{k.column}" for k in report.key_exposures})
+
+
+def _sensitive_columns(
+    schema: Schema, plan: dict[str, Any], report: EntitlementReport
+) -> dict[str, list[str]]:
+    """Every column at or above the threshold in the tables the package reads, by what
+    becomes of it. A column may be in more than one list; none is in no list."""
+    stored = {f"{f.source_table}.{c}" for f in report.above_threshold for c in f.source_columns}
+    masked = {f"{f.source_table}.{c}" for f in report.masked_fields for c in f.source_columns}
+    read: set[str] = set()
+    left_out: set[str] = set()
+    for item in plan["tables"]:
+        for column in schema.tables[item["table"]].columns:
+            if exceeds_threshold(tier_of(column.classification), report.threshold):
+                (read if column.name in item["columns"] else left_out).add(f"{item['table']}.{column.name}")
+    keys = _sensitive_keys(report)
+    return {
+        "columns_left_out": sorted(left_out),
+        "columns_loaded": sorted(read & stored),
+        "columns_loaded_masked": sorted(read & masked),
+        "columns_read_not_loaded": sorted(read - stored - masked - set(keys)),
+        "sensitive_columns_in_keys": keys,
+    }
+
+
+# ── Every file, from its inputs ──────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _Inputs:
+    """What a package is made from. Everything else in it follows from these."""
+
+    project: str
+    source: dict[str, str]
+    target: dict[str, str]
+    snapshot: dict[str, Any]
+    schema: Schema
+    mapping: MappingConfig
+    ontology: dict[str, Any] | None
+    ontology_files: dict[str, bytes]
+    overlay: dict[str, Any] | None
+    threshold: str
+    allow_sensitive: bool
+
+
+def _assemble(given: _Inputs) -> dict[str, bytes]:
+    """Every file of the package, after checking that its inputs may be packaged.
+
+    Building calls this, and so does opening, with what it read back: a check made only
+    when building could be got round by editing the ZIP.
+    """
+    schema, mapping, snapshot = given.schema, given.mapping, given.snapshot
+    try:
+        validate_project_name(given.project)
+    except (TypeError, ValueError) as exc:
+        raise BundleError("The package's project name is not one r2g accepts") from exc
+    _check_source(given.source)
+    _check_target(given.target)
+    _check_mapping(schema, mapping)
+    _refuse_unsupported(mapping, schema, given.source)
+    if given.threshold not in SENSITIVITY_ORDER:
+        raise BundleError(f"The sensitivity threshold is not one of {', '.join(SENSITIVITY_ORDER)}")
+    if not isinstance(given.allow_sensitive, bool):
+        raise BundleError("The package does not say whether sensitive columns are allowed")
+    report = build_entitlement_report(mapping, schema, threshold=given.threshold, project=given.project)
+    if report.above_threshold and not given.allow_sensitive:
+        fields = sorted(f"{f.target_collection}.{f.target_property}" for f in report.above_threshold)
+        raise BundleError(f"The mapping loads sensitive columns the package does not allow: {', '.join(fields)}")
+    taken_from = snapshot["schema_name"]
+    if taken_from and taken_from.lower() != "public" and taken_from.upper() != given.source["schema"]:
+        raise BundleError(
+            f"The package reads schema {given.source['schema']}, but its snapshot is of another")
+    if overlay_fingerprint(given.overlay) != snapshot["key_overlay_sha256"]:
+        raise BundleError(f"{OVERLAY_FILE} is not the key overlay the snapshot was taken with")
+    _check_ontology_files(given.ontology, given.ontology_files)
+
+    plan = build_plan(mapping, schema, given.source, given.target, given.project)
+    files = dict(given.ontology_files)
+    if given.overlay is not None:
+        files[OVERLAY_FILE] = _json(given.overlay)
+    files[SCHEMA_FILE] = _json(schema.model_dump(mode="json"))
+    files[MAPPING_FILE] = ConfigManager.dump_config(mapping).encode("utf-8")
+    files.update(_derived_files(plan, mapping, given.project))
+    files[PREFLIGHT] = _json({
+        "reconciliation": _checked_ontology(given),
+        "sensitive_threshold": given.threshold,
+        "sensitive_allowed": given.allow_sensitive,
+        **_sensitive_columns(schema, plan, report),
+    })
+    files[MANIFEST] = _json({
+        "format": BUNDLE_FORMAT,
+        "format_version": FORMAT_VERSION,
+        "r2g_version": __version__,
+        "project": given.project,
+        "source": given.source,
+        "target": given.target,
+        "ontology": given.ontology,
+        "snapshot": {name: snapshot[name] for name in _SNAPSHOT_FACTS},
+        "files": {name: {"sha256": sha256(data), "size": len(data)} for name, data in files.items()},
+    })
+    files[CHECKSUMS] = _checksums(files)
+    return files
+
+
+#: What the manifest says of the snapshot the package was built from.
+_SNAPSHOT_FACTS = (
+    "id", "captured_at", "schema_name", "schema_file", "schema_file_sha256", "key_overlay_sha256",
+)
+
+
+def _check_mapping(schema: Schema, mapping: MappingConfig) -> None:
+    issues = validate_config(schema, mapping)
+    if issues:
+        raise BundleError(f"The mapping does not fit the pinned snapshot: {'; '.join(issues[:5])}")
+    refuse_unreachable_edges(schema, mapping)
+
+
+def _check_ontology_files(ontology: dict[str, Any] | None, files: Mapping[str, bytes]) -> None:
+    """Refuse an ontology record r2g does not write, and any file but the mapping the
+    ontology became and the documents the record gives the hashes of."""
+    if ontology is None:
+        if files:
+            raise BundleError("The package holds ontology files but names no ontology")
+        return
+    unused = datetime.fromtimestamp(0, timezone.utc)
+    record = OntologyBundle.model_validate({**ontology, "imported_at": unused, "updated_at": unused})
+    if _json(_ontology_record(record)) != _json(ontology):  # as text: 1.0 is not 1
+        raise BundleError("The package's ontology record is not one r2g writes")
+    documents = {name: data for name, data in files.items() if name != NORMALIZED_ONTOLOGY}
+    if len(documents) == len(files):
+        raise BundleError(f"{NORMALIZED_ONTOLOGY} is missing")
+    recorded = {a.sha256.removeprefix("sha256:"): a.filename for a in record.artifacts}
+    present = {sha256(data) for data in documents.values()}
+    for digest, filename in recorded.items():
+        if digest not in present:
+            raise BundleError(f"Ontology file '{one_line(filename)}' is missing or was changed")
+    names = {f"ontology/{a.filename}" for a in record.artifacts}
+    for name, data in documents.items():
+        if name not in names or not _ONTOLOGY_DOCUMENT.fullmatch(name) or sha256(data) not in recorded:
+            raise BundleError(f"{one_line(name)} is not a document of the package's ontology")
+    # The mapping is compiled from this file, which the documents' hashes do not cover.
+    normalized = json.loads(files[NORMALIZED_ONTOLOGY])
+    if (canonical_json(normalized) + b"\n" != files[NORMALIZED_ONTOLOGY]
+            or canonical_digest(normalized.get("physicalMapping") or {}) != record.mapping_digest):
+        raise BundleError(f"{NORMALIZED_ONTOLOGY} is not what the ontology's record gives the hash of")
+
+
+def _ontology_record(record: OntologyBundle) -> dict[str, Any]:
+    return record.model_dump(mode="json", exclude={"imported_at", "updated_at"})
+
+
+def _checked_ontology(given: _Inputs) -> dict[str, Any] | None:
+    """The reconciliation report, refusing an ontology that does not fit the snapshot."""
+    if given.ontology is None:
+        return None
+    try:
+        compiled, report = compile_ontology_mapping(
+            json.loads(given.ontology_files[NORMALIZED_ONTOLOGY]), given.schema,
+            source_schema=given.snapshot["schema_name"], ontology_id=given.ontology["id"],
+            snapshot_id=given.snapshot["id"],
+        )
+    except OntologyImportError as exc:
+        raise BundleError(str(exc)) from exc
+    if not report.executable:
+        first = next(i for i in report.issues if i.severity == "error")
+        raise BundleError(f"The ontology does not fit the pinned snapshot: {first.message}")
+    # The mapping packaged is the one that is left after the sensitivity gate.
+    as_imported, _ = apply_sensitivity_gate(
+        compiled, build_entitlement_report(compiled, given.schema, threshold=given.threshold),
+        allow_sensitive=given.allow_sensitive,
+    )
+    return {
+        **report.model_dump(mode="json"),
+        "mapping_edited_after_import":
+            ConfigManager.dump_config(as_imported) != ConfigManager.dump_config(given.mapping),
+    }
+
+
 # ── Building ─────────────────────────────────────────────────────────
 
 
@@ -388,6 +663,8 @@ class BuiltBundle:
     content_root: str
     excluded: list[str]
     sensitive_keys: list[str]
+    #: Properties not loaded because they read a sensitive column, as ``Collection.property``.
+    fields_left_out: list[str]
 
 
 def _ontology_files(catalog: CatalogManager, project: Project) -> tuple[dict[str, bytes], dict | None]:
@@ -399,37 +676,14 @@ def _ontology_files(catalog: CatalogManager, project: Project) -> tuple[dict[str
     if project.ontology_fingerprint and project.ontology_fingerprint != record.canonical_graph_digest:
         raise BundleError(f"Ontology '{record.name}' changed after project '{project.name}' was created")
     root = catalog.dir / "ontologies" / record.id
+    recorded = {a.sha256.removeprefix("sha256:") for a in record.artifacts}
     files: dict[str, bytes] = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        files[f"ontology/{path.relative_to(root).as_posix()}"] = path.read_bytes()
-    present = {sha256(data) for data in files.values()}
-    for artifact in record.artifacts:
-        if artifact.sha256.removeprefix("sha256:") not in present:
-            raise BundleError(f"Ontology file '{artifact.filename}' is missing or was changed")
-    described = record.model_dump(mode="json", exclude={"imported_at", "updated_at"})
-    return files, described
-
-
-def _checked_ontology(
-    catalog: CatalogManager, project: Project, snapshot: SchemaSnapshot, saved: MappingConfig
-) -> dict[str, Any] | None:
-    """The reconciliation report, refusing an ontology that does not fit the snapshot."""
-    if not project.ontology_id:
-        return None
-    try:
-        compiled, report = compile_ontology_mapping(
-            load_normalized_ontology(catalog, project.ontology_id), snapshot.schema_data,
-            source_schema=snapshot.pg_schema, ontology_id=project.ontology_id, snapshot_id=snapshot.id,
-        )
-    except OntologyImportError as exc:
-        raise BundleError(str(exc)) from exc
-    if not report.executable:
-        first = next(i for i in report.issues if i.severity == "error")
-        raise BundleError(f"The ontology does not fit the pinned snapshot: {first.message}")
-    return {
-        **report.model_dump(mode="json"),
-        "mapping_edited_after_import": ConfigManager.dump_config(compiled) != ConfigManager.dump_config(saved),
-    }
+        name, data = f"ontology/{path.relative_to(root).as_posix()}", path.read_bytes()
+        # Not a stray file, such as the ones a Mac leaves in a folder.
+        if name == NORMALIZED_ONTOLOGY or sha256(data) in recorded:
+            files[name] = data
+    return files, _ontology_record(record)
 
 
 def build_bundle(
@@ -448,76 +702,54 @@ def build_bundle(
     snapshot = catalog.get_project_snapshot(project)
     if source is None or snapshot is None:
         raise BundleError(f"Project '{project_name}' has no source or pinned snapshot in the catalog")
-    schema = snapshot.schema_data
     try:
         saved = ConfigManager.load_config(project.mapping_config_path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise BundleError(f"The saved mapping of project '{project_name}' cannot be read: {exc}") from exc
-    issues = validate_config(schema, saved)
-    if issues:
-        raise BundleError(f"The mapping does not fit the pinned snapshot: {'; '.join(issues[:5])}")
-    refuse_unreachable_edges(schema, saved)
+    _check_mapping(snapshot.schema_data, saved)
+    overlay = source.key_overlay if snapshot.key_overlay_fingerprint else None
+    if overlay_fingerprint(overlay) != snapshot.key_overlay_fingerprint:
+        raise BundleError(
+            "The source's key overlay changed after the pinned snapshot was taken; take a "
+            "new snapshot and rebase the project"
+        )
 
-    report = build_entitlement_report(saved, schema, threshold=threshold, project=project_name)
-    mapping, excluded = apply_sensitivity_gate(saved, report, allow_sensitive=allow_sensitive)
-    left_out = sorted({f"{f.source_table}.{c}" for f in excluded for c in f.source_columns})
-    in_keys = sorted({f"{k.source_table}.{k.column}" for k in report.key_exposures})
-
+    threshold = threshold.strip().lower()
+    mapping, excluded = apply_sensitivity_gate(
+        saved, build_entitlement_report(saved, snapshot.schema_data, threshold=threshold),
+        allow_sensitive=allow_sensitive,
+    )
     source_id = _source_identity(source, snapshot, snowflake or {})
     target_id = _target_identity(catalog, project)
-    _refuse_unsupported(mapping, schema, source_id)
-    plan = build_plan(mapping, schema, source_id, target_id, project.name)
-
-    files, ontology = _ontology_files(catalog, project)
-    if snapshot.key_overlay_fingerprint:
-        if overlay_fingerprint(source.key_overlay) != snapshot.key_overlay_fingerprint:
-            raise BundleError(
-                "The source's key overlay changed after the pinned snapshot was taken; take a "
-                "new snapshot and rebase the project"
-            )
-        files[OVERLAY_FILE] = _json(source.key_overlay)
-    files[SCHEMA_FILE] = _json(schema.model_dump(mode="json"))
-    files[MAPPING_FILE] = ConfigManager.dump_config(mapping).encode("utf-8")
-    files[PLAN] = _json(plan)
-    files[PREFLIGHT] = _json({
-        "reconciliation": _checked_ontology(catalog, project, snapshot, saved),
-        "sensitive_threshold": threshold,
-        "sensitive_allowed": allow_sensitive,
-        "columns_left_out": left_out,
-        "sensitive_columns_in_keys": in_keys,
-    })
-    files[EXTRACT_SQL] = _extract_sql(plan).encode("utf-8")
-    files[IMPORT_SCRIPT] = _import_script(plan, mapping).encode("utf-8")
-    kinds = [o["kind"] for o in plan["objects"]]
-    files[README] = _README.format(
-        project=project.name, tables=len(plan["tables"]), documents=kinds.count("document"),
-        edges=kinds.count("edge"), account=source_id["account"],
-        source_database=source_id["database"], schema=source_id["schema"],
-        endpoint=target_id["endpoint"], target_database=target_id["database"],
-        username=target_id["username"], version=__version__, source_env=SOURCE_ENV,
-    ).encode("utf-8")
-
-    manifest = _json({
-        "format": BUNDLE_FORMAT,
-        "format_version": FORMAT_VERSION,
-        "r2g_version": __version__,
-        "project": project.name,
-        "source": source_id,
-        "target": target_id,
-        "ontology": ontology,
-        "snapshot": {
+    ontology_files, ontology = _ontology_files(catalog, project)
+    data = _zip(_assemble(_Inputs(
+        project=project.name, source=source_id, target=target_id,
+        snapshot={
             "id": snapshot.id,
             "captured_at": snapshot.captured_at.isoformat(),
+            "schema_name": snapshot.pg_schema,
             # The name only: the rest is a path on the machine that took the snapshot.
             "schema_file": Path(snapshot.schema_file_source).name if snapshot.schema_file_source else None,
             "schema_file_sha256": snapshot.schema_file_fingerprint,
             "key_overlay_sha256": snapshot.key_overlay_fingerprint,
         },
-        "files": {name: {"sha256": sha256(data), "size": len(data)} for name, data in files.items()},
-    })
-    files[MANIFEST] = manifest
-    files[CHECKSUMS] = _checksums(files)
-    return BuiltBundle(_zip(files), sha256(manifest), left_out, in_keys)
+        schema=snapshot.schema_data, mapping=mapping, ontology=ontology,
+        ontology_files=ontology_files, overlay=overlay, threshold=threshold,
+        allow_sensitive=allow_sensitive,
+    )))
+    try:
+        built = _read_bundle(data, "the new package")
+    except BundleError as exc:
+        raise BundleError(
+            f"The package does not read back as it was written, so nobody could open it: {exc}. "
+            "A name that holds a line-separator character does this"
+        ) from exc
+    preflight = built.preflight
+    return BuiltBundle(
+        data, built.content_root, preflight["columns_left_out"],
+        preflight["sensitive_columns_in_keys"],
+        sorted({f"{f.target_collection}.{f.target_property}" for f in excluded}),
+    )
 
 
 def _checksums(files: Mapping[str, bytes]) -> bytes:
@@ -568,16 +800,28 @@ class Bundle:
 
 
 def open_bundle(path: str | Path) -> Bundle:
-    """Read a package, refusing one with a changed, missing or extra file."""
+    """Read a package, refusing any but one r2g wrote from the inputs in it."""
     try:
-        with zipfile.ZipFile(path) as archive:
+        if Path(path).stat().st_size > MAX_BUNDLE_BYTES:
+            raise BundleError("The package is larger than r2g builds")
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        raise BundleError(f"Cannot read the package {path}: {exc}") from exc
+    return _read_bundle(data, str(path))
+
+
+def _read_bundle(data: bytes, path: str) -> Bundle:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
             infos = archive.infolist()
             if sum(i.file_size for i in infos) > MAX_BUNDLE_BYTES:
                 raise BundleError("The package is larger than r2g builds")
             if len({i.filename for i in infos}) != len(infos):
                 raise BundleError("The package holds two files of one name")
             files = {i.filename: archive.read(i) for i in infos}
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, NotImplementedError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
+        if isinstance(exc, BundleError):
+            raise
         raise BundleError(f"Cannot read the package {path}: {exc}") from exc
     if any(PurePosixPath(n).is_absolute() or ".." in PurePosixPath(n).parts for n in files):
         raise BundleError("The package holds a file name that leaves its folder")
@@ -585,20 +829,59 @@ def open_bundle(path: str | Path) -> Bundle:
         manifest = json.loads(files[MANIFEST])
         listed = {name: entry["sha256"] for name, entry in manifest["files"].items()}
         header = (manifest["format"], manifest["format_version"])
-    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+    except (KeyError, TypeError, AttributeError, ValueError, RecursionError) as exc:
         raise BundleError(f"{path} is not an r2g package: it has no readable {MANIFEST}") from exc
     if header != (BUNDLE_FORMAT, FORMAT_VERSION):
         raise BundleError(f"{path} is not a package this version of r2g reads")
     expected = set(listed) | {MANIFEST, CHECKSUMS}
     if set(files) != expected:
-        names = ", ".join(sorted(set(files) ^ expected))
+        names = one_line(", ".join(sorted(set(files) ^ expected)))
         raise BundleError(f"The package's files are not the ones its manifest lists: {names}")
     changed = sorted(name for name, digest in listed.items() if sha256(files[name]) != digest)
     if files[CHECKSUMS] != _checksums(files):
         changed.append(CHECKSUMS)
     if changed:
-        raise BundleError(f"Changed after the package was built: {', '.join(changed)}")
-    return Bundle(files, manifest, sha256(files[MANIFEST]))
+        raise BundleError(f"Changed after the package was built: {one_line(', '.join(changed))}")
+    bundle = Bundle(files, manifest, sha256(files[MANIFEST]))
+    built = manifest.get("r2g_version")
+    if built != __version__:
+        said = built if isinstance(built, str) and _VERSION.fullmatch(built) else "another version"
+        raise BundleError(
+            f"The package was built with r2g {said}, and this is {__version__}. Only the "
+            "version that built a package can check it: pip install 'r2g-arango[snowflake]==VERSION'"
+        )
+    try:
+        written = _assemble(_inputs(bundle))
+    except (BundleError, UnreachableEdgeError):
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError, RecursionError,
+            ExpressionError, yaml.YAMLError) as exc:
+        # The kind only: the text may quote the file.
+        raise BundleError(f"The package's files cannot be read ({type(exc).__name__})") from exc
+    wrong = sorted(n for n in set(files) | set(written) if files.get(n) != written.get(n))
+    # The manifest and checksums follow the others; name them only when they alone differ.
+    wrong = [n for n in wrong if n not in (MANIFEST, CHECKSUMS)] or wrong
+    if wrong:
+        raise BundleError(
+            "These files are not what the package's mapping and snapshot give: "
+            + one_line(", ".join(wrong))
+        )
+    if _zip(files) != data:
+        # Another tool could unpack other files than the ones checked here.
+        raise BundleError("The ZIP is not as r2g writes it; it may hold something else besides the package")
+    return bundle
+
+
+def _inputs(bundle: Bundle) -> _Inputs:
+    files, manifest, preflight = bundle.files, bundle.manifest, bundle.preflight
+    return _Inputs(
+        project=manifest["project"], source=manifest["source"], target=manifest["target"],
+        snapshot=manifest["snapshot"], schema=bundle.schema, mapping=bundle.mapping,
+        ontology=manifest["ontology"],
+        ontology_files={n: d for n, d in files.items() if n.startswith("ontology/")},
+        overlay=json.loads(files[OVERLAY_FILE]) if OVERLAY_FILE in files else None,
+        threshold=preflight["sensitive_threshold"], allow_sensitive=preflight["sensitive_allowed"],
+    )
 
 
 # ── Approval ─────────────────────────────────────────────────────────

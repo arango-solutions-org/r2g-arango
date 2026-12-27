@@ -103,6 +103,17 @@ class TestSchemaDigest:
         assert "email : [redacted: restricted]" in digest
         assert "ada@x.com" not in digest
 
+    def test_confidential_column_is_described_without_its_samples(self):
+        col = Column(name="salary", data_type="numeric",
+                     classification=Classification(tags=["confidential"]))
+        schema = Schema(tables={"pay": Table(name="pay", columns=[col])})
+        digest = build_schema_digest(
+            schema, include_samples=True, samples={"pay": {"salary": ["98765"]}}
+        )
+        assert "salary : numeric" in digest
+        assert "sensitivity=confidential" in digest
+        assert "98765" not in digest
+
     def test_samples_are_neutralized_and_bounded(self):
         samples = {"customer": {"name": ["```break", "keep_b", "keep_c", "drop_d", "drop_e"]}}
         digest = build_schema_digest(

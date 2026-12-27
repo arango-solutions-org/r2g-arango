@@ -23,6 +23,7 @@ from typing import Any
 from r2g import __version__
 from r2g.approval_bundle import (
     IMPORT_SCRIPT,
+    SOURCE_ENV,
     VERIFIED_ENV,
     Bundle,
     BundleError,
@@ -359,7 +360,8 @@ def _run_import(bundle: Bundle, target: dict[str, str], password: str, data: Pat
     """Run the package's import script, given the target the package names whatever the
     caller's environment says."""
     env = {
-        **os.environ,
+        # Without the Snowflake credentials the extraction may have left set.
+        **{name: value for name, value in os.environ.items() if name != SOURCE_ENV},
         VERIFIED_ENV: bundle.content_root,
         "ARANGO_ENDPOINT": target["endpoint"],
         "ARANGO_DB": target["database"],
