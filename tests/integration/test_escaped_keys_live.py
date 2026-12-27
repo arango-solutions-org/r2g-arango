@@ -75,6 +75,16 @@ def test_replacing_a_missing_key_still_raises_not_found(writer):
         writer.replace_document("Payment", {"_key": KEY, "amount": 2})
 
 
+def test_the_writer_finds_the_edges_leaving_a_document(writer, arango_test_db):
+    _, db = arango_test_db
+    db.create_collection("paid", edge=True).import_bulk([
+        {"_key": k, "_from": f"Payment/{f}", "_to": "x/1", "table": t}
+        for k, f, t in (("a", KEY, "t"), ("b", KEY, "t"), ("c", KEY, "u"), ("d", RAW[:4], "t"))])
+    found = writer.edge_keys_from
+    assert sorted(found("paid", f"Payment/{KEY}")) == ["a", "b", "c"]
+    assert found("paid", f"Payment/{KEY}", keep=["a"], match={"table": "t"}) == ["b"]
+
+
 @pytest.mark.parametrize("policy", [
     ConflictPolicy.SOURCE_WINS, ConflictPolicy.LAST_WRITE_WINS, ConflictPolicy.LOG_AND_SKIP,
 ])

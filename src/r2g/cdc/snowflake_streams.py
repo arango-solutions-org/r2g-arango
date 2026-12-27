@@ -795,8 +795,7 @@ class SnowflakeStreamListener:
             schema_name=self.source_schema,
         )
         failed_before = self.handler.stats.deltas_failed
-        for event in events:
-            self.handler.handle_event(event)
+        self.handler.handle_transaction(events)
         failed = self.handler.stats.deltas_failed - failed_before
         if failed:
             raise BatchNotAppliedError(
@@ -914,8 +913,7 @@ class SnowflakeStreamListener:
                 schema_name=self.source_schema,
             )
             failed_before = self.handler.stats.deltas_failed
-            for event in events:
-                self.handler.handle_event(event)
+            self.handler.handle_transaction(events)
             failed = self.handler.stats.deltas_failed - failed_before
             if failed:
                 raise BatchNotAppliedError(
