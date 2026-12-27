@@ -628,7 +628,8 @@ def test_a_source_sampler_that_cannot_be_built_masks_its_error(connection_string
     with patch.object(fk_inference, "create_value_sampler",
                       side_effect=ValueError(f"bad port '{SECRET}'")), \
             pytest.raises(RuntimeError) as err:
-        fk_inference.source_value_sampler(source, pg_schema=None, limit=5)
+        fk_inference.source_value_sampler(
+            source, SimpleNamespace(pg_schema=None, schema_data=None), limit=5)
     assert SECRET not in str(err.value) and err.value.__suppress_context__
 
 

@@ -13,6 +13,14 @@ claimed a protection that did not exist.
 
 from __future__ import annotations
 
+import inspect
+
+import pytest
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from r2g import fk_inference
+from r2g.catalog import CatalogManager
 from r2g.classification import sensitive_columns
 from r2g.fk_inference import GatedSampler, gated_sampler
 from r2g.types import Classification, Column, Schema, Table
@@ -58,6 +66,17 @@ class _RecordingSampler:
     def sample_values(self, table, column, limit=5):
         self.probed.append(("values", table, column))
         return ["x"]
+
+    def column_stats(self, table, columns, *, sample):
+        self.probed.append(("stats", table, *columns))
+        return {c: (9, 9, 9) for c in columns}
+
+    def combo_stats(self, table, columns, *, sample):
+        self.probed.append(("combo", table, *columns))
+        return (9, 9, 9)
+
+    def close(self):
+        pass
 
 
 class TestSensitiveColumns:
@@ -143,3 +162,90 @@ class TestGateWiring:
         inner = _RecordingSampler()
         inner.close = lambda: "closed"
         assert GatedSampler(inner, frozenset({"x"})).close() == "closed"
+
+
+class TestKeyProbes:
+    """`suggest-keys` counts rows and distinct values, which reads the column too."""
+
+    def _gated(self):
+        inner = _RecordingSampler()
+        return inner, GatedSampler(inner, sensitive_columns(_schema()))
+
+    def test_a_classified_column_is_answered_as_no_key_and_the_rest_are_read(self):
+        inner, g = self._gated()
+        stats = g.column_stats("users", ["email", "id"], sample=True)
+        assert list(stats) == ["email", "id"]
+        assert stats == {"email": (9, 0, 0), "id": (9, 9, 9)}
+        assert inner.probed == [("stats", "users", "id")]
+
+    def test_nothing_left_to_read_is_a_declined_probe(self):
+        inner, g = self._gated()
+        assert g.column_stats("users", ["email"], sample=False) is None
+        assert g.combo_stats("users", ["id", "email"], sample=True) is None
+        assert inner.probed == []
+
+
+@pytest.mark.parametrize("name", [
+    n for n, c in vars(fk_inference).items() if inspect.isclass(c) and n.endswith("ValueSampler")])
+def test_every_probe_is_gated(name):
+    """A probe a sampler gains, here or in relational-schema-analyzer, must be gated too."""
+    public = {n for n, m in inspect.getmembers(getattr(fk_inference, name))
+              if not n.startswith("_") and callable(m)}
+    assert public - {"close"} <= set(vars(GatedSampler)), "GatedSampler passes these through ungated"
+
+
+SENSITIVE = Classification(tags=["PII.Sensitive"], tier="Tier.Tier1")
+
+
+@pytest.fixture
+def two_sources(tmp_path, monkeypatch):
+    """Two sources sharing the classified key `patient_id`, and every probe either makes."""
+    monkeypatch.setenv("R2G_CATALOG_DIR", str(tmp_path / "catalog"))
+    for name in ("R2G_API_TOKEN", "CONTROL_PLANE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    catalog = CatalogManager(tmp_path / "catalog")
+    schema = Schema(tables={
+        "patients": Table(name="patients", primary_key=["id"], columns=[
+            Column(name="id", data_type="integer", is_primary_key=True, is_nullable=False),
+            Column(name="patient_id", data_type="text", classification=SENSITIVE),
+            Column(name="city", data_type="text")]),
+        "visits": Table(name="visits", primary_key=["id"], columns=[
+            Column(name="id", data_type="integer", is_primary_key=True, is_nullable=False),
+            Column(name="patients_id", data_type="integer", classification=SENSITIVE)]),
+    })
+    for name in ("clinic", "lab"):
+        catalog.add_source(name, "postgresql", "postgresql://u:p@h/d")
+        catalog.create_snapshot(name, schema)
+    sampler = _RecordingSampler()
+    monkeypatch.setattr(fk_inference, "create_value_sampler", lambda *a, **k: sampler)
+    return sampler
+
+
+def _names(sampler):
+    return {part for probe in sampler.probed for part in probe if isinstance(part, str)} | {
+        c for probe in sampler.probed for part in probe if isinstance(part, tuple) for c in part}
+
+
+@pytest.mark.parametrize("path", [
+    "/api/sources/clinic/infer-fks", "/api/sources/clinic/analyze-denorm", "/api/shared-keys/infer"])
+def test_the_studio_samples_no_classified_column(two_sources, path):
+    from r2g.ui.server import create_app
+
+    client = TestClient(create_app(), base_url="http://localhost")
+    response = client.post(path, json={"sample": True})
+    assert response.status_code == 200, response.text
+    assert not _names(two_sources) & {"patient_id", "patients_id"}, two_sources.probed
+
+
+@pytest.mark.parametrize("command", [
+    ["source", "infer-fks", "clinic"], ["source", "analyze-denorm", "clinic"], ["shared-keys", "infer"]])
+def test_the_cli_samples_a_classified_column_only_when_told_to(two_sources, command):
+    from r2g.main import app
+
+    result = CliRunner().invoke(app, [*command, "--sample"])
+    assert result.exit_code == 0, result.output
+    assert "Phase 9" in result.output
+    assert not _names(two_sources) & {"patient_id", "patients_id"}, two_sources.probed
+    result = CliRunner().invoke(app, [*command, "--sample", "--allow-sensitive"])
+    assert result.exit_code == 0, result.output
+    assert _names(two_sources) & {"patient_id", "patients_id"}

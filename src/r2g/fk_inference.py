@@ -260,10 +260,26 @@ class GatedSampler:
             return []
         return self._inner.sample_values(table, column, limit)
 
+    def column_stats(self, table: str, columns: Sequence[str], *, sample: bool):
+        allowed = [c for c in columns if not self._blocked(table, c)]
+        if len(allowed) == len(columns):
+            return self._inner.column_stats(table, columns, sample=sample)
+        read = self._inner.column_stats(table, allowed, sample=sample) if allowed else None
+        if read is None:
+            return None
+        # One answer covers the whole table, so a classified column is reported as
+        # holding nothing, which no key may, and the others are still judged.
+        rows = next(iter(read.values()))[0]
+        return {c: read.get(c, (rows, 0, 0)) for c in columns}
+
+    def combo_stats(self, table: str, columns: Sequence[str], *, sample: bool):
+        if self._blocked(table, *columns):
+            return None
+        return self._inner.combo_stats(table, columns, sample=sample)
+
     def __getattr__(self, name: str) -> Any:
-        # Anything not explicitly gated passes through, so the wrapper cannot
-        # silently drop a probe added later — but a NEW value probe would then
-        # be ungated, which is why every known probe is listed above.
+        # Anything not explicitly gated passes through, so a value probe added later
+        # would be ungated: TestEveryProbeIsGated fails until it is listed above.
         return getattr(self._inner, name)
 
 
@@ -488,18 +504,30 @@ def create_value_sampler(
     return None
 
 
-def source_value_sampler(source: Any, pg_schema: str, limit: int):
+def source_value_sampler(
+    source: Any,
+    snapshot: Any,
+    limit: int,
+    *,
+    allow_sensitive: bool = False,
+    threshold: str = "confidential",
+):
     """:func:`create_value_sampler` for a catalog source (its type, connection and params).
 
-    ``pg_schema`` is the snapshot's namespace, so probes read the tables it describes.
+    ``snapshot`` gives the namespace whose tables the probes read, and the columns' own
+    classifications: the sampler never reads one at or above ``threshold`` unless
+    ``allow_sensitive``. The gate is here, so no caller can leave it out.
     """
     try:
-        return create_value_sampler(
+        sampler = create_value_sampler(
             source.source_type,
             source.connection_string,
-            pg_schema=pg_schema,
+            pg_schema=snapshot.pg_schema,
             source_params=source.source_params,
             limit=limit,
+        )
+        return gated_sampler(
+            sampler, snapshot.schema_data, allow_sensitive=allow_sensitive, threshold=threshold
         )
     except EnvRefError:  # names a variable, never a value
         raise

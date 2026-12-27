@@ -3538,6 +3538,16 @@ def source_dump(
         raise typer.Exit(code=1)
 
 
+_ALLOW_SENSITIVE_SAMPLING = typer.Option(
+    False, "--allow-sensitive",
+    help="Value-sample above-threshold classified columns anyway (explicit opt-out)",
+)
+_SAMPLING_THRESHOLD = typer.Option(
+    "confidential", "--sensitivity-threshold",
+    help="Classification level at/above which columns are excluded from sampling",
+)
+
+
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
     """A governed key-profiling sampler for ``kind`` (one of ``r2g.keys.KEY_PROBE_SOURCES``)."""
     from r2g.connectors.base import expand_env_vars
@@ -3576,6 +3586,8 @@ def source_suggest_keys(
     ),
     min_pk_score: float = typer.Option(0.3, "--min-pk-score", help="Withhold weaker key proposals"),
     min_fk_confidence: float = typer.Option(0.6, "--min-fk-confidence", help="Withhold weaker reference proposals"),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
 ) -> None:
     """Propose primary and foreign keys from data, as a DRAFT overlay for review.
 
@@ -3609,6 +3621,9 @@ def source_suggest_keys(
 
     from relational_schema_analyzer.key_profiling import draft_key_overlay
 
+    from r2g.classification import annotate_schema
+    from r2g.fk_inference import gated_sampler
+
     try:
         connector = create_source_connector(
             source.source_type,
@@ -3617,6 +3632,9 @@ def source_suggest_keys(
             source_params=source.source_params,
         )
         schema = connector.get_schema()
+        # Read from the source, not a snapshot, so the classifications come from the catalog.
+        classified = Schema.model_validate(schema.model_dump())
+        annotate_schema(classified, source.classifications or {})
         with _key_probe_sampler(
             kind,
             source.connection_string,
@@ -3626,10 +3644,18 @@ def source_suggest_keys(
             statement_timeout_s=timeout_s,
             query_tag=f"r2g-suggest-keys:{name}",
         ) as probe:
+            gated = gated_sampler(
+                probe, classified, allow_sensitive=allow_sensitive, threshold=sensitivity_threshold
+            )
+            if gated is not probe:
+                console.print(
+                    "[dim]Phase 9: classified columns are not read, so no key that needs one is "
+                    "proposed (use --allow-sensitive to include).[/dim]"
+                )
             draft = draft_key_overlay(
                 schema,
-                probe,
-                sampler=probe,
+                gated,
+                sampler=gated,
                 min_pk_score=min_pk_score,
                 min_fk_confidence=min_fk_confidence,
             )
@@ -3795,14 +3821,8 @@ def source_infer_fks(
         "--min-confidence",
         help="Drop candidates below this confidence (0..1)",
     ),
-    allow_sensitive: bool = typer.Option(
-        False, "--allow-sensitive",
-        help="Value-sample above-threshold classified columns anyway (explicit opt-out)",
-    ),
-    sensitivity_threshold: str = typer.Option(
-        "confidential", "--sensitivity-threshold",
-        help="Classification level at/above which columns are excluded from sampling",
-    ),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
     accept: bool = typer.Option(
         False,
         "--accept",
@@ -3824,6 +3844,7 @@ def source_infer_fks(
 
     from r2g.connectors.base import normalize_source_type
     from r2g.fk_inference import (
+        GatedSampler,
         InferenceOptions,
         closing_samplers,
         infer_foreign_keys,
@@ -3845,28 +3866,24 @@ def source_infer_fks(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+        sampler = source_value_sampler(
+            source, snap, sample_limit,
+            allow_sensitive=allow_sensitive, threshold=sensitivity_threshold,
+        )
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV sources (got "
                 f"'{normalize_source_type(source.source_type)}'); falling back to name-only inference.[/yellow]"
             )
 
-    # Phase-9 gate: wrap the sampler so classified columns are never probed.
-    # The overlap statistic never leaves the process, but reading a Restricted /
-    # PII column is a policy decision r2g already answers one way at load time.
-    if sampler is not None and not allow_sensitive:
-        from r2g.fk_inference import gated_sampler
-
-        gated = gated_sampler(
-            sampler, snap.schema_data, threshold=sensitivity_threshold
+    # Said when the Phase-9 gate in source_value_sampler applies: the overlap statistic
+    # never leaves the process, but reading a Restricted / PII column is a policy
+    # decision r2g already answers one way at load time.
+    if isinstance(sampler, GatedSampler):
+        console.print(
+            "[dim]Phase 9: classified columns excluded from value-overlap "
+            "sampling (use --allow-sensitive to include).[/dim]"
         )
-        if gated is not sampler:
-            console.print(
-                "[dim]Phase 9: classified columns excluded from value-overlap "
-                "sampling (use --allow-sensitive to include).[/dim]"
-            )
-        sampler = gated
 
     opts = InferenceOptions(min_confidence=min_confidence, sample_overlap=bool(sampler))
     with closing_samplers(sampler):
@@ -3954,6 +3971,8 @@ def shared_keys_infer(
     sample_limit: int = typer.Option(
         1_000, "--sample-limit", help="Distinct values pulled per side when sampling"
     ),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
     min_confidence: float = typer.Option(
         0.4, "--min-confidence", help="Drop candidates below this confidence (0..1)"
     ),
@@ -4008,13 +4027,16 @@ def shared_keys_infer(
 
     samplers = {}
     if sample:
-        from r2g.fk_inference import source_value_sampler
+        from r2g.fk_inference import GatedSampler, source_value_sampler
 
         for source_name in schemas:
             source = mgr.get_source(source_name)
             snap = mgr.get_latest_snapshot(source_name)
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+                sampler = source_value_sampler(
+                    source, snap, sample_limit,
+                    allow_sensitive=allow_sensitive, threshold=sensitivity_threshold,
+                )
             except EnvRefError:
                 raise
             except Exception as err:  # noqa: BLE001
@@ -4026,6 +4048,11 @@ def shared_keys_infer(
                     f"({source.source_type}); using name/type evidence only.[/yellow]"
                 )
             samplers[source_name] = sampler
+        if any(isinstance(s, GatedSampler) for s in samplers.values()):
+            console.print(
+                "[dim]Phase 9: classified columns excluded from sampling "
+                "(use --allow-sensitive to include).[/dim]"
+            )
 
     opts = SharedKeyOptions(
         min_confidence=min_confidence, sample_overlap=sample, sample_limit=sample_limit
@@ -4116,14 +4143,8 @@ def source_analyze_denorm(
             "'table.col'). Additional to the automatic Phase-9 gate below."
         ),
     ),
-    allow_sensitive: bool = typer.Option(
-        False, "--allow-sensitive",
-        help="Value-sample above-threshold classified columns anyway (explicit opt-out)",
-    ),
-    sensitivity_threshold: str = typer.Option(
-        "confidential", "--sensitivity-threshold",
-        help="Classification level at/above which columns are excluded from sampling",
-    ),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
     as_json: bool = typer.Option(False, "--json", help="Emit findings as JSON"),
 ) -> None:
     """Detect denormalization smells in a source's latest snapshot.
@@ -4155,7 +4176,10 @@ def source_analyze_denorm(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+        sampler = source_value_sampler(
+            source, snap, sample_limit,
+            allow_sensitive=allow_sensitive, threshold=sensitivity_threshold,
+        )
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV "

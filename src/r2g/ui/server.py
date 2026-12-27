@@ -1076,7 +1076,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                sampler = source_value_sampler(source, snap, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
@@ -1163,7 +1163,7 @@ def create_app(
                     )
                     continue
                 try:
-                    sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                    sampler = source_value_sampler(source, snap, req.sample_limit)
                 except EnvRefError:
                     raise
                 except Exception as err:  # noqa: BLE001
@@ -1222,7 +1222,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                sampler = source_value_sampler(source, snap, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
