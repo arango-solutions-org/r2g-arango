@@ -1145,11 +1145,13 @@ def transform_nodes(
             mapping = ConfigManager.load_config(config_path)
             # By source table when the mapping names the collection otherwise, so the
             # documents get the mapping's identity (#157) and renames, as in transform-all.
-            from r2g.config import UnreachableEdgeError, key_field_issues
+            from r2g.config import UnreachableEdgeError, engine_issues, key_field_issues
             from r2g.soft_delete import soft_delete_issues
 
-            # #157: an identity the table cannot be keyed by; P6.20: a flag it cannot read.
-            unapproved = key_field_issues(schema, mapping) + soft_delete_issues(schema, mapping)
+            # #157: an identity the table cannot be keyed by; P6.20: a flag it cannot read;
+            # P5c.1.4: an expression no load can run.
+            unapproved = (key_field_issues(schema, mapping) + soft_delete_issues(schema, mapping)
+                          + engine_issues(mapping))
             if unapproved:
                 raise UnreachableEdgeError("; ".join(unapproved))
             soft_deletes = SoftDeletes(mapping)

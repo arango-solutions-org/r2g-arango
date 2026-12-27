@@ -83,13 +83,13 @@ class NodeTransformer:
                     self._compiled_expressions.append((fx, None))
                     continue
                 if fx.engine != "aql":
-                    logger.warning(
-                        "field_expression_engine_unsupported",
-                        target=fx.target,
-                        engine=fx.engine,
+                    # Never the source value in its place: an expression that hashes a
+                    # column would load it in clear. Loads refuse the mapping before they
+                    # write (config.engine_issues); this is for a caller that did not check.
+                    raise ExpressionError(
+                        f"Collection '{collection_mapping.target_collection}': the expression "
+                        f"for '{fx.target}' is written for {fx.engine}, which r2g cannot run"
                     )
-                    self._compiled_expressions.append((fx, None))
-                    continue
                 try:
                     compiled = compile_expression(fx.expression)
                 except ExpressionError as err:

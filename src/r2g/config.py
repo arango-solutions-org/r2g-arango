@@ -237,6 +237,7 @@ def validate_config(
     refuses (:func:`unloaded_tables`).
     """
     issues: list[str] = unloaded_tables(config) if for_load else []
+    issues += engine_issues(config)
     col_names_by_table: dict[str, set[str]] = {
         name: {c.name for c in table.columns} for name, table in schema.tables.items()
     }
@@ -594,14 +595,27 @@ def unloaded_tables(config: MappingConfig) -> list[str]:
     ]
 
 
+def engine_issues(config: MappingConfig) -> list[str]:
+    """Every field expression in a language no load can run (PRD P5c.1.4).
+
+    Loading the source value instead is not an option: an expression that hashes a
+    column would then load it in clear."""
+    return [
+        f"Collection '{cm.target_collection}': the expression for '{fx.target}' is written "
+        f"for {fx.engine}, which r2g cannot run; write it for aql"
+        for cm in config.collections.values() for fx in cm.field_expressions
+        if fx.engine != "aql" and fx.expression.strip()
+    ]
+
+
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
     document, every selected identity a load could not honour (:func:`key_field_issues`)
     every soft-delete setting it could not honour (P6.20) and every insert-only setting
-    that disagrees for one table (P6.21), and every table it would leave out
-    (:func:`unloaded_tables`).
+    that disagrees for one table (P6.21), every table it would leave out
+    (:func:`unloaded_tables`) and every expression it cannot run (:func:`engine_issues`).
     Every load path calls this; ``validate_config`` reports the same with ``for_load``."""
-    problems = unreachable_edges(schema, config) + unloaded_tables(config)
+    problems = unreachable_edges(schema, config) + unloaded_tables(config) + engine_issues(config)
     if problems:
         raise UnreachableEdgeError("; ".join(problems))
 
