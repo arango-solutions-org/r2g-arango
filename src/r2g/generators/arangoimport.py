@@ -105,7 +105,14 @@ run_import() {
       not_emptied="${not_emptied%%"/$label/"*}/${not_emptied#*"/$label/"}"
       set -- "$@" --overwrite true ;;
   esac
-  local output created
+  # Each argument whole: a column name may hold the text " --overwrite true ".
+  local output created arg option="" overwrites=""
+  for arg in "$@"; do
+    if [ "$option" = "--overwrite" ]; then
+      if [ "$arg" = "true" ]; then overwrites=yes; else overwrites=""; fi
+    fi
+    option="$arg"
+  done
   if ! output="$("$@" 2>&1)"; then
     printf '%s\n' "$output" >&2
     echo "FAILED: $label (arangoimport returned non-zero)" >&2
@@ -119,10 +126,9 @@ run_import() {
     exit 1
   fi
   created="$(printf '%s\n' "$output" | sed -n 's|^created: *\([0-9][0-9]*\).*|\1|p' | tail -1)"
-  case " $* " in
-    *" --overwrite true "*)
-      [ "$errors" -gt 0 ] || [ "${created:-0}" -gt 0 ] || not_emptied="$not_emptied$label/" ;;
-  esac
+  if [ -n "$overwrites" ] && [ "$errors" -eq 0 ] && [ "${created:-0}" -eq 0 ]; then
+    not_emptied="$not_emptied$label/"
+  fi
   [ "$errors" -eq 0 ] && return 0
   # An edge whose foreign key is NULL reaches the server as the bare prefix
   # ("customers/") and is rejected; it has nothing to point to, so skipping it
@@ -208,9 +214,11 @@ run_arangox() {
     echo "FAILED: $label (no ok result from arangox; cannot confirm every row loaded)" >&2
     exit 1
   fi
-  case " $* " in
-    *" --overwrite "*) [ "$batches" -gt 0 ] || check_emptied "$label" ;;
-  esac
+  local arg overwrites=""
+  for arg in "$@"; do  # each argument whole: a column name may hold the text
+    if [ "$arg" = "--overwrite" ]; then overwrites=yes; fi
+  done
+  if [ -n "$overwrites" ] && [ "$batches" -eq 0 ]; then check_emptied "$label"; fi
   [ "$skipped" -eq 0 ] && return 0
   if [ "$policy" = "null-fk-ok" ]; then
     echo "NOTE: $label skipped $skipped edge(s) whose foreign key is NULL (nothing to link to)."
@@ -276,6 +284,12 @@ def _import_overwrites(overwrite: bool, collection: str, emptied: set[str]) -> b
     first = collection not in emptied
     emptied.add(collection)
     return overwrite and first
+
+
+#: The target in a script that reads it from the environment, with ``@`` doubled as
+#: :func:`_client_arg` does: ArangoDB's tools would read ``@NAME@`` in a user name as the
+#: value of that variable, and send it to the server.
+_CLIENT_TARGET = ('"${ARANGO_ENDPOINT//@/@@}"', '"${ARANGO_DB//@/@@}"', '"${ARANGO_USER//@/@@}"')
 
 
 def _client_arg(value: str) -> str:
@@ -420,7 +434,7 @@ def _build_jsonl_import_command(
     # The ARANGO_PASSWORD export at the top of the script supplies it in both
     # credential modes.
     server_values = (
-        ('"$ARANGO_ENDPOINT"', '"$ARANGO_DB"', '"$ARANGO_USER"', PASSWORD_ENV_REF)
+        (*_CLIENT_TARGET, PASSWORD_ENV_REF)
         if environment_credentials
         else (
             *(_client_arg(value) for value in (endpoint, database, username)),
@@ -653,9 +667,9 @@ def _build_graph_creation_arangosh(
         "echo " + shlex.quote(f"Creating named graph {graph_name}..."),
         (
             "arangosh"
-            ' --server.endpoint "$ARANGO_ENDPOINT"'
-            ' --server.database "$ARANGO_DB"'
-            ' --server.username "$ARANGO_USER"'
+            f" --server.endpoint {_CLIENT_TARGET[0]}"
+            f" --server.database {_CLIENT_TARGET[1]}"
+            f" --server.username {_CLIENT_TARGET[2]}"
             f" --server.password {PASSWORD_ENV_REF}"
             f" --javascript.execute-string {_client_arg(js_code)}"
         ),
@@ -1421,9 +1435,9 @@ class CsvImportGenerator:
 
     def _server_flags_for_script(self) -> list[str]:
         return [
-            "--server.endpoint", '"$ARANGO_ENDPOINT"',
-            "--server.database", '"$ARANGO_DB"',
-            "--server.username", '"$ARANGO_USER"',
+            "--server.endpoint", _CLIENT_TARGET[0],
+            "--server.database", _CLIENT_TARGET[1],
+            "--server.username", _CLIENT_TARGET[2],
             "--server.password", PASSWORD_ENV_REF,
         ]
 

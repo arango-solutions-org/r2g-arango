@@ -11,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from r2g.config import ConfigManager
-from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
+from r2g.generators.arangoimport import IMPORT_GUARD, ArangoImportGenerator, CsvImportGenerator
 from r2g.main import app
 from r2g.types import CollectionMapping, Column, EdgeDefinition, MappingConfig, Schema, Table
 
@@ -116,3 +116,40 @@ def test_a_script_told_to_hold_the_password_is_its_owners_only(hostile, tmp_path
     ArangoImportGenerator(config, database="g", password="s3cret-Pw").generate_script(
         str(out), secret_safe=False)
     assert "s3cret-Pw" in out.read_text() and stat.S_IMODE(out.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("kind", ["csv", "jsonl"])
+def test_the_target_is_not_replaced_from_the_environment_either(hostile, kind):
+    """The endpoint, database and user reach the tools with ``@`` escaped, so a user name
+    written as ``@NAME@`` is a user name and not that variable's value."""
+    script = _script(kind, hostile).render_script(graph_name="g").replace("\\\n", " ")
+    for option in ("endpoint", "database", "username"):
+        found = re.findall(rf"--server\.{option} +(\S+)", script)
+        assert len(found) == 4  # three imports and the graph
+        for said in found:
+            assert re.fullmatch(r'"\$\{ARANGO_[A-Z]+//@/@@\}"', said), said
+    done = subprocess.run(["bash", "-c", 'printf %s "${ARANGO_USER//@/@@}"'],
+                          env={"ARANGO_USER": "@HOME@"}, capture_output=True, text=True, check=True)
+    assert _client_reads(done.stdout, {"HOME": "secret"}) == "@HOME@"
+
+
+@pytest.mark.parametrize("flag, column, second_run_empties", [
+    ("false", "x --overwrite true y", False),
+    ("false", "plain", False),
+    ("true", "plain", True),
+])
+def test_a_column_name_cannot_make_an_append_empty_the_collection(
+    tmp_path, flag, column, second_run_empties
+):
+    """The wrapper looks for ``--overwrite true`` among the arguments, each one whole."""
+    fake = tmp_path / "arangoimport"
+    fake.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$SEEN"\n'
+                    'echo "created: 0"\necho "warnings/errors: 0"\n')
+    fake.chmod(0o755)
+    one = f"run_import c strict arangoimport --translate {shlex.quote(column)}=z --overwrite {flag}"
+    two = "run_import c strict arangoimport --overwrite false"
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "SEEN": str(tmp_path / "seen")}
+    subprocess.run(["bash", "-c", f"set -euo pipefail\n{IMPORT_GUARD}\n{one}\n{two}\n"],
+                   env=env, check=True, capture_output=True)
+    second = (tmp_path / "seen").read_text().splitlines()[1]
+    assert second.endswith("--overwrite true") is second_run_empties, second
