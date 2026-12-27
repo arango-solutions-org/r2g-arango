@@ -65,7 +65,7 @@ from relational_schema_analyzer.overlay import OVERLAY_CONSTRAINT_PREFIX as OVER
 from r2g.env_refs import EnvRefError, expand_env_vars
 from r2g.log import get_logger
 from r2g.naming import edge_collection_name as _edge_name
-from r2g.types import EdgeDefinition, ForeignKey, Schema
+from r2g.types import Classification, EdgeDefinition, ForeignKey, Schema
 
 
 def _masked(sampler: Any, err: BaseException) -> str:
@@ -289,12 +289,20 @@ def gated_sampler(
     *,
     allow_sensitive: bool = False,
     threshold: str = "confidential",
+    classifications: Optional[dict[str, dict[str, Classification]]] = None,
 ) -> Any:
-    """Wrap ``sampler`` with the Phase-9 gate unless explicitly allowed."""
+    """Wrap ``sampler`` with the Phase-9 gate unless explicitly allowed.
+
+    ``classifications`` are the source's own, where they may be newer than ``schema``'s; a
+    column is taken at the higher of the two.
+    """
     if sampler is None or allow_sensitive or schema is None:
         return sampler
-    from r2g.classification import sensitive_columns
+    from r2g.classification import annotate_schema, sensitive_columns
 
+    if classifications:
+        schema = schema.model_copy(deep=True)
+        annotate_schema(schema, classifications, keep_higher=True)
     excluded = sensitive_columns(schema, threshold=threshold)
     if not excluded:
         return sampler
@@ -525,8 +533,8 @@ def source_value_sampler(
 ):
     """:func:`create_value_sampler` for a catalog source (its type, connection and params).
 
-    ``snapshot`` gives the namespace whose tables the probes read, and the columns' own
-    classifications: the sampler never reads one at or above ``threshold`` unless
+    ``snapshot`` gives the namespace whose tables the probes read, and with the source the
+    columns' classifications: the sampler never reads one at or above ``threshold`` unless
     ``allow_sensitive``. The gate is here, so no caller can leave it out.
     """
     try:
@@ -538,7 +546,8 @@ def source_value_sampler(
             limit=limit,
         )
         return gated_sampler(
-            sampler, snapshot.schema_data, allow_sensitive=allow_sensitive, threshold=threshold
+            sampler, snapshot.schema_data, allow_sensitive=allow_sensitive, threshold=threshold,
+            classifications=getattr(source, "classifications", None),
         )
     except EnvRefError:  # names a variable, never a value
         raise

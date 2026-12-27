@@ -732,11 +732,21 @@ class CatalogManager:
         return latest
 
     def get_project_snapshot(self, project: Project) -> SchemaSnapshot | None:
-        """The snapshot a project is pinned to (P6.12): what every path reads for it.
+        """The snapshot a project is pinned to (P6.12): what every path reads for it, with
+        any higher classification its source has been given since it was taken.
         ``None`` when it is unpinned, or its snapshot is gone or another source's."""
         snap = self.get_snapshot(project.schema_snapshot_id) if project.schema_snapshot_id \
             else None
-        return snap if snap is not None and snap.source_name == project.source_name else None
+        if snap is None or snap.source_name != project.source_name:
+            return None
+        source = self.get_source(project.source_name)
+        if source is not None and source.classifications:
+            # A re-sync writes to the newest snapshot only. A column classified since this
+            # one was taken is classified all the same, so the gates see it.
+            from r2g.classification import annotate_schema
+
+            annotate_schema(snap.schema_data, source.classifications, keep_higher=True)
+        return snap
 
     def get_snapshot(self, snapshot_id: str) -> SchemaSnapshot | None:
         """Return one exact snapshot by ID."""
