@@ -7,6 +7,66 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The sensitivity gate could load a classified column it had not reported (PRD P9.5).** Where a field
+  expression and a plain column gave the same property, the gate removed the expression and the plain
+  column loaded in its place, whatever its classification. Both are left out now. Where two mappings
+  load one table into the same collection, it could also remove the mask in one because of a field in
+  the other. If your mapping has either, load that table again.
+- **Text that only read like a mask counted as one**, so a sensitive column could load in clear.
+- **A classification was lost when its letter case differed from the column's (PRD P9.2)**, and a
+  re-synced one did not reach a project pinned to an older snapshot. The gates and the samplers then
+  took the column for a public one, the Studio's load and AI suggestions included. Names now match in
+  any case, one that matches no column is logged, and the higher of the snapshot's and the source's
+  level counts. If you classified columns after you created a project, look at its entitlement report
+  and load it again.
+- **Breaking: a field expression for `ksql` or `python` is refused (PRD P5c.1.4).** r2g cannot run
+  either, and loaded the source column unchanged instead, so a column hashed that way was loaded in
+  clear. `validate-config` and every load now name the field. Write the expression for `aql`.
+- **A CSV file that could not be read put its rows in the error.** After an unclosed quote that was the
+  rest of the file, in logs, the load history and the API. The error now gives the column's number.
+- **`R2G_API_TOKEN` did not cover every Studio route.** Behind a root path or a mount, no route asked
+  for it. Elsewhere, any path ending in `/stream` was let through, so a source or project named
+  `stream` could be read, changed or deleted without the token.
+- **A load package could show one thing and run another (PRD P6.14).** Its checksums said only that the
+  files were the ones listed. `r2g bundle` now writes the whole package again from the mapping, snapshot
+  and ontology in it, and refuses one that does not come out the same, byte for byte.
+  `preflight.json` and `bundle inspect` say what becomes of every sensitive column: left out, masked,
+  loaded, or used in a key. **To upgrade:** a package opens only in the r2g version that built it,
+  `bundle inspect` and `bundle approve` included. Build packages again after upgrading, and review them
+  again.
+- **A row without a key was printed whole.** The error named every value in the row, including columns
+  left out as sensitive, in logs, the load history and the API. It now names the key column only.
+- **More row values are kept out of logs and the API.** The Studio's load-errors route repeated the
+  document ArangoDB rejected. Logs held values that did not fit their column's type, change messages
+  that could not be read, what a failed AQL expression was given, and the change-capture keys of tables
+  without a primary key, which are whole rows: those are now logged as a digest, and ArangoDB's errors
+  about them as a number. Dead-letter files are readable by their owner only.
+- **A table or column named `@NAME@` was replaced from the environment in generated import scripts.**
+  `arangoimport` and `arangosh` do this to every option, so `@ARANGO_PASSWORD@` in a source's names
+  put the password into a collection or field name. The target's user and database are escaped too.
+  Generate your scripts again.
+- **Breaking: `generate-import` and `generate-csv-import` no longer write the password into the
+  script**, which anyone on the machine could read. The script takes `ARANGO_PASSWORD` when it runs
+  and stops if it is needed and not set. Delete old scripts that hold a password, or change it. In
+  Python, `generate_script` and `generate_csv_script` write it only with `secret_safe=False`.
+- **The mapping visualizer ran markup in names.** A table, column or collection name could add a script
+  to the page. Names are now shown as text.
+- **The mapping visualizer's YAML export lost settings**, field expressions among them, so a masked
+  column was no longer masked in the exported mapping. It now holds the whole mapping with your edits,
+  and quotes names that would otherwise change it. Check a mapping you exported and use.
+- **Classified columns were value-sampled on some paths (PRD Phase 9).** The Studio's foreign-key and
+  denormalization checks, `shared-keys infer` and `source suggest-keys` read columns that
+  `source infer-fks` skips. All of them now skip columns classified `confidential` or above.
+  `shared-keys infer` and `source suggest-keys` gain `--allow-sensitive` and `--sensitivity-threshold`;
+  the Studio has no override.
+- **The MCP server over SSE could be reached by a web page when it had no token**, with mcp 1.20 to
+  1.22: they did not check which host name a request was addressed to. The `mcp` extra now needs 1.23
+  or later, and r2g sets the check itself.
+- **`bundle inspect` could show a target as another one**, where a name held an invisible character or a
+  letter that looks like another. It quotes each part and spells such letters out.
+
 ### Changed
 
 - **`--plugin wal2json` needs wal2json 2.0 or later (PRD P3.1).** `cdc-start` now reads its format 2.
@@ -15,6 +75,12 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted transactions.
 
 ### Fixed
+
+- **A generated append script could empty a collection** if a column's name held the text
+  ` --overwrite true `.
+- **`r2g mcp --transport sse --host 0.0.0.0` refused clients that used the machine's name or address**
+  with HTTP 421. With a token, which such a server always has, it now answers to any name.
+- **A classified column kept every column of the same name from being sampled**, in other tables too.
 
 - **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
   0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both

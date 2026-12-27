@@ -512,6 +512,7 @@ r2g generate-import \
 ```
 
 This produces an executable `import.sh` (documents first, then edges) and an arangosh graph creation script.
+Neither generator writes the password into its script: set `ARANGO_PASSWORD` where you run it.
 
 ### 4b. Optional: the arangox loader
 
@@ -747,6 +748,15 @@ A field at or above the threshold (`confidential` by default) that no mask cover
 | `cdc-start`, `kafka-start` | Copied, unless you pass `--govern` |
 | `stream`, `selective-reload`, `transform-*`, the generated import scripts, the MCP server's `start_load` | **Copied.** Exclude or mask the field in the mapping |
 
+#### Which columns are sampled
+
+`source infer-fks --sample`, `source analyze-denorm --sample`, `shared-keys infer --sample` and
+`source suggest-keys` read values from the source to score what they propose. They skip every column
+classified `confidential` or above; `--sensitivity-threshold` moves the line and `--allow-sensitive`
+reads them all. The Studio's versions always skip them. `ontology suggest --sample` skips only
+`restricted` columns. A column's classification is the higher of the one in the snapshot and the one
+last synced from the catalog, whatever the case of its name.
+
 ### `r2g target` — ArangoDB targets
 
 | Command | Description |
@@ -771,7 +781,7 @@ Build a project's load as a ZIP that someone else can inspect, approve and run. 
 | Command | Description |
 |---|---|
 | `bundle create` | Build a project's load package; connects to nothing (`--output`) |
-| `bundle inspect` | Check a package's files and show what it would do |
+| `bundle inspect` | Check a package's files, and that its queries, import commands and reports are the ones its mapping gives; show what it would do. Needs the r2g version that built it |
 | `bundle approve` | Record an approval of exactly this package (`--approver`, `--output`) |
 | `bundle extract` | Read the approved package's rows from Snowflake (`--approval`, `--runtime`; connection string in `R2G_BUNDLE_SOURCE`) |
 | `bundle load` | Load the extracted rows into the approved target (`--approval`, `--runtime`; password in `ARANGO_PASSWORD`) |
@@ -780,7 +790,7 @@ Build a project's load as a ZIP that someone else can inspect, approve and run. 
 
 | Command | Description |
 |---|---|
-| `shared-keys infer` | Propose keys shared by two or more catalog sources (`--source`, `--sample`, `--min-confidence`) |
+| `shared-keys infer` | Propose keys shared by two or more catalog sources (`--source`, `--sample`, `--min-confidence`; [classified columns](#which-columns-are-sampled) are not sampled) |
 | `forge generate` | Generate a schema and synthetic data from an ontology, for PostgreSQL, Snowflake, ClickHouse or ArangoDB (`--ontology`, `--dialect`, `--seed`, `--rows-per-entity`, `--bulk`) |
 
 ### `r2g catalog` — external data catalog discovery (Phase 8a)
@@ -1244,7 +1254,7 @@ environment variables (see [.env.example](https://github.com/arango-solutions-or
 
 | Variable | Effect |
 |---|---|
-| `R2G_ALLOWED_HOSTS` | Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
+| `R2G_ALLOWED_HOSTS` | Studio only. Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
 | `R2G_API_TOKEN` | Require `Authorization: Bearer <token>` on the UI API and the MCP SSE transport. A token is auto-generated and printed when binding to a non-loopback address. |
 | `R2G_CORS_ORIGINS` | Comma-separated allow-list of CORS origins for the UI (default: same-origin only). |
 | `R2G_CATALOG_DIR` | Directory holding the catalog (`catalog.json`), its `secret.key` and the dead-letter queue (default: `~/.r2g`). |
@@ -1302,7 +1312,8 @@ endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`), written the sam
 endpoint, add a target with its own password.
 
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
-token; only the network-exposed SSE transport is gated.
+token. Over SSE, a server without a token answers only requests addressed to `localhost`, `127.0.0.1`
+or `[::1]`; one with a token answers to any name, and every request must carry the token.
 
 ## License
 
