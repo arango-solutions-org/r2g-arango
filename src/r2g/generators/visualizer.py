@@ -934,12 +934,14 @@ function toYaml(value, indent) {
 function exportYaml() {
   const out = JSON.parse(JSON.stringify(savedMapping));
   for (const [key, c] of Object.entries(editState.collections)) {
-    const saved = out.collections[key];
-    out.edges.forEach(e => {  // an end that names this collection follows its new name
+    const saved = out.collections[key], before = savedMapping.collections[key];
+    // An end that names this collection follows its new name. Compared as it was saved:
+    // two collections may have taken each other's names.
+    savedMapping.edges.forEach((e, i) => {
       for (const end of ["from", "to"]) {
-        if (e[end + "_collection"] === saved.source_table
-            && e[end + "_target_collection"] === savedMapping.collections[key].target_collection)
-          e[end + "_target_collection"] = c.targetCollection;
+        if (e[end + "_collection"] === before.source_table
+            && e[end + "_target_collection"] === before.target_collection)
+          out.edges[i][end + "_target_collection"] = c.targetCollection;
       }
     });
     saved.target_collection = c.targetCollection;

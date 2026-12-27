@@ -476,3 +476,21 @@ def test_an_exported_mapping_has_the_pages_edits_and_no_other(tmp_path):
     config.edges[0].from_target_collection = "yes: no"
     config.edges[1].edge_collection = "renamed"
     assert found.model_dump() == config.model_dump()
+
+
+@pytest.mark.parametrize("names, expected", [
+    ({"a": "B", "b": "A"}, ("B", "A")),  # swapped
+    ({"a": "B", "b": "C"}, ("B", "C")),  # one takes the name another gives up
+    ({"b": "C", "a": "B"}, ("B", "C")),
+])
+def test_an_edge_follows_its_own_collections_new_name(tmp_path, names, expected):
+    schema = Schema(tables={"t": Table(name="t", primary_key=["id"], columns=[
+        Column(name="id", data_type="text")])})
+    config = MappingConfig(
+        collections={k: CollectionMapping(source_table="t", target_collection=k.upper()) for k in "ab"},
+        edges=[EdgeDefinition(edge_collection="e", from_collection="t", to_collection="t",
+                              from_fields=["id"], to_fields=["id"],
+                              from_target_collection="A", to_target_collection="B")])
+    edit = "".join(f'editState.collections["{k}"].targetCollection = "{v}";' for k, v in names.items())
+    [edge] = _exported(config, schema, tmp_path, edit).edges
+    assert (edge.from_target_collection, edge.to_target_collection) == expected
