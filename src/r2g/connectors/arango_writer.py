@@ -7,7 +7,7 @@ without writing intermediate files to disk.
 from __future__ import annotations
 
 import time
-from typing import Any, Sequence, cast
+from typing import Any, Mapping, Sequence, cast
 
 from arango import ArangoClient
 from arango.cursor import Cursor
@@ -270,6 +270,25 @@ class ArangoWriter:
             collection_name,
         )
         return cast("dict[str, Any]", rows[0]) if rows else None
+
+    def edge_keys_from(
+        self,
+        collection_name: str,
+        from_ref: str,
+        *,
+        keep: Sequence[str] = (),
+        match: Mapping[str, str] | None = None,
+    ) -> list[str]:
+        """The keys of the edges whose ``_from`` is *from_ref* and whose fields equal
+        *match*, except those in *keep*. The edge index answers it."""
+        return cast("list[str]", self._aql_with_retry(
+            "FOR e IN @@c FILTER e._from == @from AND e._key NOT IN @keep "
+            "FILTER MATCHES(e, @match) RETURN e._key",
+            {"@c": collection_name, "from": from_ref, "keep": list(keep),
+             "match": dict(match or {})},
+            "edge_keys_from",
+            collection_name,
+        ))
 
     def delete_document(
         self,

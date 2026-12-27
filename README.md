@@ -928,16 +928,26 @@ A conflict summary table is printed at the end of each CDC session showing count
 
 Limits of `last_write_wins`:
 
-- A deleted document leaves no position behind, so an INSERT or UPDATE that arrives late creates it again.
+- A deleted document leaves no position behind, so an INSERT or UPDATE that arrives late creates it again. A late change to a row whose document is still there does not bring back an edge that a newer change removed.
 - A document that a bulk load wrote has no position, so it accepts the next change.
 - A change without a position (a Kafka message with no `lsn`) is applied, and r2g logs `cdc_change_without_position` once.
 - Positions compare only within one PostgreSQL cluster. After you move the source to a new cluster, reload the tables: its positions can start lower, and its changes would be skipped as old.
 
-For UPDATE/DELETE events, set `REPLICA IDENTITY FULL` on source tables to capture old row values. A table without a primary key needs it for deletes: its documents are keyed by every column, so a DELETE without the full old row deletes nothing. For the same reason an UPDATE to a row of such a table changes its key: change capture writes a new document and the old one stays (known limitation):
+An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept.
+
+Set `REPLICA IDENTITY FULL` on source tables, so that PostgreSQL sends the old row with each UPDATE and DELETE:
 
 ```sql
 ALTER TABLE users REPLICA IDENTITY FULL;
 ```
+
+Without it, PostgreSQL sends at most the old primary key, and r2g does not know the old foreign key:
+
+- r2g then deletes the document's other edges in that edge collection, including any that something other than r2g added. This takes one more query per foreign key for each UPDATE.
+- Where two tables write edges from one document collection into one edge collection, r2g cannot tell whose the other edges are. It keeps them and logs `cdc_old_edges_kept` once.
+- PostgreSQL sends no old key for a table without a primary key, or whose primary key is `DEFERRABLE`. When the key of such a row changes, the old document stays. A table without a primary key is keyed by every column, so any UPDATE changes its key, and a DELETE deletes nothing.
+
+Identical rows of a table without a primary key share one document, so an UPDATE or DELETE of one of them removes it for all.
 
 Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result.
 

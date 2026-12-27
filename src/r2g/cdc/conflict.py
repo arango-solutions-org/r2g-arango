@@ -192,10 +192,14 @@ class ConflictResolver:
         document: dict[str, Any],
         lsn: str | None = None,
         keep_fields: Sequence[str] = (),
+        may_be_new: bool = False,
     ) -> bool:
         """Attempt a REPLACE, resolving missing documents per policy.
 
         *keep_fields* keep the stored document's values: the source did not send them.
+        With *may_be_new* a missing document is what the change expects, such as the edge
+        for a foreign key that just changed: it is inserted under every policy, and is not
+        a conflict.
         """
         if self.policy == ConflictPolicy.LAST_WRITE_WINS:
             if self._skip_stale(writer, collection, document.get("_key"), lsn):
@@ -210,6 +214,9 @@ class ConflictResolver:
         except Exception as exc:
             if not self._is_not_found_error(exc):
                 raise
+            if may_be_new:
+                writer.insert_document(collection, document)
+                return True
 
             conflict = ConflictEvent(
                 conflict_type=ConflictType.REPLACE_MISSING,
@@ -219,8 +226,6 @@ class ConflictResolver:
                 details=str(exc),
             )
 
-            # Missing is the normal state of a document whose key just changed, and of an
-            # edge whose foreign key was NULL, so last_write_wins writes it too.
             if self.policy in (ConflictPolicy.SOURCE_WINS, ConflictPolicy.LAST_WRITE_WINS):
                 writer.insert_document(collection, document)
                 if keep_fields:

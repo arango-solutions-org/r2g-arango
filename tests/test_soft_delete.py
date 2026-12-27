@@ -207,13 +207,13 @@ class TestChangeCapture:
         assert len(edges) == 2 and len(set(edges)) == 2  # the old edge and the new
         assert [d.key for d in deltas if not d.is_edge] == ["5"]  # once, not twice
 
-    def test_a_partial_old_row_is_not_used_to_address(self):
-        """PostgreSQL without REPLICA IDENTITY FULL sends only the key."""
+    def test_a_partial_old_row_does_not_say_which_edges_it_had(self):
+        """PostgreSQL without REPLICA IDENTITY FULL sends only the key, so all are deleted."""
         t = DeltaTransformer(_schema(), _config())
         deltas = t.transform(_event(ChangeOperation.UPDATE, "CASES",
                                     {"ID": 5, "ACCOUNT_ID": 2, "IS_DELETED": True}, {"ID": 5}))
         assert _ops(deltas)[0] == ("delete", "Case", "5")
-        assert len(deltas) == 2
+        assert [d.from_ref for d in deltas if d.from_ref] == ["Case/5"]
 
     def test_keep_writes_the_document_with_its_flag(self):
         t = DeltaTransformer(_schema(), _config("keep"))

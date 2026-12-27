@@ -76,6 +76,8 @@ class ArangoOperation(str, Enum):
     INSERT = "INSERT"
     REPLACE = "REPLACE"
     DELETE = "DELETE"
+    DELETE_EDGES_FROM = "DELETE_EDGES_FROM"
+    """Delete the edges leaving one document, except those named."""
 
 
 class ArangoDelta(BaseModel):
@@ -84,6 +86,14 @@ class ArangoDelta(BaseModel):
     Produced by the DeltaTransformer from a ChangeEvent. ``keep_fields`` are the fields of
     a REPLACE that ``document`` lacks because the source did not send what they are made
     from; the write keeps the stored document's values for them.
+
+    An UPDATE that changes a key moves its row to another document: ``moved_from`` is the
+    key it had, and ``vacated`` marks the DELETE of that document or of an edge the old row
+    had. ``may_be_new`` says a REPLACE may find nothing to replace, which is then no conflict.
+
+    A DELETE_EDGES_FROM is what an update does when the source did not send the old foreign
+    key. It deletes the edges whose ``_from`` is ``from_ref`` and whose fields equal
+    ``match``, except ``keep_keys``.
     """
 
     operation: ArangoOperation
@@ -92,6 +102,12 @@ class ArangoDelta(BaseModel):
     document: Dict[str, Any] = Field(default_factory=dict)
     key: Optional[str] = None
     keep_fields: List[str] = Field(default_factory=list)
+    may_be_new: bool = False
+    moved_from: Optional[str] = None
+    vacated: bool = False
+    from_ref: Optional[str] = None
+    keep_keys: List[str] = Field(default_factory=list)
+    match: Dict[str, str] = Field(default_factory=dict)
 
     @property
     def effective_key(self) -> str:

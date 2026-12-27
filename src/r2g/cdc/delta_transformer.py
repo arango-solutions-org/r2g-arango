@@ -7,7 +7,7 @@ change events.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,7 +63,12 @@ class DeltaTransformer:
 
     On DELETE the transformer emits delete operations for the document in
     each collection and any edges that originated from the deleted row.
-    On UPDATE edges are replaced to reflect new FK values.
+    On UPDATE the document and edges are written for the new row, and what the old row
+    had and the new one does not is deleted: the edge of a foreign key that changed or
+    became NULL, and the document and edges of a key that changed. The old row says what
+    that is where the source sends it. PostgreSQL does not send an old foreign key without
+    ``REPLICA IDENTITY FULL``, so the document's other edges are then deleted instead
+    (``DELETE_EDGES_FROM``).
 
     A row the mapping soft-deletes (P6.20: its table's flag column is true and the
     mapping's action is ``delete``) is carried as a DELETE whatever the operation, so
@@ -101,6 +106,7 @@ class DeltaTransformer:
 
         self.insert_only: frozenset[str] = insert_only_tables(config)
         self._warned_mixed: set[tuple[str, str]] = set()
+        self._warned_shared: set[tuple[str, str]] = set()
         self._edges_by_source: dict[str, list[EdgeDefinition]] = {}
         for edge in config.edges:
             self._edges_by_source.setdefault(edge.from_collection, []).append(edge)
@@ -260,13 +266,21 @@ class DeltaTransformer:
             self._emit_deletes(deltas, table_name, cms, event.old_row or {})
         elif self.soft_deletes.drops(table_name, event.new_row):
             # Deleted at the source (P6.20). Addressed by the new row, which is whole,
-            # and by the old row too when the source sent it whole, so an update that
-            # set the flag and changed the key or a foreign key leaves nothing behind.
-            for row in self._whole_rows(table_name, event):
-                self._emit_deletes(deltas, table_name, cms, row)
+            # and by the old row too, so an update that set the flag and changed the key
+            # or a foreign key leaves nothing behind.
+            self._emit_deletes(deltas, table_name, cms, event.new_row or {})
+            if event.is_update:
+                old = event.old_row or {}
+                if not self._is_whole(table_name, old):
+                    self._emit_other_edge_deletes(deltas, table_name, event.new_row or {})
+                try:
+                    self._emit_deletes(deltas, table_name, cms, old)
+                except UnkeyableRowError:  # it does not say which document it had
+                    pass
             return _distinct(deltas)
         else:
             row = event.new_row or {}
+            removals: list[ArangoDelta] = []
             for cm in cms:
                 node_xform = self._build_node_transformer(table_name, cm)
                 if node_xform is None:
@@ -274,16 +288,41 @@ class DeltaTransformer:
                 self._require_key_columns(table_name, cm, event.unsent_columns)
                 doc = node_xform.transform_row(row)  # UnkeyableRowError: a NULL identity
                 keep = self._keep_unsent(table_name, node_xform, event.unsent_columns)
+                key = doc.get("_key")
+                was = self._key_before(table_name, event, cm)
+                moved_from = was if was != key else None
                 deltas.append(ArangoDelta(
                     operation=arango_op,
                     collection=self._node_collection(cm),
                     document={k: v for k, v in doc.items() if k not in keep},
-                    key=doc.get("_key"),
+                    key=key,
                     keep_fields=sorted(keep),
+                    may_be_new=moved_from is not None,
+                    moved_from=moved_from,
                 ))
-            self._emit_edge_upserts(deltas, table_name, row, arango_op)
+                if moved_from is not None:
+                    removals.append(ArangoDelta(
+                        operation=ArangoOperation.DELETE,
+                        collection=self._node_collection(cm),
+                        key=moved_from,
+                        vacated=True,
+                    ))
+            self._emit_edge_upserts(deltas, removals, table_name, event, arango_op)
+            # Removed last, so that a crash leaves too much rather than too little.
+            written = {(d.collection, d.effective_key) for d in deltas}
+            deltas += [d for d in _distinct(removals)
+                       if (d.collection, d.effective_key) not in written]
 
         return deltas
+
+    def _key_before(self, table_name: str, event: ChangeEvent, cm: CollectionMapping) -> str | None:
+        """The key an UPDATE's document had, where the old row says."""
+        if not event.is_update or not event.old_row:
+            return None
+        try:
+            return self._document_key_from_row(table_name, event.old_row, cm)
+        except UnkeyableRowError:  # a NULL identity, which has no document, or none sent
+            return None
 
     def _require_key_columns(
         self, table_name: str, cm: CollectionMapping, unsent: Sequence[str],
@@ -315,14 +354,10 @@ class DeltaTransformer:
                 )
         return keep
 
-    def _whole_rows(self, table_name: str, event: ChangeEvent) -> list[dict[str, Any]]:
-        """The event's new row, then its old row if that carries every column."""
-        rows = [event.new_row or {}]
+    def _is_whole(self, table_name: str, row: dict[str, Any]) -> bool:
+        """Whether *row* carries every column."""
         table_def = self.schema.tables.get(table_name)
-        old = event.old_row
-        if old and table_def is not None and all(c.name in old for c in table_def.columns):
-            rows.append(old)
-        return rows
+        return table_def is not None and all(c.name in row for c in table_def.columns)
 
     def _emit_deletes(
         self,
@@ -342,56 +377,166 @@ class DeltaTransformer:
                 ))
         self._emit_edge_deletes(deltas, table_name, row)
 
+    def _edge_transformers(self, table_name: str) -> Iterator[tuple[EdgeDefinition, EdgeTransformer]]:
+        for edge_def in self._edges_by_source.get(table_name, []):
+            edge_xform = self._build_edge_transformer(table_name, edge_def)
+            if edge_xform is not None:
+                yield edge_def, edge_xform
+
     def _emit_edge_upserts(
         self,
         deltas: list[ArangoDelta],
+        removals: list[ArangoDelta],
         table_name: str,
-        row: dict[str, Any],
+        event: ChangeEvent,
         op: ArangoOperation,
     ) -> None:
-        edge_defs = self._edges_by_source.get(table_name, [])
-        for edge_def in edge_defs:
-            edge_xform = self._build_edge_transformer(table_name, edge_def)
-            if edge_xform is None:
-                continue
+        """Add the new row's edges to *deltas*, and the deletes of the edges an UPDATE's
+        old row had to *removals*."""
+        row, old = event.new_row or {}, event.old_row or {}
+        written: dict[str, list[str]] = {}
+        #: Per collection and document, a relationship whose old edge is not known.
+        unknown: dict[tuple[str, str], EdgeDefinition] = {}
+        unsent: set[str] = set()
+        for edge_def, edge_xform in self._edge_transformers(table_name):
+            collection = self._edge_collection(edge_def)
             edge_doc = edge_xform.transform_row(row)
+            key = edge_doc["_key"] if edge_doc is not None else None
+            if key is not None:
+                written.setdefault(collection, []).append(key)
+            before = key
+            if event.is_update:
+                identity = set(self._identity_columns(edge_xform))
+                targets = set(edge_def.from_fields)
+                if identity | targets <= old.keys():
+                    old_doc = edge_xform.transform_row(old)
+                    before = old_doc["_key"] if old_doc is not None else None
+                    if before is not None and before != key:
+                        removals.append(ArangoDelta(
+                            operation=ArangoOperation.DELETE, collection=collection,
+                            is_edge=True, key=before, vacated=True,
+                        ))
+                elif identity <= old.keys() and (
+                        was := _ref(edge_xform, old)) != _ref(edge_xform, row):
+                    before = None
+                    if was is not None:
+                        self._append_other_edges(removals, edge_def, was)
+                elif not targets <= identity:  # else both ends are the key, which is the same
+                    before = None
+                    now = _ref(edge_xform, row)
+                    if targets & set(event.unsent_columns):
+                        unsent.add(collection)  # the edge it still has is not known either
+                    elif now is not None:
+                        unknown.setdefault((collection, now), edge_def)
             if edge_doc is not None:
-                edge_op = ArangoOperation.REPLACE if op == ArangoOperation.REPLACE else ArangoOperation.INSERT
                 deltas.append(ArangoDelta(
-                    operation=edge_op,
-                    collection=self._edge_collection(edge_def),
+                    operation=ArangoOperation.REPLACE if op == ArangoOperation.REPLACE
+                    else ArangoOperation.INSERT,
+                    collection=collection,
                     is_edge=True,
                     document=edge_doc,
-                    key=edge_doc.get("_key"),
+                    key=key,
+                    may_be_new=before != key,
                 ))
+        for (collection, now), edge_def in unknown.items():
+            if collection not in unsent:
+                self._append_other_edges(removals, edge_def, now, written.get(collection, []))
+
+    def _identity_columns(self, edge_xform: EdgeTransformer) -> list[str]:
+        """The columns the edge's source document is keyed by."""
+        return row_key_columns(edge_xform.source_table, key_fields=edge_xform.source_key_fields)
 
     def _emit_edge_deletes(
         self,
         deltas: list[ArangoDelta],
         table_name: str,
-        old_row: dict[str, Any],
+        row: dict[str, Any],
     ) -> None:
-        edge_defs = self._edges_by_source.get(table_name, [])
-        for edge_def in edge_defs:
-            edge_xform = self._build_edge_transformer(table_name, edge_def)
-            if edge_xform is None:
-                continue
-            edge_doc = edge_xform.transform_row(old_row)
-            if edge_doc is not None:
-                deltas.append(ArangoDelta(
-                    operation=ArangoOperation.DELETE,
-                    collection=self._edge_collection(edge_def),
-                    is_edge=True,
-                    key=edge_doc.get("_key"),
-                ))
+        """Deletes of the edges *row* has; of all its document's, if it lacks a foreign key."""
+        for edge_def, edge_xform in self._edge_transformers(table_name):
+            identity = set(self._identity_columns(edge_xform))
+            if identity | set(edge_def.from_fields) <= row.keys():
+                edge_doc = edge_xform.transform_row(row)
+                if edge_doc is not None:
+                    deltas.append(ArangoDelta(
+                        operation=ArangoOperation.DELETE,
+                        collection=self._edge_collection(edge_def),
+                        is_edge=True,
+                        key=edge_doc.get("_key"),
+                    ))
+            elif identity <= row.keys() and (ref := _ref(edge_xform, row)) is not None:
+                self._append_other_edges(deltas, edge_def, ref)
+
+    def _append_other_edges(
+        self, deltas: list[ArangoDelta], edge_def: EdgeDefinition, ref: str,
+        keep: Sequence[str] = (),
+    ) -> None:
+        """Add the delete of the edges leaving document *ref*, except *keep*.
+
+        Not where another table writes edges from the same documents into the same
+        collection (``pg`` layout): nothing on such an edge says whose it is.
+        """
+        if self._lpg is None:
+            others = {
+                e.from_collection for e in self._edges_from(edge_def.edge_collection)
+                if e.from_collection != edge_def.from_collection
+                and self._from_name(e) == self._from_name(edge_def)
+            }
+            if others:
+                warned = (edge_def.from_collection, edge_def.edge_collection)
+                if warned not in self._warned_shared:
+                    self._warned_shared.add(warned)
+                    logger.warning(
+                        "cdc_old_edges_kept", table=edge_def.from_collection,
+                        collection=edge_def.edge_collection, shared_with=sorted(others),
+                        detail="the source did not send the old foreign key, and these edges "
+                               "cannot be told from the other tables'; REPLICA IDENTITY FULL "
+                               "makes PostgreSQL send it",
+                    )
+                return
+        deltas.append(ArangoDelta(
+            operation=ArangoOperation.DELETE_EDGES_FROM,
+            collection=self._edge_collection(edge_def),
+            is_edge=True,
+            from_ref=ref,
+            keep_keys=list(keep),
+            match={self._lpg.source_field: edge_def.from_collection} if self._lpg else {},
+        ))
+
+    def _edges_from(self, edge_collection: str) -> list[EdgeDefinition]:
+        return [e for e in self.config.edges if e.edge_collection == edge_collection]
+
+    def _from_name(self, edge_def: EdgeDefinition) -> str:
+        """The collection of the documents the edge leaves."""
+        from r2g.config import edge_end_mapping
+
+        cm = edge_end_mapping(self.config, edge_def, "from")
+        return cm.target_collection if cm is not None else edge_def.from_collection
+
+    def _emit_other_edge_deletes(
+        self, deltas: list[ArangoDelta], table_name: str, row: dict[str, Any],
+    ) -> None:
+        """Deletes of every edge leaving *row*'s document, whatever its foreign keys say."""
+        for edge_def, edge_xform in self._edge_transformers(table_name):
+            ref = _ref(edge_xform, row)
+            if ref is not None:
+                self._append_other_edges(deltas, edge_def, ref)
+
+
+def _ref(edge_xform: EdgeTransformer, row: dict[str, Any]) -> str | None:
+    """The ``_from`` of *row*'s edges, or None when the row has no key."""
+    try:
+        return edge_xform.source_ref(row)
+    except ValueError:
+        return None
 
 
 def _distinct(deltas: list[ArangoDelta]) -> list[ArangoDelta]:
     """*deltas* without repeats, in order."""
-    seen: set[tuple[str, str, bool]] = set()
+    seen: set[tuple[str, str, bool, str | None]] = set()
     out = []
     for d in deltas:
-        ident = (d.collection, d.effective_key, d.is_edge)
+        ident = (d.collection, d.effective_key, d.is_edge, d.from_ref)
         if ident not in seen:
             seen.add(ident)
             out.append(d)
