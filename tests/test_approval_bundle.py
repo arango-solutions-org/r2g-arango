@@ -289,6 +289,21 @@ def _adds(target, sources, expression, **more):
         FieldExpression(target=target, sources=sources, expression=expression, **more))
 
 
+def _masks_with_another_column(mapping):
+    # Reads as a hash of one column, and gives SSN where POSTCODE is empty.
+    mapping.collections["ACCOUNTS"].exclude_fields.remove("SSN")
+    mask = make_mask_expression("POSTCODE)) ?? ((@SSN", "hash")
+    mapping.collections["ACCOUNTS"].field_expressions.append(mask.model_copy(update={"target": "SSN"}))
+
+
+def _adds_a_column(schema):
+    schema["tables"]["ACCOUNTS"]["columns"].append({"name": "POSTCODE)) ?? ((@SSN", "data_type": "text"})
+
+
+def _another_digest(manifest):
+    manifest["ontology"]["mapping_digest"] = "sha256:" + "ab" * 32
+
+
 def _loads_ssn(mapping):
     mapping.collections["ACCOUNTS"].exclude_fields.remove("SSN")
     _adds("SSN", ["SSN"], "MD5(TO_STRING(@SSN))", engine="ksql", description="r2g:mask:hash")(mapping)
@@ -299,6 +314,7 @@ def _loads_ssn(mapping):
     ({"mapping": _adds("REF", ["SSN"], "@SSN"), "schema": _unclassified}, "preflight.json"),
     # The mapping shows a mask no load applies.
     ({"mapping": _loads_ssn, "schema": _unclassified}, "ksql"),
+    ({"mapping": _masks_with_another_column, "schema": _adds_a_column}, "loads sensitive columns"),
     # What a package cannot do at all.
     ({"mapping": _adds("NAME", ["NAME"], "SOUNDEX(@NAME)")}, "SOUNDEX"),
     ({"mapping": lambda m: setattr(m, "graph_layout", "lpg")}, "LPG"),
@@ -325,12 +341,39 @@ def _loads_ssn(mapping):
     ({"files": {"ontology/APPROVED.md": b"reviewed"}}, "not a document"),
     ({"files": {"ontology/source/01-crm.ttl": b"# another"}}, "missing or was changed"),
     ({"manifest": lambda m: m["ontology"].update(note="reviewed")}, "ontology record"),
+    ({"manifest": lambda m: m["ontology"]["artifacts"][0].update(
+        size_bytes=float(m["ontology"]["artifacts"][0]["size_bytes"]))}, "ontology record"),
+    ({"manifest": _another_digest}, "normalized.json"),
+    # The snapshot of one schema and the rows of another.
+    ({"manifest": lambda m: (m["source"].update(schema="HR"), m["snapshot"].update(schema_name="SALES"))},
+     "snapshot is of another"),
 ])
 def test_an_edited_package_is_refused_whatever_else_agrees_with_it(package, edits, message):
     _edited(package, **edits)
     with pytest.raises(BundleError, match=message) as caught:
         open_bundle(package)
     assert str(caught.value).isprintable()
+
+
+def test_an_ontology_document_under_another_name_is_refused(package):
+    def change(files):
+        name = next(n for n in files if n.startswith("ontology/source/"))
+        files["ontology/equivalent/APPROVED-BY-SECURITY.txt"] = files[name]
+    _rebuilt(package, change)
+    with pytest.raises(BundleError, match="APPROVED-BY-SECURITY.txt is not a document"):
+        open_bundle(package)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda text: text.replace(b"POSTCODE", b"BALANCE"),
+    lambda text: b" " + text,  # the same JSON, not as r2g writes it
+])
+def test_the_file_the_mapping_is_compiled_from_must_be_the_recorded_one(package, edit):
+    def change(files):
+        files[ab.NORMALIZED_ONTOLOGY] = edit(files[ab.NORMALIZED_ONTOLOGY])
+    _rebuilt(package, change)
+    with pytest.raises(BundleError, match="normalized.json is not what the ontology's record"):
+        open_bundle(package)
 
 
 def test_the_edits_above_are_all_that_is_wrong(package):
@@ -408,6 +451,37 @@ def test_a_stray_file_in_the_ontology_folder_is_not_packaged(catalog):
 def test_a_backtick_in_a_name_stays_in_its_code_span():
     assert ab._code("crm") == "`crm`"
     assert ab._code("a`<!--") == "`` a`<!-- ``"
+
+
+#: A database name that is legitimate, and one that looks like ``crm`` and is not.
+FAMILY, LOOKS_LIKE_CRM = "\U0001f468\u200d\U0001f469", "crm\u3164"
+
+
+@pytest.mark.parametrize("database", [FAMILY, "می\u200cخواهم", "données", LOOKS_LIKE_CRM])
+def test_an_unusual_database_name_builds_and_is_shown_for_what_it_is(tmp_path, monkeypatch, database):
+    catalog = make_catalog(tmp_path)
+    monkeypatch.setattr("r2g.catalog.CatalogManager", lambda: catalog)
+    catalog.update_target("graph", database=database)
+    path = tmp_path / "p.zip"
+    path.write_bytes(build_bundle(catalog, "crm", snowflake=SNOWFLAKE).data)
+    bundle = open_bundle(path)
+    assert bundle.plan["target"]["database"] == database
+    said = CliRunner().invoke(app, ["bundle", "inspect", str(path)]).output.replace("\n", "")
+    readme = bundle.files["README.md"].decode()
+    for text in (said, readme):
+        assert ab.one_line(database) in text
+        assert not any(c in text for c in "\u200c\u200d\u3164")
+    assert ascii(database)[1:-1] in said  # which letters they are
+
+
+def test_a_name_in_inspect_cannot_run_into_the_next(tmp_path, monkeypatch):
+    catalog = make_catalog(tmp_path)
+    monkeypatch.setattr("r2g.catalog.CatalogManager", lambda: catalog)
+    catalog.update_target("graph", database="crm as reader")
+    path = tmp_path / "p.zip"
+    path.write_bytes(build_bundle(catalog, "crm", snowflake=SNOWFLAKE).data)
+    said = CliRunner().invoke(app, ["bundle", "inspect", str(path)]).output.replace("\n", "")
+    assert 'database "crm as reader", as user "' in said
 
 
 def test_the_import_gets_no_snowflake_credentials(package, tmp_path, monkeypatch):

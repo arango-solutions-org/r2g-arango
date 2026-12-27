@@ -978,8 +978,22 @@ def redact_connection_string(url: str, *, source_type: str | None = None) -> str
 #: run without a token. Not ``""``: an empty bind address listens on every interface.
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+def error_number(err: Exception) -> str:
+    """Which error ArangoDB gave, without its text, which may hold a row's values."""
+    code, status = getattr(err, "error_code", None), getattr(err, "http_code", None)
+    if isinstance(code, int):
+        return f"ArangoDB error {code} (HTTP {status})"
+    return type(err).__name__
+
+
+#: Characters that show as nothing, or as a space, though Unicode calls them letters or marks.
+_BLANK = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0").union(
+    map(chr, (*range(0x180B, 0x1810), *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0))))
+
+
 def one_line(text: str) -> str:
-    """``text`` with every control or line-separator character written as its escape.
+    """``text`` with every control, line-separator or invisible character written as its
+    escape.
 
     Names from a source or a mapping are written into ``#`` comment lines of files an
     operator runs or a tool reads: generated import scripts, R2RML mappings. A newline
@@ -988,7 +1002,7 @@ def one_line(text: str) -> str:
     """
     out = []
     for ch in text:
-        if unicodedata.category(ch)[0] == "C" or ch in "\u2028\u2029":
+        if (unicodedata.category(ch)[0] in "CZ" and ch != " ") or ch in _BLANK:
             out.append(ch.encode("unicode_escape").decode("ascii"))
         else:
             out.append(ch)

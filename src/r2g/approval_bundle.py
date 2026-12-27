@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import re
+import unicodedata
 import zipfile
 import zlib
 from collections.abc import Mapping
@@ -61,7 +62,12 @@ from r2g.governance import (
     build_entitlement_report,
 )
 from r2g.keys import row_key_columns
-from r2g.ontology_import import OntologyImportError, compile_ontology_mapping
+from r2g.ontology_import import (
+    OntologyImportError,
+    canonical_digest,
+    canonical_json,
+    compile_ontology_mapping,
+)
 from r2g.security import (
     one_line,
     redact_connection_string,
@@ -224,7 +230,10 @@ def _check_target(target: dict[str, str]) -> None:
     if without_userinfo(endpoint)[0] != endpoint or redact_connection_string(endpoint) != endpoint:
         raise BundleError("The target's endpoint is not a plain URL such as https://host:8529")
     for what, value in (("endpoint", endpoint), ("database", database), ("user", username)):
-        if one_line(value) != value:  # it could show a reviewer another target
+        # It could show a reviewer another target. Not the two joiners that emoji and Persian
+        # names hold: what a reviewer reads shows those as escapes (one_line).
+        if any(unicodedata.category(c) in ("Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp")
+               for c in value if c not in "\u200c\u200d"):
             raise BundleError(f"The target's {what} holds a control or invisible character")
 
 
@@ -440,7 +449,8 @@ SOURCE_ENV = "R2G_BUNDLE_SOURCE"
 
 
 def _code(text: str) -> str:
-    """``text`` as Markdown code, whatever backticks it holds."""
+    """``text`` as Markdown code, whatever backticks or invisible characters it holds."""
+    text = one_line(text)
     fence = "`" * (max((len(run) for run in re.findall("`+", text)), default=0) + 1)
     pad = " " if "`" in text else ""
     return f"{fence}{pad}{text}{pad}{fence}"
@@ -534,6 +544,10 @@ def _assemble(given: _Inputs) -> dict[str, bytes]:
     if report.above_threshold and not given.allow_sensitive:
         fields = sorted(f"{f.target_collection}.{f.target_property}" for f in report.above_threshold)
         raise BundleError(f"The mapping loads sensitive columns the package does not allow: {', '.join(fields)}")
+    taken_from = snapshot["schema_name"]
+    if taken_from and taken_from.lower() != "public" and taken_from.upper() != given.source["schema"]:
+        raise BundleError(
+            f"The package reads schema {given.source['schema']}, but its snapshot is of another")
     if overlay_fingerprint(given.overlay) != snapshot["key_overlay_sha256"]:
         raise BundleError(f"{OVERLAY_FILE} is not the key overlay the snapshot was taken with")
     _check_ontology_files(given.ontology, given.ontology_files)
@@ -588,7 +602,7 @@ def _check_ontology_files(ontology: dict[str, Any] | None, files: Mapping[str, b
         return
     unused = datetime.fromtimestamp(0, timezone.utc)
     record = OntologyBundle.model_validate({**ontology, "imported_at": unused, "updated_at": unused})
-    if _ontology_record(record) != ontology:
+    if _json(_ontology_record(record)) != _json(ontology):  # as text: 1.0 is not 1
         raise BundleError("The package's ontology record is not one r2g writes")
     documents = {name: data for name, data in files.items() if name != NORMALIZED_ONTOLOGY}
     if len(documents) == len(files):
@@ -597,10 +611,16 @@ def _check_ontology_files(ontology: dict[str, Any] | None, files: Mapping[str, b
     present = {sha256(data) for data in documents.values()}
     for digest, filename in recorded.items():
         if digest not in present:
-            raise BundleError(f"Ontology file '{filename}' is missing or was changed")
+            raise BundleError(f"Ontology file '{one_line(filename)}' is missing or was changed")
+    names = {f"ontology/{a.filename}" for a in record.artifacts}
     for name, data in documents.items():
-        if not _ONTOLOGY_DOCUMENT.fullmatch(name) or sha256(data) not in recorded:
+        if name not in names or not _ONTOLOGY_DOCUMENT.fullmatch(name) or sha256(data) not in recorded:
             raise BundleError(f"{one_line(name)} is not a document of the package's ontology")
+    # The mapping is compiled from this file, which the documents' hashes do not cover.
+    normalized = json.loads(files[NORMALIZED_ONTOLOGY])
+    if (canonical_json(normalized) + b"\n" != files[NORMALIZED_ONTOLOGY]
+            or canonical_digest(normalized.get("physicalMapping") or {}) != record.mapping_digest):
+        raise BundleError(f"{NORMALIZED_ONTOLOGY} is not what the ontology's record gives the hash of")
 
 
 def _ontology_record(record: OntologyBundle) -> dict[str, Any]:

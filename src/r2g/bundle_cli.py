@@ -47,6 +47,13 @@ def _shown(text: str) -> str:
     return escape(one_line(text))
 
 
+def _place(value: str) -> str:
+    """One part of where a package reads or writes, in quotes so it cannot run into the
+    next, with its ASCII spelling when a letter of it may only look like another."""
+    text = one_line(value)
+    return escape(f'"{text}"' if text.isascii() else f'"{text}" ({ascii(value)[1:-1]})')
+
+
 #: How ``inspect`` names each list of sensitive columns in ``preflight.json``.
 _SENSITIVE = (
     ("Sensitive columns left out", "columns_left_out"),
@@ -126,7 +133,9 @@ def inspect(package: Path = _PACKAGE) -> None:
     console.print(f"Content root: {bundle.content_root}", soft_wrap=True)
     console.print(f"Built with r2g {bundle.manifest['r2g_version']}, project {_shown(bundle.manifest['project'])}")
     console.print(_shown(f"From: {source['account']} {source['database']}.{source['schema']}"), soft_wrap=True)
-    console.print(_shown(f"To:   {target['endpoint']} {target['database']} as {target['username']}"), soft_wrap=True)
+    console.print(
+        f"To:   {_place(target['endpoint'])}, database {_place(target['database'])}, "
+        f"as user {_place(target['username'])}", soft_wrap=True)
     table = Table()
     table.add_column("Table")
     table.add_column("Key")
