@@ -143,14 +143,16 @@ class TestLoadEndpoint:
         assert resp.status_code == 400
         assert "validation_errors" in resp.json()["detail"]
 
-    def test_load_into_system_database_is_refused(self, catalog_dir, schema, mapping_path):
+    @pytest.mark.parametrize("database", ["_system", "%5Fsystem", "x/../_system"])
+    def test_load_into_system_database_is_refused(self, catalog_dir, schema, mapping_path, database):
         from starlette.testclient import TestClient
 
         mgr = CatalogManager(catalog_dir)
         mgr.add_source("sys_src", "postgresql", "postgresql://localhost/db")
         mgr.create_snapshot("sys_src", schema)
         mgr.create_project(
-            "sys_proj", "sys_src", mapping_path, arango_database="_system"
+            "sys_proj", "sys_src", mapping_path, arango_database=database,
+            arango_endpoint="http://127.0.0.1:1",  # nothing listens, should the refusal fail
         )
 
         app = create_app(catalog_dir=catalog_dir)

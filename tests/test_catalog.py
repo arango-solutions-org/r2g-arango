@@ -300,10 +300,11 @@ class TestProjectCRUD:
         assert project.arango_database == "customer360"
         assert project.arango_username == "operator"
 
-    def test_create_project_rejects_system_target(self, tmp_path):
+    @pytest.mark.parametrize("database", ["_system", "%5Fsystem"])
+    def test_create_project_rejects_system_target(self, tmp_path, database):
         mgr = CatalogManager(catalog_dir=tmp_path)
         mgr.add_source("pg1", "postgresql", "conn")
-        mgr.add_target("system", database="_system")
+        mgr.add_target("system", database=database)
 
         with pytest.raises(ValueError, match="dedicated target database"):
             mgr.create_project("proj", "pg1", "mapping.yaml", target_name="system")
