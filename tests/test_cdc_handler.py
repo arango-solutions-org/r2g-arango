@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from r2g.cdc.conflict import ConflictPolicy
 from r2g.cdc.handler import CDCHandler, CDCStats
 from r2g.cdc.models import (
     ArangoOperation,
@@ -236,6 +237,91 @@ class TestHandleTransaction:
                         new_row={"id": 2, "name": "Bob"}),
         ])
         assert [d.key for d in batch.deltas] == ["2"] and handler.stats.deltas_failed == 1
+
+
+class TestAKeyThatChanged:
+    """Checked against PostgreSQL and ArangoDB in tests/integration/test_pg_capture_live.py."""
+
+    @staticmethod
+    def _moved(old: int, new: int, **kwargs) -> ChangeEvent:
+        return ChangeEvent(operation=ChangeOperation.UPDATE, table_name="users", transaction_id=1,
+                           old_row={"id": old, "name": "x"}, new_row={"id": new, "name": "x"}, **kwargs)
+
+    @pytest.mark.parametrize(("held", "deleted"), [({"_key": "2"}, ["1"]), (None, ["1", "2"])],
+                             ids=["two-rows", "one-row-twice"])
+    def test_a_key_another_row_took_is_not_deleted(self, schema, config, mock_writer, held, deleted):
+        mock_writer.get_document.return_value = held
+        CDCHandler(mock_writer, schema, config).handle_transaction(
+            [self._moved(1, 2), self._moved(2, 3)])
+        assert [c.args for c in mock_writer.delete_document.call_args_list] == [
+            ("users", k) for k in deleted]
+
+    def test_a_key_that_cannot_be_checked_is_not_deleted(self, schema, config, mock_writer):
+        mock_writer.get_document.side_effect = RuntimeError("arango down")
+        handler = CDCHandler(mock_writer, schema, config)
+        handler.handle_transaction([self._moved(1, 2), self._moved(2, 3)])
+        mock_writer.delete_document.assert_called_once_with("users", "1")
+        assert handler.stats.deltas_applied == 3
+
+    def test_nothing_is_deleted_when_the_new_row_was_not_written(self, schema, config, mock_writer):
+        mock_writer.replace_document.side_effect = RuntimeError("arango down")
+        handler = CDCHandler(mock_writer, schema, config)
+        handler.handle_event(self._moved(1, 2))
+        handler.handle_event(ChangeEvent(operation=ChangeOperation.UPDATE, table_name="orders",
+                                         new_row={"id": 1, "user_id": 1, "total": 1}))
+        mock_writer.delete_document.assert_not_called()
+        mock_writer.edge_keys_from.assert_not_called()
+        assert handler.stats.deltas_failed == 3
+
+    @pytest.mark.parametrize("policy", list(ConflictPolicy))
+    def test_a_missing_document_is_written_and_is_no_conflict(self, schema, config, mock_writer, policy):
+        mock_writer.replace_document.side_effect = RuntimeError("[ERR 1202] document not found")
+        mock_writer.get_document.return_value = None
+        handler = CDCHandler(mock_writer, schema, config, conflict_policy=policy)
+        handler.handle_event(self._moved(1, 2, lsn="0/1"))
+        assert mock_writer.insert_document.call_count == 1
+        assert handler.stats.deltas_applied == 2 and handler.resolver.log.total == 0
+
+    @pytest.mark.parametrize(("stored", "missing"), [({"name": "long"}, None), (None, ["name"])])
+    def test_a_value_the_source_did_not_send_moves_with_it(
+            self, schema, config, mock_writer, stored, missing):
+        mock_writer.get_document.return_value = stored
+        with patch("r2g.cdc.handler.logger") as log:
+            CDCHandler(mock_writer, schema, config).handle_event(ChangeEvent(
+                operation=ChangeOperation.UPDATE, table_name="users", old_row={"id": 1},
+                new_row={"id": 2}, unsent_columns=["name"]))
+        mock_writer.replace_document.assert_called_once_with("users", {"_key": "2", "id": 2, **(stored or {})})
+        assert missing == (log.warning.call_args.kwargs["missing_fields"] if log.warning.called else None)
+
+    def test_a_late_change_does_not_touch_the_edges(self, schema, config, mock_writer):
+        mock_writer.get_document.return_value = {"_key": "1", "_r2g_lsn": "0/9"}
+        handler = CDCHandler(mock_writer, schema, config, conflict_policy=ConflictPolicy.LAST_WRITE_WINS)
+        handler.handle_event(ChangeEvent(operation=ChangeOperation.UPDATE, table_name="orders", lsn="0/1",
+                                         new_row={"id": 1, "user_id": 1, "total": 1}))
+        assert handler.stats.deltas_skipped == 3 and handler.stats.deltas_applied == 0
+        mock_writer.edge_keys_from.assert_not_called()
+
+    def test_the_graph_is_asked_for_the_edges_the_source_did_not_send(self, schema, config, mock_writer):
+        mock_writer.edge_keys_from.return_value = ["1_7", "1_8"]
+        handler = CDCHandler(mock_writer, schema, config)
+        handler.handle_event(ChangeEvent(operation=ChangeOperation.UPDATE, table_name="orders",
+                                         new_row={"id": 1, "user_id": 1, "total": 1}))
+        mock_writer.edge_keys_from.assert_called_once_with(
+            "orders_to_users", "orders/1", keep=["1_1"], match={})
+        assert [c.args[1] for c in mock_writer.delete_document.call_args_list] == ["1_7", "1_8"]
+        assert handler.stats.deltas_applied == 4
+
+    def test_temporal_mode_expires_the_old_version_and_keeps_topology(self, schema, config, mock_writer):
+        mock_writer.execute_aql.return_value = []
+        handler = CDCHandler(mock_writer, schema, config, temporal=True)
+        with patch.object(handler._temporal_applier, "apply_delete") as expire:
+            handler.handle_event(self._moved(1, 2))
+            handler.handle_event(ChangeEvent(operation=ChangeOperation.UPDATE, table_name="orders",
+                                             new_row={"id": 1, "user_id": 1, "total": 1}))
+        expire.assert_called_once_with("users", "1")
+        edges = [c for c in mock_writer.import_batch.call_args_list if c.args[0] == "orders_to_users"]
+        assert len(edges) == 1
+        mock_writer.edge_keys_from.assert_not_called()
 
 
 class TestHandleBatch:

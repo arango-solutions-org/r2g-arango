@@ -86,6 +86,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`r2g mcp --transport sse --host 0.0.0.0` refused clients that used the machine's name or address**
   with HTTP 421. With a token, which such a server always has, it now answers to any name.
 - **A classified column kept every column of the same name from being sampled**, in other tables too.
+- **Change capture left the old relationship and document behind when a key changed (PRD P3.0b).** An
+  UPDATE that changed a foreign key kept the old edge beside the new one, and one that set it to NULL
+  kept the edge. An UPDATE that changed a primary key kept the old document and its edges. This happened
+  under every conflict policy, with PostgreSQL and Kafka sources, and with Snowflake where a foreign key
+  or a selected key (`key_fields`) changed. All are now removed. **Reload any table whose keys may have
+  changed since it was loaded:** upgrading does not remove what is already there.
+  - Without `REPLICA IDENTITY FULL`, PostgreSQL does not send the old foreign key. r2g then deletes the
+    document's other edges in that edge collection, **including any you added yourself**, and a DELETE
+    now removes the row's edges too. This costs one more query per foreign key for each UPDATE; `FULL`
+    avoids it. Where the primary key is `DEFERRABLE`, or there is none, the old document is removed only
+    with `FULL`.
+  - `log_and_skip` and `fail` now write the new edge or document. Before, `log_and_skip` skipped it and
+    `fail` stopped.
 - **`--conflict-policy last_write_wins` let old changes overwrite newer ones (PRD P3.4).** Only an
   INSERT was compared with the stored document, so an UPDATE or DELETE that arrived late was applied.
   Positions were also compared as text, where `0/10000000` sorts before `0/9000000`, so a newer INSERT
@@ -93,6 +106,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `_r2g_lsn` as an UPDATE did. If you use this policy and moved the source to a new PostgreSQL
   cluster, reload its tables: the new positions can be lower than the stored ones. The default,
   `source_wins`, is not affected.
+- **`--conflict-policy last_write_wins` dropped updates with nothing to replace (PRD P3.4).** Filling
+  in a foreign key that was NULL created no edge, and changing a primary key created no new document,
+  even when no change arrived late. Both are now written, as `source_wins` does. An UPDATE that arrives
+  late can now recreate a deleted document, as an INSERT already could. If you use this policy, reload
+  the tables where either happened.
 - **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
   0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both
   plugins now log `cdc_truncate_not_carried` for each table. If you capture with `wal2json`, reload any

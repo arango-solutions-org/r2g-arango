@@ -125,6 +125,10 @@ class EdgeTransformer:
         return row_key(self.source_table, row, self.key_separator,
                        key_fields=self.source_key_fields)
 
+    def source_ref(self, row: Dict[str, Any]) -> str:
+        """The ``_from`` of every edge *row* has here. Raises ValueError without its key."""
+        return f"{self.from_name}/{self._ns(self.from_label, self._vertex_key_from_pk(row))}"
+
     def transform_row(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if self.join_mode:
             return self._transform_join_row(row)

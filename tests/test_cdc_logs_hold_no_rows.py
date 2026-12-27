@@ -209,3 +209,52 @@ def test_the_writers_debug_lines_hold_no_key(monkeypatch):
 
 def test_the_operation_is_still_the_enum():
     assert _event("DELETE").operation is ChangeOperation.DELETE
+
+
+def _moved(table, old):
+    new = {"ssn": SECRET, "name": "Ann B"}
+    if table == "notes":
+        new["id"] = 1
+    return ChangeEvent(operation="UPDATE", table_name=table, old_row=old, new_row=new, lsn="0/1",
+                       transaction_id=7)
+
+
+@pytest.mark.parametrize("table, old", [
+    ("people", {"ssn": SECRET, "name": "Ann"}),
+    ("notes", {"id": 1, "ssn": SECRET, "name": "Ann"}),
+    ("notes", {"id": 1}),  # without REPLICA IDENTITY FULL: the document's other edges go
+])
+def test_what_an_update_removes_is_hidden_too(table, old):
+    schema, config = _parts(keyed=False)
+    deltas = DeltaTransformer(schema, config).transform(_moved(table, old))
+    removed = [d for d in deltas if d.operation.value.startswith("DELETE")]
+    assert removed and all(d.key_holds_row for d in removed)
+
+
+def test_an_old_edge_that_is_kept_as_newer_is_not_logged_by_its_key(monkeypatch):
+    log = MagicMock()
+    monkeypatch.setattr(conflict, "logger", log)
+    schema, config = _parts(keyed=False)
+    writer = MagicMock()
+    writer.edge_keys_from.return_value = [f"1_{SECRET}_Ann"]
+    writer.get_document.side_effect = lambda _c, key: (
+        {"_r2g_lsn": "0/9"} if key == f"1_{SECRET}_Ann" else None)
+    cdc = CDCHandler(writer, schema, config, conflict_policy=ConflictPolicy.LAST_WRITE_WINS)
+    cdc.handle_event(_moved("notes", {"id": 1}))
+    assert "stale_overwrite" in str(log.mock_calls) and "sha256:" in str(log.mock_calls)
+    assert SECRET not in str(log.mock_calls)
+
+
+def test_an_old_key_that_cannot_be_checked_is_not_logged(monkeypatch):
+    log = MagicMock()
+    monkeypatch.setattr(handler, "logger", log)
+    schema, config = _parts(keyed=False)
+    writer = MagicMock()
+    writer.get_document.side_effect = RuntimeError(f"no answer for {SECRET}")
+    cdc = CDCHandler(writer, schema, config)
+    first = _moved("people", {"ssn": SECRET, "name": "Ann"})
+    second = first.model_copy(update={"old_row": first.new_row,
+                                      "new_row": {"ssn": SECRET, "name": "Ann C"}})
+    cdc.handle_transaction([first, second])
+    assert "cdc_old_key_not_checked" in str(log.mock_calls)
+    assert SECRET not in str(log.mock_calls)

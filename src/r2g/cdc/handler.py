@@ -21,6 +21,7 @@ from r2g.cdc.models import (
     TransactionBatch,
 )
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.keys import shown_key
 from r2g.log import get_logger
 from r2g.types import MappingConfig, Schema
 
@@ -137,6 +138,21 @@ class CDCHandler:
         try:
             self.writer.ensure_collection(delta.collection, edge=delta.is_edge)
 
+            if delta.operation == ArangoOperation.DELETE_EDGES_FROM:
+                for key in self.writer.edge_keys_from(
+                    delta.collection, delta.from_ref or "",
+                    keep=delta.keep_keys, match=delta.match,
+                ):
+                    if self.resolver.resolve_delete(
+                        self.writer, delta.collection, key, lsn=lsn,
+                        shown_key=shown_key(key, holds_row=delta.key_holds_row),
+                    ):
+                        self.stats.deltas_applied += 1
+                    else:
+                        self.stats.deltas_skipped += 1
+                return True
+
+            delta = self._with_kept_fields(delta)
             if delta.operation == ArangoOperation.INSERT:
                 ok = self.resolver.resolve_insert(
                     self.writer, delta.collection, delta.document, lsn=lsn,
@@ -145,7 +161,8 @@ class CDCHandler:
             elif delta.operation == ArangoOperation.REPLACE:
                 ok = self.resolver.resolve_replace(
                     self.writer, delta.collection, delta.document, lsn=lsn,
-                    keep_fields=delta.keep_fields, shown_key=delta.shown_key,
+                    keep_fields=delta.keep_fields, may_be_new=delta.may_be_new,
+                    shown_key=delta.shown_key,
                 )
             elif delta.operation == ArangoOperation.DELETE:
                 ok = self.resolver.resolve_delete(
@@ -178,6 +195,42 @@ class CDCHandler:
                 raise
             return False
 
+    def _with_kept_fields(self, delta: ArangoDelta) -> ArangoDelta:
+        """*delta* with the fields the source did not send, when its document's key changed.
+
+        They are in the document it had, which is about to be deleted.
+        """
+        if not delta.keep_fields or delta.moved_from is None:
+            return delta
+        stored = self.writer.get_document(delta.collection, delta.moved_from) or {}
+        missing = [f for f in delta.keep_fields if f not in stored]
+        if missing:
+            logger.warning(
+                "cdc_document_incomplete", collection=delta.collection, key=delta.shown_key,
+                missing_fields=missing,
+                detail="the document it had does not hold these large values, which the source "
+                       "did not send; reload the table",
+            )
+        kept = {f: stored[f] for f in delta.keep_fields if f in stored}
+        return delta.model_copy(update={"document": {**kept, **delta.document}, "keep_fields": []})
+
+    def _apply_event(self, deltas: list[ArangoDelta], lsn: str | None) -> None:
+        """Apply one event's deltas. Under ``last_write_wins`` a document written from a
+        later change also outdates this one's edges, whether or not they carry a position.
+        What the old row had stays if the new row could not be written."""
+        late = False
+        failed = self.stats.deltas_failed
+        for delta in deltas:
+            replaced = delta.vacated or delta.operation == ArangoOperation.DELETE_EDGES_FROM
+            if (late and delta.is_edge) or (replaced and self.stats.deltas_failed > failed):
+                self.stats.deltas_skipped += 1
+                continue
+            skipped = self.stats.deltas_skipped
+            self._apply_delta(delta, lsn=lsn)
+            if (not delta.is_edge and self.resolver.policy == ConflictPolicy.LAST_WRITE_WINS
+                    and self.stats.deltas_skipped > skipped):
+                late = True
+
     def apply_delta(self, delta: ArangoDelta) -> bool:
         """Apply a delta that did not come from a change event.
 
@@ -198,6 +251,8 @@ class CDCHandler:
         applier = self._temporal_applier
         assert applier is not None
         try:
+            if delta.operation == ArangoOperation.DELETE_EDGES_FROM:
+                return True
             if delta.is_edge:
                 if delta.operation == ArangoOperation.DELETE:
                     self.stats.deltas_skipped += 1
@@ -262,9 +317,7 @@ class CDCHandler:
         """
         if not event.is_update or not event.old_row or event.new_row is None:
             return False
-        before = self.transformer.transform(
-            event.model_copy(update={"new_row": event.old_row, "old_row": None})
-        )
+        before = self.transformer.transform(event.model_copy(update={"new_row": event.old_row}))
         after = self.transformer.transform(event)
         return [d.model_dump() for d in before] == [d.model_dump() for d in after]
 
@@ -319,8 +372,7 @@ class CDCHandler:
         if deltas is None:
             return []
 
-        for delta in deltas:
-            self._apply_delta(delta, lsn=event.lsn)
+        self._apply_event(deltas, event.lsn)
 
         if event.lsn:
             self.stats.last_lsn = event.lsn
@@ -362,7 +414,8 @@ class CDCHandler:
         """Process a batch of events belonging to a single transaction.
 
         All deltas are collected first, then applied in order.
-        This provides better atomicity semantics than handle_events.
+        This provides better atomicity semantics than handle_events. It also suits a read
+        that gives each row's net change, in any order: see :meth:`_keep_taken_keys`.
         """
         batch = TransactionBatch(
             transaction_id=events[0].transaction_id if events else None,
@@ -370,20 +423,63 @@ class CDCHandler:
             source_events=len(events),
         )
 
-        all_deltas: list[tuple[ArangoDelta, str | None]] = []
-        for event in events:
-            for d in self._deltas_for(event, resent=resent) or []:
-                all_deltas.append((d, event.lsn))
-
-        for delta, lsn in all_deltas:
-            self._apply_delta(delta, lsn=lsn)
-            batch.deltas.append(delta)
+        changes = [
+            (self._deltas_for(event, resent=resent) or [], event.lsn) for event in events
+        ]
+        changes = list(zip(self._keep_taken_keys([d for d, _ in changes]),
+                           [lsn for _, lsn in changes]))
+        for deltas, lsn in changes:
+            self._apply_event(deltas, lsn)
+            batch.deltas.extend(deltas)
 
         self.stats.transactions_completed += 1
         if batch.lsn:
             self.stats.last_lsn = batch.lsn
 
         return batch
+
+    def _keep_taken_keys(self, changes: list[list[ArangoDelta]]) -> list[list[ArangoDelta]]:
+        """*changes*, less the deletes of a key that another row has taken.
+
+        One transaction may move a row to a key before the row that had it moves away:
+        ``UPDATE t SET id = id + 1`` under a deferrable key gives 1→2, then 2→3. Deleting
+        2 for the second change would delete what the first wrote. The other reading is one
+        row moved twice, and then 2 has to go. In the first case the key had a document
+        before the transaction, and in the second it had none.
+        """
+        arrived: dict[tuple[str, str], int] = {}
+        out: list[list[ArangoDelta]] = []
+        for deltas in changes:
+            taken: set[str] = set()
+            kept: list[ArangoDelta] = []
+            for d in deltas:
+                ident = (d.collection, d.effective_key)
+                if d.vacated and arrived.get(ident):
+                    arrived[ident] -= 1
+                    if self._holds(d):
+                        taken.add("/".join(ident))
+                        continue
+                elif d.operation == ArangoOperation.INSERT or d.may_be_new:
+                    arrived[ident] = arrived.get(ident, 0) + 1
+                if d.from_ref not in taken:  # else these may be the other row's edges
+                    kept.append(d)
+            out.append(kept)
+        return out
+
+    def _holds(self, delta: ArangoDelta) -> bool:
+        """Whether the graph has the document or edge *delta* addresses; True if it cannot
+        be read, so that nothing is deleted on a guess."""
+        try:
+            if self._temporal_applier is not None:
+                return not delta.is_edge and self._temporal_applier.has_current(
+                    delta.collection, delta.effective_key)
+            self.writer.ensure_collection(delta.collection, edge=delta.is_edge)
+            return self.writer.get_document(delta.collection, delta.effective_key) is not None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cdc_old_key_not_checked", collection=delta.collection,
+                           key=delta.shown_key, error=delta.shown_error(exc),
+                           detail="its document is kept; reload the table")
+            return True
 
     def group_by_transaction(
         self, events: Iterable[ChangeEvent]

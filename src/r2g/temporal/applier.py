@@ -192,6 +192,12 @@ class TemporalApplier:
             return
         self._expire_version(entity_collection, current["_key"], now)
 
+    def has_current(self, entity_collection: str, base_key: str) -> bool:
+        """Whether the entity with this key has a live version."""
+        self.ensure_temporal_collections(entity_collection)
+        proxy_key = self.naming.proxy_key(base_key, None)
+        return self._find_current_version(entity_collection, proxy_key) is not None
+
     # ── Internals ─────────────────────────────────────────────────────
 
     @staticmethod

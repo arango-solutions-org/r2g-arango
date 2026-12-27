@@ -67,6 +67,8 @@ def writer(arango_test_db):
 def _documents(db, config) -> dict[str, list[dict]]:
     names = {c.target_collection for c in config.collections.values()}
     names |= {e.edge_collection for e in config.edges}
+    if config.graph_layout == "lpg":
+        names = {config.lpg.node_collection, config.lpg.edge_collection}
     return {
         name: sorted(({k: v for k, v in doc.items() if k not in ("_id", "_rev")}
                       for doc in db.collection(name).all()), key=lambda d: d["_key"])
@@ -229,7 +231,8 @@ def test_a_truncate_is_logged(source, writer, arango_test_db, monkeypatch, plugi
 @pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
 def test_last_write_wins_ignores_changes_that_arrive_late(source, writer, arango_test_db, plugin):
     """All but each row's newest change is sent again, after it. The graph went back to the
-    older rows: only an insert was compared with the stored document."""
+    older rows: only an insert was compared with the stored document. An edge that a change
+    removed leaves no position, so the document's says whether the late edge is written."""
     def apply(handler, events):
         handler.handle_batch(events)
         handler.handle_batch(events[:-2])  # the last statement changed both rows
@@ -237,12 +240,13 @@ def test_last_write_wins_ignores_changes_that_arrive_late(source, writer, arango
     captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, """
         CREATE TABLE author (id int PRIMARY KEY, name text);
         CREATE TABLE book (id int PRIMARY KEY, title text, author_id int NOT NULL REFERENCES author);
-        INSERT INTO author VALUES (1, 'a'); INSERT INTO book VALUES (1, 'loaded', 1);
+        INSERT INTO author VALUES (1, 'a'), (2, 'b'); INSERT INTO book VALUES (1, 'loaded', 1);
     """, [
         "INSERT INTO book VALUES (2, 'first', 1)",
         "UPDATE book SET title = 'second'",
         "DELETE FROM book WHERE id = 2",
         "INSERT INTO book VALUES (2, 'again', 1)",
+        "UPDATE book SET author_id = 2",
         "UPDATE book SET title = title || '!'",
     ], plugin=plugin, policy=ConflictPolicy.LAST_WRITE_WINS, apply=apply)
     assert [d["title"] for d in captured["book"]] == ["second!", "again!"]
@@ -250,6 +254,135 @@ def test_last_write_wins_ignores_changes_that_arrive_late(source, writer, arango
     assert len(written) == 4 and all(d.pop("_r2g_lsn") for d in written)  # two books, two edges
     assert captured == fresh
     assert stats.deltas_skipped > 0 and stats.deltas_failed == 0
+
+
+@pytest.mark.parametrize("policy", list(ConflictPolicy))
+def test_an_update_writes_what_was_not_there_yet(source, writer, arango_test_db, policy):
+    """A foreign key that was NULL has no edge to replace, and a new primary key no document.
+    last_write_wins skipped both as missing, and so did log_and_skip."""
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, """
+        CREATE TABLE author (id int PRIMARY KEY, name text);
+        CREATE TABLE book (id int PRIMARY KEY, author_id int REFERENCES author);
+        INSERT INTO author VALUES (1, 'a'), (2, 'b'); INSERT INTO book VALUES (1, NULL);
+    """, [
+        "UPDATE book SET author_id = 1",
+        "UPDATE author SET id = 3 WHERE id = 2",
+    ], policy=policy)
+    for doc in (d for docs in captured.values() for d in docs):
+        doc.pop("_r2g_lsn", None)
+    assert captured == fresh and all(captured.values()) and stats.deltas_skipped == 0
+
+
+MOVES = f"""
+    CREATE TABLE author (id int PRIMARY KEY, name text);
+    CREATE TABLE book (id int PRIMARY KEY, title text, body text, gone boolean,
+                       author_id int REFERENCES author ON UPDATE CASCADE,
+                       editor_id int REFERENCES author ON UPDATE CASCADE);
+    CREATE TABLE page (book_id int REFERENCES book ON UPDATE CASCADE, no int, seen_by int
+                       REFERENCES author ON UPDATE CASCADE, PRIMARY KEY (book_id, no));
+    ALTER TABLE book ALTER body SET STORAGE EXTERNAL;
+    INSERT INTO author SELECT i, 'a' || i FROM generate_series(1, 4) i;
+    INSERT INTO book SELECT i, 't' || i, {_big('a')}, false, 1, 2 FROM generate_series(1, 9) i;
+    INSERT INTO page SELECT b, n, 1 FROM generate_series(1, 9) b, generate_series(1, 2) n;
+"""
+
+MOVED = [
+    "UPDATE book SET author_id = 2 WHERE id = 1",
+    "UPDATE book SET author_id = NULL WHERE id = 2",
+    "UPDATE book SET author_id = NULL, editor_id = 3 WHERE id = 3",
+    "UPDATE book SET author_id = 2, editor_id = 1 WHERE id = 4",  # the two change places
+    "UPDATE book SET id = 50 WHERE id = 5",  # its pages follow
+    "UPDATE book SET id = 60, author_id = 3, title = 'moved' WHERE id = 6",
+    "UPDATE author SET id = 40 WHERE id = 4",
+    "UPDATE page SET no = 9, seen_by = NULL WHERE book_id = 1 AND no = 1",
+    "UPDATE page SET seen_by = 2 WHERE book_id = 1 AND no = 2",
+    "DELETE FROM page WHERE book_id = 7", "DELETE FROM book WHERE id = 7",
+    "UPDATE book SET gone = true, author_id = 3 WHERE id = 8",
+    "UPDATE book SET title = 'same' WHERE id = 9",
+]
+
+
+def _one_edge_collection(config):
+    from r2g.types import SoftDelete
+
+    config.collections["book"].soft_delete = SoftDelete(column="gone")
+    for edge in config.edges:
+        if edge.from_collection == "book":
+            edge.edge_collection = "book_people"
+
+
+def _lpg(config):
+    _one_edge_collection(config)
+    config.graph_layout = "lpg"
+
+
+@pytest.mark.parametrize("policy", list(ConflictPolicy))
+@pytest.mark.parametrize("identity", ["DEFAULT", "FULL"])
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+@pytest.mark.parametrize("configure", [lambda config: None, _one_edge_collection, _lpg],
+                         ids=["plain", "shared", "lpg"])
+def test_what_an_old_key_wrote_is_removed(
+        source, writer, arango_test_db, configure, plugin, identity, policy):
+    """An update that changed a foreign key left the old edge beside the new one, and one that
+    changed a primary key left the old document and its edges."""
+    captured, fresh, stats = captured_and_reloaded(
+        source, writer, arango_test_db,
+        MOVES + "".join(f"ALTER TABLE {t} REPLICA IDENTITY {identity};" for t in ("author", "book", "page")),
+        MOVED, plugin=plugin, configure=configure, policy=policy,
+        apply=lambda handler, events: handler.handle_batch(events))
+    for doc in (d for docs in captured.values() for d in docs):
+        doc.pop("_r2g_lsn", None)
+    assert captured == fresh and all(captured.values())
+    assert stats.deltas_failed == 0
+
+
+@pytest.mark.parametrize("identity", ["DEFAULT", "FULL"])
+def test_rows_that_trade_keys(source, writer, arango_test_db, identity):
+    """A row can take a key before the row that had it moves away, where the key is checked at
+    the end. Deleting the old document for the second one would delete the first."""
+    # PostgreSQL sends no old key at all for a DEFERRABLE key without FULL.
+    late = identity == "FULL"
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, f"""
+        CREATE TABLE author (id int PRIMARY KEY);
+        CREATE TABLE book (id int PRIMARY KEY {"DEFERRABLE" if late else ""}, body text,
+                           author_id int REFERENCES author);
+        ALTER TABLE book ALTER body SET STORAGE EXTERNAL;
+        ALTER TABLE book REPLICA IDENTITY {identity};
+        INSERT INTO author VALUES (1), (2);
+        INSERT INTO book SELECT i, i || {_big('a')}, 1 + i % 2 FROM generate_series(1, 4) i;
+        INSERT INTO book SELECT i, i || {_big('a')}, 1 FROM generate_series(11, 14) i;
+        INSERT INTO book VALUES (21, 'twice', 1), (31, 'x', 1), (32, 'y', 2);
+    """, [
+        *(["UPDATE book SET id = id + 1 WHERE id < 20",  # 1 takes 2 before 2 takes 3
+           "UPDATE book SET id = 63 - id WHERE id IN (31, 32)"] if late else []),
+        "BEGIN; UPDATE book SET id = 0 WHERE id = 3; UPDATE book SET id = 3 WHERE id = 4; "
+        "UPDATE book SET id = 4 WHERE id = 0; COMMIT",
+        "BEGIN; UPDATE book SET id = 22 WHERE id = 21; UPDATE book SET id = 23 WHERE id = 22; COMMIT",
+        "BEGIN; INSERT INTO book VALUES (41, 'a', 1); UPDATE book SET id = 42 WHERE id = 41; COMMIT",
+    ], apply=lambda handler, events: handler.handle_batch(events))
+    assert captured == fresh and stats.deltas_failed == 0
+
+
+def test_keys_that_are_not_the_primary_key(source, writer, arango_test_db):
+    """A table without a primary key is keyed by every column, and a mapping can select a
+    UNIQUE key: any update can then change the key."""
+    def configure(config):
+        config.collections["person"].key_fields = ["email"]
+
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, """
+        CREATE TABLE city (id int PRIMARY KEY);
+        CREATE TABLE person (id int PRIMARY KEY, email text UNIQUE DEFERRABLE, city_id int REFERENCES city);
+        CREATE TABLE visit (city_id int REFERENCES city, note text);
+        ALTER TABLE person REPLICA IDENTITY FULL; ALTER TABLE visit REPLICA IDENTITY FULL;
+        INSERT INTO city VALUES (1), (2);
+        INSERT INTO person VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 1);
+        INSERT INTO visit VALUES (1, 'x'), (1, 'y');
+    """, [
+        "UPDATE person SET email = CASE email WHEN 'a' THEN 'b' ELSE 'a' END WHERE id < 3",
+        "UPDATE person SET email = 'd', city_id = 2 WHERE id = 3",
+        "UPDATE visit SET note = 'z' WHERE note = 'x'", "UPDATE visit SET city_id = 2 WHERE note = 'y'",
+    ], configure=configure, apply=lambda handler, events: handler.handle_batch(events))
+    assert captured == fresh and all(captured.values()) and stats.deltas_failed == 0
 
 
 #: A value of each type whose text can differ from what the driver returns, and some of the rest.

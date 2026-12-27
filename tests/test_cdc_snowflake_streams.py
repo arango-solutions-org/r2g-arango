@@ -435,6 +435,12 @@ class TestNoopUpdates:
                           new_row={"ID": 5, "ACCOUNT_ID": 2, "STATUS": "open"})
         assert not handler.is_noop_update(evt)
 
+    def test_the_same_edge_is_a_noop(self, schema, mapping, writer):
+        handler = CDCHandler(writer, schema, mapping, skip_noop_updates=True)
+        row = {"ID": 5, "ACCOUNT_ID": 1, "STATUS": "open"}
+        assert handler.is_noop_update(ChangeEvent(
+            operation=ChangeOperation.UPDATE, table_name="CASES", old_row=row, new_row=dict(row)))
+
     def test_off_by_default(self, schema, mapping, writer):
         handler = CDCHandler(writer, schema, mapping)
         handler.handle_event(self._update({"ID": 1, "NOTES": "x"}, {"ID": 1, "NOTES": "y"}))
@@ -670,6 +676,24 @@ class TestConsume:
         assert lst.handler.stats.noop_updates_skipped == 1
         assert conn.stream_rows["R2G_ACCOUNT"] == []
         assert result.watermarks["R2G_ACCOUNT"].events == 1
+
+    @pytest.mark.parametrize("read_with", ["stream", "changes"])
+    def test_rows_that_trade_a_selected_key_keep_their_documents(
+        self, schema, mapping, writer, read_with,
+    ):
+        """The rows of one read come in any order, so a key may be taken before it is left."""
+        mapping.collections["ACCOUNT"].key_fields = ["NAME"]
+        rows = [_row("DELETE", True, "a", ID=1, NAME="A"), _row("INSERT", True, "a", ID=1, NAME="B"),
+                _row("DELETE", True, "b", ID=2, NAME="B"), _row("INSERT", True, "b", ID=2, NAME="A")]
+        conn = _tables_conn(account_rows=rows)
+        lst = _listener(schema, mapping, writer, conn,
+                        changes_objects=["ACCOUNT"] if read_with == "changes" else [])
+        if read_with == "changes":
+            lst.poll_once()  # the first cycle records where to start
+            conn.changes["ACCOUNT"] = rows
+        lst.poll_once()
+        assert [c.args[1]["_key"] for c in writer.replace_document.call_args_list] == ["B", "A"]
+        writer.delete_document.assert_called_once_with("Account", "A")  # before "A" is written again
 
     def test_failed_delta_rolls_back_and_keeps_the_changes(self, schema, mapping, writer):
         writer.insert_document.side_effect = RuntimeError("arango down")

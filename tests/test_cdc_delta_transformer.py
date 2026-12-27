@@ -124,10 +124,87 @@ class TestUpdateTransform:
             new_row={"id": 5, "user_id": 2, "total": 99.99},
         )
         deltas = xform.transform(evt)
-        assert len(deltas) == 2
+        assert len(deltas) == 3
         edge_delta = deltas[1]
         assert edge_delta.operation == ArangoOperation.REPLACE
-        assert edge_delta.document["_to"] == "users/2"
+        assert edge_delta.document["_to"] == "users/2" and edge_delta.may_be_new
+        assert deltas[2].operation == ArangoOperation.DELETE and deltas[2].is_edge
+        assert deltas[2].key == "5_1"
+
+
+def _update(new: dict, old: dict | None = None, **kwargs) -> ChangeEvent:
+    return ChangeEvent(operation=ChangeOperation.UPDATE, table_name="orders", new_row=new,
+                       old_row=old, **kwargs)
+
+
+def _removals(deltas) -> list[tuple]:
+    return [(d.collection, d.key or (d.from_ref, d.keep_keys)) for d in deltas
+            if d.operation in (ArangoOperation.DELETE, ArangoOperation.DELETE_EDGES_FROM)]
+
+
+class TestWhatTheOldRowHad:
+    """Checked against a fresh load in tests/integration/test_pg_capture_live.py."""
+
+    NEW = {"id": 5, "user_id": 2, "total": 1}
+
+    @pytest.mark.parametrize(("new", "old", "removed"), [
+        ({}, {"id": 5, "user_id": 2, "total": 9}, []),
+        ({"user_id": None}, {"id": 5, "user_id": 1, "total": 1}, [("orders_to_users", "5_1")]),
+        ({}, {"id": 5, "user_id": None, "total": 1}, []),
+        ({}, {"id": 4, "user_id": 2, "total": 1}, [("orders", "4"), ("orders_to_users", "4_2")]),
+        ({}, {"id": 4}, [("orders", "4"), ("orders_to_users", ("orders/4", []))]),
+        ({}, None, [("orders_to_users", ("orders/5", ["5_2"]))]),
+        ({"user_id": None}, None, [("orders_to_users", ("orders/5", []))]),
+    ], ids=["same", "fk-null", "fk-was-null", "key", "key-only", "no-old-row", "no-old-row-fk-null"])
+    def test_is_removed_after_the_new_row_is_written(self, schema, config, new, old, removed):
+        deltas = DeltaTransformer(schema, config).transform(_update({**self.NEW, **new}, old))
+        assert _removals(deltas) == removed
+        assert _removals(deltas[len(deltas) - len(removed):]) == removed
+
+    def test_an_edge_that_may_not_exist_yet_is_marked(self, schema, config):
+        transform = DeltaTransformer(schema, config).transform
+        for old, new in ((None, True), ({"id": 5, "user_id": 1}, True), ({"id": 5, "user_id": 2}, False)):
+            assert transform(_update(self.NEW, old))[1].may_be_new is new
+
+    def test_a_foreign_key_inside_the_key_cannot_have_changed(self, schema, config):
+        schema.tables["orders"].primary_key = ["id", "user_id"]
+        assert _removals(DeltaTransformer(schema, config).transform(_update(self.NEW))) == []
+
+    def test_a_foreign_key_the_source_left_out_removes_nothing(self, schema, config):
+        event = _update({"id": 5, "total": 1}, unsent_columns=["user_id"])
+        assert _removals(DeltaTransformer(schema, config).transform(event)) == []
+
+    def test_a_delete_without_the_foreign_key_removes_every_edge(self, schema, config):
+        event = ChangeEvent(operation=ChangeOperation.DELETE, table_name="orders", old_row={"id": 5})
+        assert _removals(DeltaTransformer(schema, config).transform(event)) == [
+            ("orders", "5"), ("orders_to_users", ("orders/5", []))]
+
+    def test_edges_another_table_may_have_written_are_kept(self, schema, config, monkeypatch):
+        """Two tables in one document collection, with one edge collection."""
+        warned = []
+        monkeypatch.setattr("r2g.cdc.delta_transformer.logger.warning",
+                            lambda event, **k: warned.append((event, k["shared_with"])))
+        schema.tables["old_orders"] = schema.tables["orders"].model_copy(update={"name": "old_orders"})
+        config.collections["old_orders"] = CollectionMapping(
+            source_table="old_orders", target_collection="orders")
+        config.edges.append(config.edges[0].model_copy(update={"from_collection": "old_orders"}))
+        transformer = DeltaTransformer(schema, config)
+        for _ in range(2):
+            assert _removals(transformer.transform(_update(self.NEW))) == []
+        assert warned == [("cdc_old_edges_kept", ["old_orders"])]
+        config.collections["old_orders"].target_collection = "old_orders"  # now _from differs
+        assert _removals(DeltaTransformer(schema, config).transform(_update(self.NEW))) != []
+        config.collections["old_orders"].target_collection = "orders"
+        known = _update(self.NEW, {"id": 5, "user_id": 1})
+        assert _removals(transformer.transform(known)) == [("orders_to_users", "5_1")]
+
+
+    def test_the_shared_edge_collection_of_the_lpg_layout_is_matched_on_its_table(self, schema, config):
+        config.graph_layout = "lpg"
+        delta = DeltaTransformer(schema, config).transform(_update(self.NEW))[-1]
+        assert (delta.collection, delta.from_ref) == ("edges", "nodes/orders_5")
+        assert delta.match == {config.lpg.source_field: "orders"}
+        assert delta.keep_keys == ["orders_to_users_orders_5_users_2"]
 
 
 class TestDeleteTransform:
