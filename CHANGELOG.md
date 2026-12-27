@@ -81,7 +81,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`r2g mcp --transport sse --host 0.0.0.0` refused clients that used the machine's name or address**
   with HTTP 421. With a token, which such a server always has, it now answers to any name.
 - **A classified column kept every column of the same name from being sampled**, in other tables too.
-
+- **`--conflict-policy last_write_wins` let old changes overwrite newer ones (PRD P3.4).** Only an
+  INSERT was compared with the stored document, so an UPDATE or DELETE that arrived late was applied.
+  Positions were also compared as text, where `0/10000000` sorts before `0/9000000`, so a newer INSERT
+  could be skipped. All three operations are now compared, as numbers, and an INSERT stores its position
+  in `_r2g_lsn` as an UPDATE did. If you use this policy and moved the source to a new PostgreSQL
+  cluster, reload its tables: the new positions can be lower than the stored ones. The default,
+  `source_wins`, is not affected.
 - **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
   0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both
   plugins now log `cdc_truncate_not_carried` for each table. If you capture with `wal2json`, reload any

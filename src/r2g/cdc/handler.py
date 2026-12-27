@@ -149,7 +149,8 @@ class CDCHandler:
                 )
             elif delta.operation == ArangoOperation.DELETE:
                 ok = self.resolver.resolve_delete(
-                    self.writer, delta.collection, delta.effective_key,
+                    self.writer, delta.collection, delta.effective_key, lsn=lsn,
+                    shown_key=delta.shown_key,
                 )
             else:
                 self.writer.apply_delta(delta)

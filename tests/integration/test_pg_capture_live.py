@@ -16,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
+from r2g.cdc.conflict import ConflictPolicy
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.pg_listener import PGReplicationListener
 from r2g.config import ConfigManager
@@ -74,7 +75,9 @@ def _documents(db, config) -> dict[str, list[dict]]:
 
 
 def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str],
-                          plugin: str = "test_decoding", configure=lambda config: None):
+                          plugin: str = "test_decoding", configure=lambda config: None,
+                          policy: ConflictPolicy = ConflictPolicy.SOURCE_WINS,
+                          apply=lambda handler, events: handler.handle_events(events)):
     """Load the tables *ddl* makes, capture *changes*, then load again from scratch.
 
     Returns ``(documents after capture, documents after the fresh load, capture stats)``.
@@ -92,7 +95,7 @@ def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: lis
             StreamingPipeline(arango_writer=writer, schema=schema, config=config,
                               pg_conn_string=source, drop_collections=True).run()
 
-        handler = CDCHandler(writer, schema, config)
+        handler = CDCHandler(writer, schema, config, conflict_policy=policy)
         listener = PGReplicationListener(source, handler, plugin=plugin,
                                          slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
         try:
@@ -105,7 +108,7 @@ def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: lis
             load()
             for change in changes:
                 conn.execute(change)
-            handler.handle_events(listener.poll_once())
+            apply(handler, listener.poll_once())
         finally:
             listener.teardown()
         captured = _documents(db, config)
@@ -221,6 +224,32 @@ def test_a_truncate_is_logged(source, writer, arango_test_db, monkeypatch, plugi
     ], plugin=plugin)
     assert warned == [("cdc_truncate_not_carried", t) for t in ("a", "B b", "child", "B b")]
     assert [d["_key"] for d in captured["a"]] == ["1", "2", "3"] and stats.deltas_failed == 0
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+def test_last_write_wins_ignores_changes_that_arrive_late(source, writer, arango_test_db, plugin):
+    """All but each row's newest change is sent again, after it. The graph went back to the
+    older rows: only an insert was compared with the stored document."""
+    def apply(handler, events):
+        handler.handle_batch(events)
+        handler.handle_batch(events[:-2])  # the last statement changed both rows
+
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, """
+        CREATE TABLE author (id int PRIMARY KEY, name text);
+        CREATE TABLE book (id int PRIMARY KEY, title text, author_id int NOT NULL REFERENCES author);
+        INSERT INTO author VALUES (1, 'a'); INSERT INTO book VALUES (1, 'loaded', 1);
+    """, [
+        "INSERT INTO book VALUES (2, 'first', 1)",
+        "UPDATE book SET title = 'second'",
+        "DELETE FROM book WHERE id = 2",
+        "INSERT INTO book VALUES (2, 'again', 1)",
+        "UPDATE book SET title = title || '!'",
+    ], plugin=plugin, policy=ConflictPolicy.LAST_WRITE_WINS, apply=apply)
+    assert [d["title"] for d in captured["book"]] == ["second!", "again!"]
+    written = [d for name, docs in captured.items() if name != "author" for d in docs]
+    assert len(written) == 4 and all(d.pop("_r2g_lsn") for d in written)  # two books, two edges
+    assert captured == fresh
+    assert stats.deltas_skipped > 0 and stats.deltas_failed == 0
 
 
 #: A value of each type whose text can differ from what the driver returns, and some of the rest.

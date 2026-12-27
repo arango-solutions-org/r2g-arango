@@ -144,6 +144,21 @@ def test_an_error_that_names_another_document_is_not_logged_or_raised(monkeypatc
     assert SECRET not in str(log.mock_calls)
 
 
+@pytest.mark.parametrize("lsn", ["0/1", None, "no position"])
+@pytest.mark.parametrize("operation", ["INSERT", "UPDATE", "DELETE"])
+def test_a_change_that_is_out_of_date_or_has_no_position_does_not_log_the_row(monkeypatch, lsn, operation):
+    log = MagicMock()
+    monkeypatch.setattr(conflict, "logger", log)
+    schema, config = _parts(keyed=False)
+    writer = MagicMock()
+    writer.insert_document.side_effect = RuntimeError("unique constraint violated")
+    writer.get_document.return_value = {"_r2g_lsn": "0/9"}
+    cdc = CDCHandler(writer, schema, config, conflict_policy=ConflictPolicy.LAST_WRITE_WINS)
+    cdc.handle_event(_event(operation).model_copy(update={"lsn": lsn}))
+    assert log.mock_calls or (operation == "INSERT" and lsn == "0/1")
+    assert SECRET not in str(log.mock_calls)
+
+
 def test_arangodbs_own_error_is_raised_for_a_table_with_a_key():
     schema, config = _parts(keyed=True)
     writer, error = MagicMock(), RuntimeError("unique constraint violated - conflicting key: Ann")
