@@ -535,6 +535,15 @@ def transform_all(
         raise typer.Exit(code=1)
 
 
+_SCRIPT_PASSWORD = typer.Option(
+    "", "--password", "-p", envvar="ARANGO_PASSWORD",
+    help="Never written to the script, which reads ARANGO_PASSWORD when it runs",
+)
+_PASSWORD_NOT_WRITTEN = (
+    "The password is not in the script: set ARANGO_PASSWORD where you run it."
+)
+
+
 @app.command("generate-import")
 def generate_import(
     config_path: str = typer.Option(..., "--config", "-c", help="Mapping config YAML"),
@@ -548,7 +557,7 @@ def generate_import(
         envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
-    password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
+    password: str = _SCRIPT_PASSWORD,
     on_duplicate: str = typer.Option("ignore", "--on-duplicate", help="arangoimport --on-duplicate value"),
     graph_name: Optional[str] = typer.Option(
         None,
@@ -585,6 +594,8 @@ def generate_import(
         script_graph = graph_name if loader == "arangox" else None
         gen.generate_script(output, overwrite_on_initial=True, graph_name=script_graph)
         console.print(f"[green]Wrote import script:[/green] [bold]{output}[/bold]")
+        if password:
+            console.print(f"  [dim]{_PASSWORD_NOT_WRITTEN}[/dim]")
         if script_graph:
             console.print(f"  [dim]Named graph '{script_graph}' will be created after import[/dim]")
         elif graph_name:
@@ -615,7 +626,7 @@ def generate_csv_import(
         envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
-    password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
+    password: str = _SCRIPT_PASSWORD,
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="arangoimport --on-duplicate value"),
     graph_name: Optional[str] = typer.Option(
         None, "--graph-name", help="Create a named graph after import via Gharial API"
@@ -651,6 +662,8 @@ def generate_csv_import(
         )
         gen.generate_csv_script(output, overwrite_on_initial=True, graph_name=graph_name)
         console.print(f"[green]Wrote CSV import script:[/green] [bold]{output}[/bold]")
+        if password:
+            console.print(f"  [dim]{_PASSWORD_NOT_WRITTEN}[/dim]")
         for warning in gen.text_conversion_warnings():
             console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
         console.print(
