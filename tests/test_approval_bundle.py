@@ -12,6 +12,7 @@ import subprocess
 import zipfile
 
 import pytest
+import yaml
 from approval_bundle_support import SNOWFLAKE, SOURCE_URL, make_catalog, snowflake
 from typer.testing import CliRunner
 
@@ -20,7 +21,7 @@ from r2g import bundle_runtime as rt
 from r2g.approval_bundle import BundleError, build_bundle, open_bundle
 from r2g.config import ConfigManager
 from r2g.main import app
-from r2g.types import FieldExpression, SoftDelete
+from r2g.types import FieldExpression, MappingConfig, Schema, SoftDelete
 
 
 @pytest.fixture
@@ -184,6 +185,84 @@ def test_a_tampered_package_is_refused(package, change, message):
     _rezip(package, change)
     with pytest.raises(BundleError, match=message):
         open_bundle(package)
+
+
+def _rebuilt(package, change):
+    """``change`` the package's files, then write checksums that match them."""
+    def with_checksums(files):
+        change(files)
+        manifest = json.loads(files[ab.MANIFEST])
+        manifest["files"] = {n: {"sha256": ab.sha256(d), "size": len(d)} for n, d in files.items()
+                             if n not in (ab.MANIFEST, ab.CHECKSUMS)}
+        files[ab.MANIFEST] = ab._json(manifest)
+        files[ab.CHECKSUMS] = ab._checksums(files)
+    _rezip(package, with_checksums)
+
+
+def _json_edit(name, edit):
+    def change(files):
+        value = json.loads(files[name])
+        edit(value)
+        files[name] = ab._json(value)
+    return change
+
+
+def _swap(name, old, new):
+    def change(files):
+        assert old in files[name], files[name]
+        files[name] = files[name].replace(old, new, 1)
+    return change
+
+
+@pytest.mark.parametrize("change, message", [
+    # What runs is not what extract.sql shows.
+    (_json_edit("plan.json", lambda p: p["tables"][0].update(
+        sql=p["tables"][0]["sql"].replace('"NAME"', '"NAME", "SSN"'))), "plan.json"),
+    (_json_edit("plan.json", lambda p: p["tables"][0].update(
+        duplicate_key_sql='DELETE FROM "CRM"."SALES"."ACCOUNTS"')), "plan.json"),
+    (_json_edit("plan.json", lambda p: p["objects"][0].update(file="/tmp/elsewhere")), "plan.json"),
+    (_swap("extract.sql", b"SELECT", b"SELECT /* reviewed */"), "extract.sql"),
+    (lambda f: f.update({"import.sh": f["import.sh"] + b"curl example.test\n"}), "import.sh"),
+    (_swap("README.md", b"db.example.test", b"other.example.test"), "README.md"),
+    # The target the README and plan name is not the manifest's.
+    (_json_edit("manifest.json", lambda m: m["target"].update(endpoint="https://evil.test:8529")), "plan.json"),
+    (_json_edit("manifest.json", lambda m: m["target"].update(database="_system")), "_system"),
+    # The report hides a column that is loaded, or claims one was left out.
+    (_json_edit("preflight.json", lambda p: p.update(columns_left_out=["ACCOUNTS.NAME"])), "preflight.json"),
+    (_json_edit("preflight.json", lambda p: p.update(sensitive_columns_in_keys=["ACCOUNTS.SSN"])),
+     "preflight.json"),
+    (_json_edit("preflight.json", lambda p: p.pop("sensitive_threshold")), "cannot be read"),
+    # Two values for one name: a person may read the first, and the last is used.
+    (_swap("mapping.yaml", b"key_separator: _\n", b"key_separator: '-'\nkey_separator: _\n"), "mapping.yaml"),
+    (_swap("preflight.json", b"{\n", b'{\n  "sensitive_allowed": true,\n'), "preflight.json"),
+    (lambda f: f.update({"APPROVED.md": b"already reviewed"}), "does not write these files"),
+    (_json_edit("manifest.json", lambda m: m.update(r2g_version="0.23.0")), "built with r2g 0.23.0"),
+])
+def test_a_package_whose_files_disagree_is_refused(package, change, message):
+    """Each has checksums that match, so only reading the files against each other finds it."""
+    _rebuilt(package, change)
+    with pytest.raises(BundleError, match=message):
+        open_bundle(package)
+
+
+def test_a_sensitive_column_put_back_in_the_mapping_is_refused(package):
+    """A consistent plan that loads a column the report says was left out."""
+    def change(files):
+        mapping = MappingConfig.model_validate(yaml.safe_load(files["mapping.yaml"]))
+        mapping.collections["ACCOUNTS"].exclude_fields.remove("SSN")
+        manifest = json.loads(files["manifest.json"])
+        plan = ab.build_plan(mapping, Schema.model_validate_json(files["schema/snapshot.json"]),
+                             manifest["source"], manifest["target"], manifest["project"])
+        files["mapping.yaml"] = ConfigManager.dump_config(mapping).encode()
+        files.update(ab._derived_files(plan, mapping, manifest["project"]))
+    _rebuilt(package, change)
+    with pytest.raises(BundleError, match="preflight.json"):
+        open_bundle(package)
+
+
+def test_a_package_that_allows_sensitive_columns_opens(catalog, package):
+    package.write_bytes(build_bundle(catalog, "crm", snowflake=SNOWFLAKE, allow_sensitive=True).data)
+    assert "SSN" in open_bundle(package).plan["tables"][0]["columns"]
 
 
 def test_an_approval_covers_one_package_only(catalog, package, tmp_path):

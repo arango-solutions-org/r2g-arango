@@ -9,6 +9,9 @@ The content root is the SHA-256 of ``manifest.json``, which lists the SHA-256 of
 other file. Any changed input is a different root, so an approval of the old one does not
 cover it. The same inputs give the same ZIP, byte for byte.
 
+Opening a package builds its plan, queries, import commands and README again from its
+mapping and snapshot, and refuses it if any differs: what a person reviews is what runs.
+
 The checksums and the approval record catch mix-ups and changes. They are not a
 signature: someone who can rewrite the ZIP and the approval can make them agree.
 """
@@ -35,7 +38,12 @@ from r2g.config import ConfigManager, refuse_unreachable_edges, validate_config
 from r2g.connectors.base import quote_double
 from r2g.expressions import extract_bind_references
 from r2g.generators.arangoimport import IMPORT_GUARD, ArangoImportGenerator, _guarded
-from r2g.governance import DEFAULT_THRESHOLD, apply_sensitivity_gate, build_entitlement_report
+from r2g.governance import (
+    DEFAULT_THRESHOLD,
+    EntitlementReport,
+    apply_sensitivity_gate,
+    build_entitlement_report,
+)
 from r2g.keys import row_key_columns
 from r2g.ontology_import import OntologyImportError, compile_ontology_mapping, load_normalized_ontology
 from r2g.security import redact_connection_string, refuse_system_database, without_userinfo
@@ -58,6 +66,12 @@ PREFLIGHT = "preflight.json"
 EXTRACT_SQL = "extract.sql"
 IMPORT_SCRIPT = "import.sh"
 README = "README.md"
+
+#: Every file of a package but its ontology's.
+_PACKAGE_FILES = frozenset({
+    MANIFEST, CHECKSUMS, PLAN, SCHEMA_FILE, OVERLAY_FILE, MAPPING_FILE, PREFLIGHT, EXTRACT_SQL,
+    IMPORT_SCRIPT, README,
+})
 
 #: Set by ``r2g bundle load`` once its checks pass; the import script refuses without it.
 VERIFIED_ENV = "R2G_BUNDLE_CONTENT_ROOT"
@@ -379,6 +393,28 @@ r2g never deletes loaded data.
 SOURCE_ENV = "R2G_BUNDLE_SOURCE"
 
 
+def _derived_files(plan: dict[str, Any], mapping: MappingConfig, project: str) -> dict[str, bytes]:
+    """What a person reviews and what runs, all written from one plan."""
+    kinds = [o["kind"] for o in plan["objects"]]
+    source, target = plan["source"], plan["target"]
+    return {
+        PLAN: _json(plan),
+        EXTRACT_SQL: _extract_sql(plan).encode("utf-8"),
+        IMPORT_SCRIPT: _import_script(plan, mapping).encode("utf-8"),
+        README: _README.format(
+            project=project, tables=len(plan["tables"]), documents=kinds.count("document"),
+            edges=kinds.count("edge"), account=source["account"],
+            source_database=source["database"], schema=source["schema"],
+            endpoint=target["endpoint"], target_database=target["database"],
+            username=target["username"], version=__version__, source_env=SOURCE_ENV,
+        ).encode("utf-8"),
+    }
+
+
+def _sensitive_keys(report: EntitlementReport) -> list[str]:
+    return sorted({f"{k.source_table}.{k.column}" for k in report.key_exposures})
+
+
 # ── Building ─────────────────────────────────────────────────────────
 
 
@@ -461,7 +497,7 @@ def build_bundle(
     report = build_entitlement_report(saved, schema, threshold=threshold, project=project_name)
     mapping, excluded = apply_sensitivity_gate(saved, report, allow_sensitive=allow_sensitive)
     left_out = sorted({f"{f.source_table}.{c}" for f in excluded for c in f.source_columns})
-    in_keys = sorted({f"{k.source_table}.{k.column}" for k in report.key_exposures})
+    in_keys = _sensitive_keys(report)
 
     source_id = _source_identity(source, snapshot, snowflake or {})
     target_id = _target_identity(catalog, project)
@@ -478,7 +514,7 @@ def build_bundle(
         files[OVERLAY_FILE] = _json(source.key_overlay)
     files[SCHEMA_FILE] = _json(schema.model_dump(mode="json"))
     files[MAPPING_FILE] = ConfigManager.dump_config(mapping).encode("utf-8")
-    files[PLAN] = _json(plan)
+    files.update(_derived_files(plan, mapping, project.name))
     files[PREFLIGHT] = _json({
         "reconciliation": _checked_ontology(catalog, project, snapshot, saved),
         "sensitive_threshold": threshold,
@@ -486,16 +522,6 @@ def build_bundle(
         "columns_left_out": left_out,
         "sensitive_columns_in_keys": in_keys,
     })
-    files[EXTRACT_SQL] = _extract_sql(plan).encode("utf-8")
-    files[IMPORT_SCRIPT] = _import_script(plan, mapping).encode("utf-8")
-    kinds = [o["kind"] for o in plan["objects"]]
-    files[README] = _README.format(
-        project=project.name, tables=len(plan["tables"]), documents=kinds.count("document"),
-        edges=kinds.count("edge"), account=source_id["account"],
-        source_database=source_id["database"], schema=source_id["schema"],
-        endpoint=target_id["endpoint"], target_database=target_id["database"],
-        username=target_id["username"], version=__version__, source_env=SOURCE_ENV,
-    ).encode("utf-8")
 
     manifest = _json({
         "format": BUNDLE_FORMAT,
@@ -598,7 +624,72 @@ def open_bundle(path: str | Path) -> Bundle:
         changed.append(CHECKSUMS)
     if changed:
         raise BundleError(f"Changed after the package was built: {', '.join(changed)}")
-    return Bundle(files, manifest, sha256(files[MANIFEST]))
+    bundle = Bundle(files, manifest, sha256(files[MANIFEST]))
+    built = manifest.get("r2g_version")
+    if built != __version__:
+        raise BundleError(
+            f"The package was built with r2g {built}, and this is {__version__}. Only that "
+            f"version can check it: pip install 'r2g-arango[snowflake]=={built}'"
+        )
+    try:
+        _check_consistent(bundle)
+    except BundleError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError, yaml.YAMLError) as exc:
+        # The kind only: the text may quote the file.
+        raise BundleError(f"The package's files cannot be read ({type(exc).__name__})") from exc
+    return bundle
+
+
+def _check_consistent(bundle: Bundle) -> None:
+    """Refuse a package whose files do not all follow from its mapping and snapshot.
+
+    The checksums say only that the files are the ones the manifest lists. A package whose
+    ``extract.sql`` shows one query while ``plan.json`` runs another has good checksums too.
+    """
+    files, manifest = bundle.files, bundle.manifest
+    other = sorted(
+        name for name in files
+        if name not in _PACKAGE_FILES and not (manifest["ontology"] and name.startswith("ontology/"))
+    )
+    if other:
+        raise BundleError(f"r2g does not write these files: {', '.join(other)}")
+    mapping, preflight = bundle.mapping, bundle.preflight
+    # A name given twice in a file is read as its last value, whichever one a person sees.
+    wrong = [name for name in (MANIFEST, SCHEMA_FILE, OVERLAY_FILE, PREFLIGHT)
+             if name in files and _json(json.loads(files[name])) != files[name]]
+    if ConfigManager.dump_config(mapping).encode("utf-8") != files[MAPPING_FILE]:
+        wrong.append(MAPPING_FILE)
+    try:
+        refuse_system_database(manifest["target"]["database"])
+    except ValueError as err:
+        raise BundleError(str(err)) from err
+    plan = build_plan(mapping, bundle.schema, manifest["source"], manifest["target"], manifest["project"])
+    wrong += [name for name, data in _derived_files(plan, mapping, manifest["project"]).items()
+              if files[name] != data]
+    if not _preflight_holds(preflight, mapping, bundle.schema):
+        wrong.append(PREFLIGHT)
+    if wrong:
+        raise BundleError(
+            "These files are not what the package's mapping and snapshot give: "
+            + ", ".join(sorted(set(wrong)))
+        )
+
+
+def _preflight_holds(preflight: dict[str, Any], mapping: MappingConfig, schema: Schema) -> bool:
+    """Whether the report is true of the packaged mapping: every sensitive column still
+    loaded is one it names, and every column it says was left out is."""
+    allowed, left_out = preflight["sensitive_allowed"], preflight["columns_left_out"]
+    report = build_entitlement_report(mapping, schema, threshold=preflight["sensitive_threshold"])
+    _, still_loaded = apply_sensitivity_gate(mapping, report, allow_sensitive=allowed)
+    excluded = {f"{cm.source_table}.{col}" for cm in mapping.collections.values()
+                for col in cm.exclude_fields}
+    return (
+        isinstance(allowed, bool)
+        and not still_loaded
+        and preflight["sensitive_columns_in_keys"] == _sensitive_keys(report)
+        and set(left_out) <= (set() if allowed else excluded)
+    )
 
 
 # ── Approval ─────────────────────────────────────────────────────────
