@@ -920,7 +920,7 @@ r2g cdc-start --pg-conn "..." schema.json mapping.yaml --database mydb \
 | Policy | Behaviour |
 | :--- | :--- |
 | `source_wins` (default) | PostgreSQL is the source of truth. INSERT duplicates become upserts; REPLACE on missing documents falls back to insert; DELETE is idempotent. |
-| `last_write_wins` | Skips an INSERT, UPDATE or DELETE whose log position (LSN) is older than the one stored in the document's `_r2g_lsn` field. An UPDATE whose document is missing is skipped too. |
+| `last_write_wins` | Skips an INSERT, UPDATE or DELETE whose log position (LSN) is older than the one stored in the document's `_r2g_lsn` field. An UPDATE whose document is missing writes it. |
 | `log_and_skip` | Logs every conflict as a warning, skips the write, and continues processing. Useful for monitoring conflict frequency. |
 | `fail` | Raises an error on the first conflict. Use when conflicts indicate a bug. |
 
@@ -928,8 +928,7 @@ A conflict summary table is printed at the end of each CDC session showing count
 
 Limits of `last_write_wins`:
 
-- An UPDATE that changes a primary key, or fills in a foreign key that was NULL, needs a document or edge that is not there yet. It is skipped and counted as `replace_missing`; `source_wins` writes it.
-- A deleted document leaves no position behind, so an INSERT that arrives late creates it again.
+- A deleted document leaves no position behind, so an INSERT or UPDATE that arrives late creates it again.
 - A document that a bulk load wrote has no position, so it accepts the next change.
 - A change without a position (a Kafka message with no `lsn`) is applied, and r2g logs `cdc_change_without_position` once.
 - Positions compare only within one PostgreSQL cluster. After you move the source to a new cluster, reload the tables: its positions can start lower, and its changes would be skipped as old.

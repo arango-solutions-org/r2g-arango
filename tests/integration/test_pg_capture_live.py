@@ -252,6 +252,25 @@ def test_last_write_wins_ignores_changes_that_arrive_late(source, writer, arango
     assert stats.deltas_skipped > 0 and stats.deltas_failed == 0
 
 
+@pytest.mark.parametrize("policy", [ConflictPolicy.SOURCE_WINS, ConflictPolicy.LAST_WRITE_WINS])
+def test_an_update_writes_what_was_not_there_yet(source, writer, arango_test_db, policy):
+    """A foreign key that was NULL has no edge to replace, and a new primary key no document.
+    last_write_wins skipped both as missing."""
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, """
+        CREATE TABLE author (id int PRIMARY KEY, name text);
+        CREATE TABLE book (id int PRIMARY KEY, author_id int REFERENCES author);
+        INSERT INTO author VALUES (1, 'a'), (2, 'b'); INSERT INTO book VALUES (1, NULL);
+    """, [
+        "UPDATE book SET author_id = 1",
+        "UPDATE author SET id = 3 WHERE id = 2",
+    ], policy=policy)
+    for doc in (d for docs in captured.values() for d in docs):
+        doc.pop("_r2g_lsn", None)
+    assert [d for d in captured["author"] if d["_key"] != "2"] == fresh["author"]  # 2 stays under every policy
+    captured.pop("author"), fresh.pop("author")
+    assert captured == fresh and all(captured.values()) and stats.deltas_skipped == 0
+
+
 #: A value of each type whose text can differ from what the driver returns, and some of the rest.
 KEYS = {
     "num": ("numeric(10,2)", "1.50", "20.00"), "tiny": ("numeric", "0.00000001", "3"),

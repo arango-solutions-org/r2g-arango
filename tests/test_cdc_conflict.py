@@ -236,6 +236,14 @@ class TestLastWriteWins:
         call_args = mock_writer.replace_document.call_args[0]
         assert call_args[1]["_r2g_lsn"] == "0/200"
 
+    def test_missing_replace_inserts(self, mock_writer):
+        mock_writer.replace_document.side_effect = Exception("document not found (1202)")
+        resolver = ConflictResolver(ConflictPolicy.LAST_WRITE_WINS)
+        assert resolver.resolve_replace(mock_writer, "users", {"_key": "1"}, lsn="0/200") is True
+        mock_writer.insert_document.assert_called_once_with("users", {"_key": "1", "_r2g_lsn": "0/200"})
+        assert resolver.log.events[0].conflict_type == ConflictType.REPLACE_MISSING
+        assert resolver.log.events[0].resolution == "inserted (was missing)"
+
     def test_insert_stamps_lsn(self, mock_writer):
         # Without it, an older update has nothing to be compared with.
         ConflictResolver(ConflictPolicy.LAST_WRITE_WINS).resolve_insert(

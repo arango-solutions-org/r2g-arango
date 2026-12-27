@@ -219,7 +219,9 @@ class ConflictResolver:
                 details=str(exc),
             )
 
-            if self.policy == ConflictPolicy.SOURCE_WINS:
+            # Missing is the normal state of a document whose key just changed, and of an
+            # edge whose foreign key was NULL, so last_write_wins writes it too.
+            if self.policy in (ConflictPolicy.SOURCE_WINS, ConflictPolicy.LAST_WRITE_WINS):
                 writer.insert_document(collection, document)
                 if keep_fields:
                     logger.warning(
@@ -233,10 +235,7 @@ class ConflictResolver:
                 self.log.record(conflict)
                 return True
 
-            if self.policy in (
-                ConflictPolicy.LAST_WRITE_WINS,
-                ConflictPolicy.LOG_AND_SKIP,
-            ):
+            if self.policy == ConflictPolicy.LOG_AND_SKIP:
                 conflict.resolved = True
                 conflict.resolution = "skipped (target missing)"
                 self.log.record(conflict)
