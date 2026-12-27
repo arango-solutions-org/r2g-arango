@@ -284,6 +284,7 @@ class MappingVisualizer:
             "TABLES_DATA": _script_json(tables_data),
             "EDGES_DATA": _script_json(edges_data),
             "CONFIG_DATA": _script_json(config_data),
+            "SAVED_MAPPING": _script_json(self.config.model_dump(mode="json")),
             "GENERATED_AT": generated_at,
             "STATS": _script_json({
                 "tables": len(self.schema.tables),
@@ -645,6 +646,7 @@ const graphData = /* __GRAPH_DATA__ */;
 const tablesData = /* __TABLES_DATA__ */;
 const edgesData = /* __EDGES_DATA__ */;
 const configData = /* __CONFIG_DATA__ */;
+const savedMapping = /* __SAVED_MAPPING__ */;
 const stats = /* __STATS__ */;
 const generatedAt = "/* __GENERATED_AT__ */";
 
@@ -903,89 +905,49 @@ function renderEditor() {
   });
 }
 
-function toYaml(obj, indent) {
-  indent = indent || 0;
-  const pad = "  ".repeat(indent);
-  if (obj === null || obj === undefined) return pad + "null\n";
-  if (typeof obj === "boolean") return obj ? "true" : "false";
-  if (typeof obj === "number") return String(obj);
-  if (typeof obj === "string") {
-    if (/[:\[\]{},#&*!|>'"%@`\n]/.test(obj) || obj === "" || obj.trim() !== obj)
-      return JSON.stringify(obj);
-    return obj;
-  }
-  if (Array.isArray(obj)) {
-    if (obj.length === 0) return "[]\n";
-    let s = "\n";
-    obj.forEach(item => {
-      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
-        const keys = Object.keys(item);
-        s += pad + "- " + keys[0] + ": " + toYaml(item[keys[0]], indent + 2) + "\n";
-        keys.slice(1).forEach(k => {
-          s += pad + "  " + k + ": " + toYaml(item[k], indent + 2) + "\n";
-        });
-      } else {
-        s += pad + "- " + toYaml(item, indent + 1) + "\n";
-      }
-    });
-    return s;
-  }
-  if (typeof obj === "object") {
-    const keys = Object.keys(obj);
-    if (keys.length === 0) return "{}\n";
-    let s = "\n";
-    keys.forEach(k => {
-      const v = obj[k];
-      if (v === null || v === undefined) return;
-      if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0) {
-        s += pad + k + ":" + toYaml(v, indent + 1);
-      } else if (Array.isArray(v) && v.length > 0) {
-        s += pad + k + ":" + toYaml(v, indent + 1);
-      } else if (Array.isArray(v) && v.length === 0) {
-        s += pad + k + ": []\n";
-      } else if (typeof v === "object" && Object.keys(v).length === 0) {
-        s += pad + k + ": {}\n";
-      } else {
-        s += pad + k + ": " + toYaml(v, indent + 1) + "\n";
-      }
-    });
-    return s;
-  }
-  return String(obj);
+// One key or value. Written bare only when no reader could take it for anything but text:
+// a name with a line break or a colon in it would otherwise add settings of its own.
+function yamlScalar(value) {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  const text = String(value);
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(text) && !/^(y|n|yes|no|on|off|true|false|null)$/i.test(text))
+    return text;
+  return JSON.stringify(text).replace(/[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
+function toYaml(value, indent) {
+  const pad = "  ".repeat(indent);
+  if (value === null || typeof value !== "object") return " " + yamlScalar(value) + "\n";
+  if (Array.isArray(value)) {
+    if (value.length === 0) return " []\n";
+    return "\n" + value.map(item => pad + "-" + toYaml(item, indent + 1)).join("");
+  }
+  const entries = Object.entries(value);
+  if (entries.length === 0) return " {}\n";
+  return "\n" + entries.map(([k, v]) => pad + yamlScalar(k) + ":" + toYaml(v, indent + 1)).join("");
+}
+
+// The whole saved mapping with this page's edits, so that nothing the page does not show,
+// such as a field's masking expression, is lost from the exported file.
 function exportYaml() {
-  const out = {
-    source_schema: editState.sourceSchema,
-    key_separator: editState.keySeparator,
-    collections: {},
-    edges: [],
-  };
-  if (Object.keys(editState.typeOverrides || {}).length > 0) {
-    out.type_overrides = editState.typeOverrides;
-  }
+  const out = JSON.parse(JSON.stringify(savedMapping));
   for (const [key, c] of Object.entries(editState.collections)) {
-    const entry = {
-      source_table: c.sourceTable,
-      target_collection: c.targetCollection,
-      collection_type: c.collectionType,
-      is_join_table: c.isJoinTable,
-    };
-    if (Object.keys(c.fieldMappings || {}).length > 0) entry.field_mappings = c.fieldMappings;
-    if ((c.excludeFields || []).length > 0) entry.exclude_fields = c.excludeFields;
-    if (c.includeFields) entry.include_fields = c.includeFields;
-    out.collections[key] = entry;
-  }
-  editState.edges.forEach(e => {
-    out.edges.push({
-      edge_collection: e.edgeCollection,
-      from_collection: e.fromCollection,
-      to_collection: e.toCollection,
-      from_field: e.fromField,
-      to_field: e.toField,
+    const saved = out.collections[key];
+    out.edges.forEach(e => {  // an end that names this collection follows its new name
+      for (const end of ["from", "to"]) {
+        if (e[end + "_collection"] === saved.source_table
+            && e[end + "_target_collection"] === savedMapping.collections[key].target_collection)
+          e[end + "_target_collection"] = c.targetCollection;
+      }
     });
-  });
-  return toYaml(out, 0).trim() + "\n";
+    saved.target_collection = c.targetCollection;
+    saved.is_join_table = c.isJoinTable;
+    saved.exclude_fields = c.excludeFields || [];
+  }
+  editState.edges.forEach((e, i) => { out.edges[i].edge_collection = e.edgeCollection; });
+  return toYaml(out, 0).trimStart();
 }
 
 document.getElementById("btn-export").addEventListener("click", () => {

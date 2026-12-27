@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 
 import pytest
+import yaml
 
 from r2g.config import ConfigManager
 from r2g.generators.visualizer import MappingVisualizer
@@ -417,3 +420,59 @@ def test_markup_is_built_from_escaped_names():
     for literal in literals:
         for value in re.findall(r"\$\{((?:[^{}`]|`[^`]*`)*)\}", literal):
             assert value.startswith("esc(") or own.fullmatch(value), value
+
+
+ODD = ["plain", "a\n    exclude_fields: []", "x: y", "yes", "NO", "null", "~", "1", "1e3", "2026-01-01",
+       "", " lead", "- x", "# c", "a\x85b", "b\u2028c", "\x7f", "\ufeff", 'q"uo\\te', "{}", "名前", "😀", "&a", "0x1"]
+
+
+def _exported(config, schema, tmp_path, edit=""):
+    """What the page's Export button writes, run by Node from the page itself."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs Node")
+    page = MappingVisualizer(schema, config).generate(str(tmp_path / "m.html"))
+    data = "".join(re.findall(r"^const (?:configData|savedMapping) = .*;\n", page, re.M))
+    code = page[page.index("// One key or value."):page.index('document.getElementById("btn-export")')]
+    script = (f"{data}const editState = JSON.parse(JSON.stringify(configData));\n{code}\n{edit}\n"
+              "process.stdout.write(exportYaml());")
+    path = tmp_path / "export.js"
+    path.write_text(script, encoding="utf-8")
+    done = subprocess.run([node, str(path)], capture_output=True, check=True)
+    return MappingConfig.model_validate(yaml.safe_load(done.stdout.decode("utf-8")))
+
+
+def _odd_mapping():
+    from r2g.masking import make_mask_expression
+    from r2g.types import SoftDelete
+
+    schema = Schema(tables={n: Table(name=n, primary_key=[n], columns=[
+        Column(name=c, data_type="text") for c in ODD]) for n in ODD})
+    config = MappingConfig(
+        collections={n: CollectionMapping(
+            source_table=n, target_collection=n, field_mappings={c: c for c in ODD},
+            exclude_fields=[n], field_expressions=[make_mask_expression(n or "plain", "hash")],
+            soft_delete=SoftDelete(column=n), key_fields=[n], insert_only=True) for n in ODD},
+        edges=[EdgeDefinition(edge_collection=n, from_collection=n, to_collection="plain",
+                              from_fields=[n, "plain"], to_fields=["plain", n],
+                              from_target_collection=n) for n in ODD])
+    return config, schema
+
+
+def test_an_exported_mapping_is_the_saved_one(tmp_path):
+    """Every name as it is, and every setting, a mask included."""
+    config, schema = _odd_mapping()
+    assert _exported(config, schema, tmp_path).model_dump() == config.model_dump()
+
+
+def test_an_exported_mapping_has_the_pages_edits_and_no_other(tmp_path):
+    config, schema = _odd_mapping()
+    found = _exported(config, schema, tmp_path, """
+        const c = editState.collections["plain"];
+        c.targetCollection = "yes: no"; c.isJoinTable = true; c.excludeFields = [];
+        editState.edges[1].edgeCollection = "renamed";""")
+    edited = config.collections["plain"]
+    edited.target_collection, edited.is_join_table, edited.exclude_fields = "yes: no", True, []
+    config.edges[0].from_target_collection = "yes: no"
+    config.edges[1].edge_collection = "renamed"
+    assert found.model_dump() == config.model_dump()
