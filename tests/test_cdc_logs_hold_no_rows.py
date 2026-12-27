@@ -4,6 +4,7 @@ which is the whole row."""
 
 from __future__ import annotations
 
+import traceback
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,9 +12,11 @@ from pydantic import ValidationError
 
 from r2g.cdc import conflict, handler, kafka_parser
 from r2g.cdc.conflict import ConflictPolicy
-from r2g.cdc.delta_transformer import DeltaTransformer
+from r2g.cdc.delta_transformer import DeltaTransformer, OwnedScope
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ArangoDelta, ChangeEvent, ChangeOperation, TransactionBatch
+from r2g.cdc.polled_capture import BatchNotAppliedError, sweep_owned
+from r2g.connectors import arango_writer
 from r2g.types import CollectionMapping, Column, EdgeDefinition, MappingConfig, Schema, Table
 
 SECRET = "111-22-3333"
@@ -62,13 +65,13 @@ def test_a_message_that_does_not_validate_is_not_repeated(model, given):
 def test_an_operation_that_is_no_code_is_not_logged(monkeypatch):
     log = MagicMock()
     monkeypatch.setattr(kafka_parser, "logger", log)
-    long = f"the row is {SECRET}"
-    kafka_parser.DebeziumParser().parse({"op": long, "after": {}})
-    kafka_parser.FlatJsonParser().parse({"operation": long, "table_name": "t"})
+    for row_value in (f"the row is {SECRET}", "Ann Smith"):  # a column may be called "op"
+        kafka_parser.DebeziumParser().parse({"op": row_value, "after": {}})
+        kafka_parser.FlatJsonParser().parse({"operation": row_value, "table_name": "t"})
     assert log.warning.called and log.debug.called
-    assert SECRET not in str(log.mock_calls)
-    kafka_parser.DebeziumParser().parse({"op": "zz"})
-    assert "zz" in str(log.mock_calls)
+    assert SECRET not in str(log.mock_calls) and "Ann" not in str(log.mock_calls)
+    kafka_parser.DebeziumParser().parse({"op": "z"})
+    assert "op='z'" in str(log.mock_calls)
 
 
 @pytest.mark.parametrize("keyed, key_fields, holds", [
@@ -112,6 +115,81 @@ def test_no_conflict_or_failure_logs_the_row(monkeypatch, policy, says, operatio
         assert SECRET in delta.effective_key
         cdc.apply_delta(delta)
     assert log.mock_calls and SECRET not in str(log.mock_calls)
+
+
+@pytest.mark.parametrize("policy", list(ConflictPolicy))
+@pytest.mark.parametrize("table", ["people", "notes"])
+def test_an_error_that_names_another_document_is_not_logged_or_raised(monkeypatch, policy, table):
+    """A unique index names the document it found, and an edge error an end of the edge.
+    Under ``fail`` the listener logs what is raised."""
+    log = MagicMock()
+    monkeypatch.setattr(handler, "logger", log)
+    monkeypatch.setattr(conflict, "logger", log)
+    schema, config = _parts(keyed=False)
+    writer = MagicMock()
+    error = RuntimeError(f"unique constraint violated - conflicting key: {SECRET}_Bob")
+    writer.insert_document.side_effect = writer.replace_document.side_effect = error
+    cdc = CDCHandler(writer, schema, config, conflict_policy=policy)
+    for delta in cdc.transformer.transform(_event("INSERT", table)):
+        if not delta.key_holds_row:
+            continue  # ArangoDB's error for a table with a key is its own to tell
+        try:
+            cdc.apply_delta(delta)
+        except Exception as exc:  # noqa: BLE001
+            assert policy is ConflictPolicy.FAIL
+            assert SECRET not in "".join(traceback.format_exception(exc))
+            assert delta.shown_key in str(exc)
+        else:
+            assert policy is not ConflictPolicy.FAIL
+    assert SECRET not in str(log.mock_calls)
+
+
+def test_arangodbs_own_error_is_raised_for_a_table_with_a_key():
+    schema, config = _parts(keyed=True)
+    writer, error = MagicMock(), RuntimeError("unique constraint violated - conflicting key: Ann")
+    writer.insert_document.side_effect = error
+    with pytest.raises(RuntimeError) as caught:
+        CDCHandler(writer, schema, config, conflict_policy=ConflictPolicy.FAIL).handle_event(
+            _event("INSERT"))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("lpg", [False, True])
+def test_a_resync_that_cannot_delete_an_edge_does_not_log_its_key(monkeypatch, lpg):
+    """The table it is from has a key; the one it points at has none."""
+    log = MagicMock()
+    monkeypatch.setattr(handler, "logger", log)
+    schema, config = _parts(keyed=False)
+    if lpg:
+        config = config.model_copy(update={"graph_layout": "lpg"})
+    stale = f"1_{SECRET}_Ann"
+    writer = MagicMock()
+    writer.db.aql.execute.side_effect = lambda q, bind_vars, **_: iter([stale])
+    writer.delete_document.side_effect = lambda _c, key: (_ for _ in ()).throw(RuntimeError(f"no {key}"))
+    cdc = CDCHandler(writer, schema, config)
+    edges = [s for s in cdc.transformer.owned_scopes("notes") if s.is_edge]
+    assert edges and all(s.key_holds_row for s in edges)
+    monkeypatch.setattr(cdc.transformer, "owned_scopes", lambda _table: [
+        s for s in edges] + [OwnedScope("Notes", False)])
+    writer.db.aql.execute.side_effect = lambda q, bind_vars, **_: iter(
+        [stale] if bind_vars["@c"] == edges[0].collection else [])
+    with pytest.raises(BatchNotAppliedError) as caught:
+        sweep_owned(cdc, "notes", {"Notes": {"1"}}, 1)
+    assert "cdc_delta_failed" in str(log.mock_calls)
+    assert SECRET not in f"{log.mock_calls}{caught.value}"
+
+
+def test_the_writers_debug_lines_hold_no_key(monkeypatch):
+    log = MagicMock()
+    monkeypatch.setattr(arango_writer, "logger", log)
+    writer = arango_writer.ArangoWriter(endpoint="http://127.0.0.1:9", database="g",
+                                        username="u", password="p", max_retries=0)
+    writer._db = MagicMock()
+    writer._db.aql.execute.side_effect = lambda *_a, **_k: iter([{"_key": SECRET}])
+    writer.insert_document("People", {"_key": SECRET})
+    writer.replace_document("People", {"_key": SECRET})
+    writer.delete_document("People", SECRET)
+    assert len(log.debug.mock_calls) >= 3 and SECRET not in str(log.mock_calls)
 
 
 def test_the_operation_is_still_the_enum():

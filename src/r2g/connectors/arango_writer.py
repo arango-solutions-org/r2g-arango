@@ -249,8 +249,7 @@ class ArangoWriter:
                 "replace",
                 collection_name,
             )
-        logger.debug("arango_doc_replace", collection=collection_name,
-                     key=document.get("_key"))
+        logger.debug("arango_doc_replace", collection=collection_name)
         return cast("dict[str, Any]", rows[0])
 
     def get_document(
@@ -283,8 +282,7 @@ class ArangoWriter:
         variable, for the reason :meth:`replace_document` gives.
         """
         deleted = self.delete_keys(collection_name, [key]) > 0
-        logger.debug("arango_doc_deleted", collection=collection_name, key=key,
-                     deleted=deleted)
+        logger.debug("arango_doc_deleted", collection=collection_name, deleted=deleted)
         return deleted
 
     def delete_keys(self, collection_name: str, keys: Sequence[str]) -> int:
@@ -346,11 +344,8 @@ class ArangoWriter:
             try:
                 coll = self.db.collection(collection_name)
                 result = coll.insert(document, overwrite=False, silent=False)
-                logger.debug(
-                    "arango_doc_insert",
-                    collection=collection_name,
-                    key=document.get("_key"),
-                )
+                # Without the key, which for a table with no identity is the whole row.
+                logger.debug("arango_doc_insert", collection=collection_name)
                 return result  # type: ignore[return-value]
             except Exception as exc:
                 last_exc = exc

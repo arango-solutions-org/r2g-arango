@@ -52,8 +52,9 @@ _DEBEZIUM_UNAVAILABLE: tuple[Any, ...] = (
 
 
 def _shown_op(op: object) -> str:
-    """An operation code a message gave, for a log: a longer one is not a code."""
-    return op if isinstance(op, str) and len(op) <= 10 else type(op).__name__
+    """An operation code a message gave, for a log. Debezium's are one letter; anything
+    longer may be a column of the row that is called ``op``."""
+    return op if isinstance(op, str) and len(op) == 1 else type(op).__name__
 
 
 class DebeziumParser:

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from r2g.keys import shown_key
+from r2g.security import error_number
 
 # A validation error repeats what it was given, and these are given rows.
 _NO_VALUES_IN_ERRORS = ConfigDict(hide_input_in_errors=True)
@@ -110,9 +111,9 @@ class ArangoDelta(BaseModel):
         return shown_key(self.effective_key, holds_row=self.key_holds_row)
 
     def shown_error(self, err: Exception) -> str:
-        """``err`` for a log: ArangoDB's errors name the key."""
-        key = self.effective_key
-        return str(err).replace(key, self.shown_key) if self.key_holds_row and key else str(err)
+        """``err`` for a log. ArangoDB's errors name keys: this one, that of the document a
+        unique index found, or an edge's ends."""
+        return error_number(err) if self.key_holds_row else str(err)
 
     @property
     def effective_key(self) -> str:

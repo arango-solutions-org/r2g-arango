@@ -59,6 +59,11 @@ class CDCStats:
         }
 
 
+class ChangeNotAppliedError(RuntimeError):
+    """A change that could not be written, under the ``fail`` policy, for a table whose keys
+    are whole rows: it stands for ArangoDB's error, whose text would repeat one."""
+
+
 class CDCHandler:
     """Stateful handler that transforms and applies CDC events.
 
@@ -165,6 +170,10 @@ class CDCHandler:
                 error=delta.shown_error(exc),
             )
             if self.resolver.policy == ConflictPolicy.FAIL:
+                if delta.key_holds_row:  # whoever catches this logs its text
+                    raise ChangeNotAppliedError(
+                        f"{delta.collection}: {delta.operation.value} of {delta.shown_key} "
+                        f"failed: {delta.shown_error(exc)}") from None
                 raise
             return False
 
@@ -217,6 +226,10 @@ class CDCHandler:
                 error=delta.shown_error(exc),
             )
             if self.resolver.policy == ConflictPolicy.FAIL:
+                if delta.key_holds_row:  # whoever catches this logs its text
+                    raise ChangeNotAppliedError(
+                        f"{delta.collection}: {delta.operation.value} of {delta.shown_key} "
+                        f"failed: {delta.shown_error(exc)}") from None
                 raise
             return False
 

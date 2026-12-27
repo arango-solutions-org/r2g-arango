@@ -27,6 +27,7 @@ from r2g.connectors.session import SourceSession
 from r2g.freshness import strip_fingerprints
 from r2g.keys import UnkeyableRowError
 from r2g.log import get_logger
+from r2g.security import error_number
 from r2g.soft_delete import SoftDeletes
 from r2g.topo_sort import topological_sort_tables
 from r2g.transformers.edge_transformer import EdgeTransformer
@@ -70,14 +71,6 @@ class PlannedWrite:
     collection: str
     #: Where the documents land: the same name, or the shared LPG collection.
     physical: str
-
-
-def _error_number(err: Exception) -> str:
-    """Which error ArangoDB gave, without its text."""
-    code, status = getattr(err, "error_code", None), getattr(err, "http_code", None)
-    if isinstance(code, int):
-        return f"ArangoDB error {code} (HTTP {status})"
-    return type(err).__name__
 
 
 class DelegationError(ValueError):
@@ -427,7 +420,7 @@ class StreamingPipeline:
         except Exception as exc:  # noqa: BLE001
             # What the expression raised may repeat a value (ASSERT, TOKENS), so only the
             # error's number is told; the dead-letter file keeps the text.
-            what = _error_number(exc)
+            what = error_number(exc)
             reason = f"AQL delegation failed, batch not loaded: {what}"
             with self._lock:
                 errs = self.errors.setdefault(collection, [])

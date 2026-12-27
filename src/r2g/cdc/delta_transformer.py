@@ -41,6 +41,7 @@ class OwnedScope:
     collection; ``None`` means the whole collection is the table's.
     ``shared_with`` lists other source tables that also write to the
     collection without any field telling their documents apart.
+    ``key_holds_row`` says some of the keys are whole rows, which no log may show.
     """
 
     collection: str
@@ -48,6 +49,7 @@ class OwnedScope:
     match_field: str | None = None
     match_value: str | None = None
     shared_with: tuple[str, ...] = ()
+    key_holds_row: bool = False
 
 
 class DeltaTransformer:
@@ -193,11 +195,18 @@ class DeltaTransformer:
         if not cms:
             return []
         edge_defs = self._edges_by_source.get(table_name, [])
+
+        def holds_row(edges: Sequence[EdgeDefinition]) -> bool:
+            return any(self.key_holds_row(table_name, e) for e in edges)
+
+        rows_as_keys = self.key_holds_row(table_name)
         if self._lpg is not None:
-            scopes = [OwnedScope(self._lpg.node_collection, False, self._lpg.source_field, table_name)]
+            scopes = [OwnedScope(self._lpg.node_collection, False, self._lpg.source_field,
+                                 table_name, key_holds_row=rows_as_keys)]
             if edge_defs:
                 scopes.append(
-                    OwnedScope(self._lpg.edge_collection, True, self._lpg.source_field, table_name)
+                    OwnedScope(self._lpg.edge_collection, True, self._lpg.source_field,
+                               table_name, key_holds_row=holds_row(edge_defs))
                 )
             return scopes
 
@@ -207,7 +216,8 @@ class DeltaTransformer:
                 c.source_table for c in self.config.collections.values()
                 if c.target_collection == target and c.source_table != table_name
             })
-            scopes.append(OwnedScope(target, False, shared_with=tuple(others)))
+            scopes.append(OwnedScope(target, False, shared_with=tuple(others),
+                                     key_holds_row=rows_as_keys))
         for coll in sorted({e.edge_collection for e in edge_defs}):
             writers = {
                 e.from_collection for e in self.config.edges
@@ -216,7 +226,9 @@ class DeltaTransformer:
                 c.source_table for c in self.config.collections.values()
                 if c.is_join_table and c.target_collection == coll
             }
-            scopes.append(OwnedScope(coll, True, shared_with=tuple(sorted(writers))))
+            scopes.append(OwnedScope(
+                coll, True, shared_with=tuple(sorted(writers)),
+                key_holds_row=holds_row([e for e in edge_defs if e.edge_collection == coll])))
         return scopes
 
     def _document_key_from_row(
