@@ -135,11 +135,12 @@ class CDCHandler:
             if delta.operation == ArangoOperation.INSERT:
                 ok = self.resolver.resolve_insert(
                     self.writer, delta.collection, delta.document, lsn=lsn,
+                    shown_key=delta.shown_key,
                 )
             elif delta.operation == ArangoOperation.REPLACE:
                 ok = self.resolver.resolve_replace(
                     self.writer, delta.collection, delta.document, lsn=lsn,
-                    keep_fields=delta.keep_fields,
+                    keep_fields=delta.keep_fields, shown_key=delta.shown_key,
                 )
             elif delta.operation == ArangoOperation.DELETE:
                 ok = self.resolver.resolve_delete(
@@ -160,8 +161,8 @@ class CDCHandler:
                 "cdc_delta_failed",
                 collection=delta.collection,
                 operation=delta.operation.value,
-                key=delta.effective_key,
-                error=str(exc),
+                key=delta.shown_key,
+                error=delta.shown_error(exc),
             )
             if self.resolver.policy == ConflictPolicy.FAIL:
                 raise
@@ -212,8 +213,8 @@ class CDCHandler:
                 "cdc_temporal_delta_failed",
                 collection=delta.collection,
                 operation=delta.operation.value,
-                key=delta.effective_key,
-                error=str(exc),
+                key=delta.shown_key,
+                error=delta.shown_error(exc),
             )
             if self.resolver.policy == ConflictPolicy.FAIL:
                 raise

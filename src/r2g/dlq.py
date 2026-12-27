@@ -20,7 +20,10 @@ def without_document(detail: str) -> str:
 
 
 def _owner_only(path: str, flags: int) -> int:
-    return os.open(path, flags, 0o600)
+    fd = os.open(path, flags, 0o600)
+    if hasattr(os, "fchmod"):  # not on Windows; the mode above is only for a new file
+        os.fchmod(fd, 0o600)
+    return fd
 
 
 class DeadLetterQueue:
@@ -41,7 +44,10 @@ class DeadLetterQueue:
         row: dict[str, Any],
         error: str,
         source_table: str | None = None,
+        detail: str | None = None,
     ) -> None:
+        """Keep ``row`` and why it failed. ``detail`` is text that may repeat the row's
+        values: it is kept in the file, and callers of the API do not get it."""
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "collection": collection,
@@ -49,6 +55,8 @@ class DeadLetterQueue:
             "error": error,
             "row": row,
         }
+        if detail:
+            entry["detail"] = detail
         # It holds source rows, so it is its owner's only, as catalog.json is.
         with open(self._path, "a", encoding="utf-8", opener=_owner_only) as f:
             f.write(json.dumps(entry, default=str) + "\n")

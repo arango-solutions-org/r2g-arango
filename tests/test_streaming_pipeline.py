@@ -387,6 +387,30 @@ class TestRunPipeline:
         assert all("batch not loaded" in why for _, _, why in rejected)
         assert any("batch not loaded" in e for e in result["errors"]["users"])
 
+    def test_what_a_delegated_expression_raised_is_told_by_its_number(
+            self, simple_schema, mock_writer, monkeypatch):
+        """ASSERT and others repeat a value in their error. Logs, load history and the API
+        get the error's number; the dead-letter file, which holds the row anyway, the text."""
+        from r2g.streaming import pipeline as module
+
+        class ServerError(Exception):
+            error_code, http_code = 1593, 400
+
+        def server(query, bind):
+            if bind == {"rows": []}:
+                return []
+            raise ServerError("FAIL(Ada Lovelace)")
+
+        config, connector, schema = self._delegating(simple_schema)
+        mock_writer.execute_aql.side_effect = server
+        dlq, log = MagicMock(), MagicMock()
+        monkeypatch.setattr(module, "logger", log)
+        result = _pipeline(source_connector=connector, arango_writer=mock_writer,
+                           schema=schema, config=config, dlq=dlq).run()
+        assert any("ArangoDB error 1593 (HTTP 400)" in e for e in result["errors"]["users"])
+        assert "Lovelace" not in f"{result} {log.mock_calls}"
+        assert dlq.record_failure.call_args.kwargs["detail"] == "FAIL(Ada Lovelace)"
+
     def test_an_expression_the_server_cannot_evaluate_stops_the_load_first(
             self, simple_schema, mock_writer):
         """Checked once over no rows before anything is written, naming collection and field."""

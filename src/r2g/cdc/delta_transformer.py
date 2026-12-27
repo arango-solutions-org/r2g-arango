@@ -119,6 +119,15 @@ class DeltaTransformer:
             lpg=self._lpg,
         )
 
+    def key_holds_row(self, table_name: str, edge: EdgeDefinition | None = None) -> bool:
+        """Whether a key built from *table_name* is a whole row: the table has no identity,
+        or an edge from it points at one that has none."""
+        def no_identity(name: str) -> bool:
+            table = self.schema.tables.get(name)
+            return (table is not None and not table.primary_key
+                    and not any(cm.key_fields for cm in self._cms_by_table.get(name, ())))
+        return no_identity(table_name) or (edge is not None and no_identity(edge.to_collection))
+
     def _build_edge_transformer(
         self, table_name: str, edge_def: EdgeDefinition
     ) -> EdgeTransformer | None:
@@ -280,6 +289,7 @@ class DeltaTransformer:
                     document={k: v for k, v in doc.items() if k not in keep},
                     key=doc.get("_key"),
                     keep_fields=sorted(keep),
+                    key_holds_row=self.key_holds_row(table_name),
                 ))
             self._emit_edge_upserts(deltas, table_name, row, arango_op)
 
@@ -339,6 +349,7 @@ class DeltaTransformer:
                     operation=ArangoOperation.DELETE,
                     collection=self._node_collection(cm),
                     key=doc_key,
+                    key_holds_row=self.key_holds_row(table_name),
                 ))
         self._emit_edge_deletes(deltas, table_name, row)
 
@@ -363,6 +374,7 @@ class DeltaTransformer:
                     is_edge=True,
                     document=edge_doc,
                     key=edge_doc.get("_key"),
+                    key_holds_row=self.key_holds_row(table_name, edge_def),
                 ))
 
     def _emit_edge_deletes(
@@ -383,6 +395,7 @@ class DeltaTransformer:
                     collection=self._edge_collection(edge_def),
                     is_edge=True,
                     key=edge_doc.get("_key"),
+                    key_holds_row=self.key_holds_row(table_name, edge_def),
                 ))
 
 

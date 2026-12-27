@@ -176,6 +176,19 @@ def test_the_file_is_its_owners_only(tmp_path):
     dlq = DeadLetterQueue("load", dlq_dir=tmp_path)
     dlq.record_failure("people", {"ssn": "999-88-7777"}, "failed")
     assert stat.S_IMODE(dlq.path.stat().st_mode) == 0o600
+    dlq.path.chmod(0o644)  # as an earlier version of r2g left it
+    dlq.record_failure("people", {"ssn": "999-88-7777"}, "failed")
+    assert stat.S_IMODE(dlq.path.stat().st_mode) == 0o600
+
+
+def test_detail_that_may_hold_a_value_stays_in_the_file(tmp_path):
+    from r2g.ui.server import _redact_dlq_entry
+
+    dlq = DeadLetterQueue("load", dlq_dir=tmp_path)
+    dlq.record_failure("people", {}, "ArangoDB error 1541", detail="not a number: 999-88-7777")
+    [entry] = dlq.read_errors()
+    assert entry["detail"] == "not a number: 999-88-7777"
+    assert "999-88-7777" not in str(_redact_dlq_entry(entry))
 
 
 def test_a_value_that_does_not_fit_its_type_is_not_logged():

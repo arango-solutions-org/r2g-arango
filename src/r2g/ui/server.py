@@ -138,7 +138,7 @@ def _redact_dlq_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """
     from r2g.dlq import without_document
 
-    out = dict(entry)
+    out = {k: v for k, v in entry.items() if k != "detail"}
     if isinstance(out.get("error"), str):
         out["error"] = without_document(out["error"])
     row = out.get("row")

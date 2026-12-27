@@ -11,7 +11,12 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from r2g.keys import shown_key
+
+# A validation error repeats what it was given, and these are given rows.
+_NO_VALUES_IN_ERRORS = ConfigDict(hide_input_in_errors=True)
 
 
 class ChangeOperation(str, Enum):
@@ -36,6 +41,8 @@ class ChangeEvent(BaseModel):
         unsent_columns: Columns of an UPDATE whose value the source did not send,
             because it is large and did not change. They are absent from new_row.
     """
+
+    model_config = _NO_VALUES_IN_ERRORS
 
     operation: ChangeOperation
     schema_name: str = "public"
@@ -83,8 +90,11 @@ class ArangoDelta(BaseModel):
 
     Produced by the DeltaTransformer from a ChangeEvent. ``keep_fields`` are the fields of
     a REPLACE that ``document`` lacks because the source did not send what they are made
-    from; the write keeps the stored document's values for them.
+    from; the write keeps the stored document's values for them. ``key_holds_row`` says the
+    key is a whole row's values, so a log shows only :attr:`shown_key`.
     """
+
+    model_config = _NO_VALUES_IN_ERRORS
 
     operation: ArangoOperation
     collection: str
@@ -92,6 +102,17 @@ class ArangoDelta(BaseModel):
     document: Dict[str, Any] = Field(default_factory=dict)
     key: Optional[str] = None
     keep_fields: List[str] = Field(default_factory=list)
+    key_holds_row: bool = False
+
+    @property
+    def shown_key(self) -> str:
+        """The key, for a log."""
+        return shown_key(self.effective_key, holds_row=self.key_holds_row)
+
+    def shown_error(self, err: Exception) -> str:
+        """``err`` for a log: ArangoDB's errors name the key."""
+        key = self.effective_key
+        return str(err).replace(key, self.shown_key) if self.key_holds_row and key else str(err)
 
     @property
     def effective_key(self) -> str:
@@ -105,6 +126,8 @@ class TransactionBatch(BaseModel):
     Deltas within a batch should be applied atomically (or at minimum
     in order) to maintain consistency.
     """
+
+    model_config = _NO_VALUES_IN_ERRORS
 
     transaction_id: Optional[int] = None
     lsn: Optional[str] = None

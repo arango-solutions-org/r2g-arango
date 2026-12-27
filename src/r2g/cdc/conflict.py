@@ -115,8 +115,11 @@ class ConflictResolver:
         collection: str,
         document: dict[str, Any],
         lsn: str | None = None,
+        shown_key: str | None = None,
     ) -> bool:
-        """Attempt an INSERT, resolving duplicates per policy."""
+        """Attempt an INSERT, resolving duplicates per policy. ``shown_key`` is the key
+        as a log may show it (:attr:`ArangoDelta.shown_key`)."""
+        shown = document.get("_key") if shown_key is None else shown_key
         try:
             writer.insert_document(collection, document)
             return True
@@ -140,7 +143,7 @@ class ConflictResolver:
                 logger.info(
                     "conflict_resolved_upsert",
                     collection=collection,
-                    key=document.get("_key"),
+                    key=shown,
                 )
                 return True
 
@@ -163,7 +166,7 @@ class ConflictResolver:
                     "conflict_skipped",
                     type="insert_duplicate",
                     collection=collection,
-                    key=document.get("_key"),
+                    key=shown,
                 )
                 return False
 
@@ -178,11 +181,14 @@ class ConflictResolver:
         document: dict[str, Any],
         lsn: str | None = None,
         keep_fields: Sequence[str] = (),
+        shown_key: str | None = None,
     ) -> bool:
         """Attempt a REPLACE, resolving missing documents per policy.
 
         *keep_fields* keep the stored document's values: the source did not send them.
+        *shown_key* is the key as a log may show it.
         """
+        shown = document.get("_key") if shown_key is None else shown_key
         try:
             if self.policy == ConflictPolicy.LAST_WRITE_WINS:
                 document = self._stamp_lsn(document, lsn)
@@ -208,7 +214,7 @@ class ConflictResolver:
                 if keep_fields:
                     logger.warning(
                         "cdc_document_incomplete", collection=collection,
-                        key=document.get("_key"), missing_fields=list(keep_fields),
+                        key=shown, missing_fields=list(keep_fields),
                         detail="the document was missing and the source did not send these "
                                "large values; reload the table",
                     )
@@ -228,7 +234,7 @@ class ConflictResolver:
                     "conflict_skipped",
                     type="replace_missing",
                     collection=collection,
-                    key=document.get("_key"),
+                    key=shown,
                 )
                 return False
 
