@@ -402,10 +402,8 @@ class SQLServerValueSampler(_RsaSQLServerValueSampler):
 class CsvValueSampler(_RsaCsvValueSampler):
     """RSA's CSV FK/denorm sampler plus r2g's ``sample_values`` probe.
 
-    ``sample_values`` leaves out the source's null markers (``\\N`` by default),
-    as the CSV source reads them. RSA's own overlap and denormalisation probes
-    still read them as values, so a column of ``\\N`` can veto a valid key:
-    arango-solutions-org/relational-schema-analyzer#47.
+    Every probe leaves out the source's null markers (``\\N`` by default), as the CSV
+    source reads them; RSA did not before arango-solutions-org/relational-schema-analyzer#47.
     """
 
     def __init__(self, *args: Any, null_values: Optional[Sequence[str]] = None, **kwargs: Any):
@@ -415,27 +413,40 @@ class CsvValueSampler(_RsaCsvValueSampler):
         self.null_values = tuple(DEFAULT_NULL_VALUES if null_values is None else null_values)
 
     def _read_columns(self, table: str, columns: list[str], *, bounded: bool = True):
-        """RSA's column read, asked for by the real column names (#216).
+        """RSA's column read, done here for two reasons; ``None`` if unreadable.
 
-        r2g names a column from a header with a doubled quote as the file
-        means it (``odd "name"``); RSA before arango-solutions-org/
-        relational-schema-analyzer#133 reads it under Polars's name
-        (``odd ""name""``). Ask RSA for Polars's name and hand the frame back
-        under the name asked for, which RSA's probes then look up. RSA with
-        #133 accepts Polars's name too, so this works with either.
+        r2g reads the file itself, so that a problem with it is logged by r2g and in
+        ``polars_problem``'s words. And r2g names a column from a header with a
+        doubled quote as the file means it (``odd "name"``, #216); RSA before
+        arango-solutions-org/relational-schema-analyzer#133 reads it under Polars's
+        name (``odd ""name""``). So ask for Polars's name and rename the result.
         """
-        from r2g.input.dump_reader import header_renames
+        import polars as pl
+
+        from r2g.input.dump_reader import header_renames, polars_problem
 
         path = self._resolve(table)
-        renames = header_renames(path, self.delimiter, self.has_header) if path is not None else {}
-        if not renames:
-            return super()._read_columns(table, columns, bounded=bounded)
-        to_polars = {real: name for name, real in renames.items()}
-        asked = [to_polars.get(c, c) for c in columns]
-        frame = super()._read_columns(table, asked, bounded=bounded)
-        if frame is None:
+        if path is None:
             return None
-        return frame.rename({a: c for a, c in zip(asked, columns) if a != c and a in frame.columns})
+        renames = header_renames(path, self.delimiter, self.has_header)
+        to_polars = {real: name for name, real in renames.items()}
+        try:
+            frame = pl.read_csv(
+                str(path),
+                separator=self.delimiter,
+                has_header=self.has_header,
+                columns=[to_polars.get(c, c) for c in columns],
+                n_rows=self.limit if bounded else None,
+                infer_schema_length=0,  # every column as its raw text
+                null_values=list(self.null_values) or None,
+            )
+        except Exception as err:  # noqa: BLE001 - no measurement, as for any other source
+            logger.warning("csv_sampler_read_failed", table=table, columns=columns,
+                           error=polars_problem(err))
+            return None
+        if not frame.columns:
+            return None
+        return frame.rename({n: r for n, r in renames.items() if n in frame.columns})
 
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterator, Mapping, Optional, Sequence
 
@@ -37,6 +38,55 @@ def text_overrides(columns: Sequence[str]) -> dict[str, Any]:
 
 
 _DUPLICATE_SUFFIX = re.compile(r"_duplicated_\d+")
+
+#: Polars messages that hold no value from the file, repeated as they are.
+_VALUE_FREE = (
+    "found more fields than defined in 'Schema'",
+    "invalid utf-8 sequence",
+    "empty CSV",
+)
+_VALUE_FREE_MARK = "_r2g_value_free"
+_PARSE_PLACE = re.compile(r"at column '([^'\n]*)' \(column number (\d+)\)")
+_CAST_PLACE = re.compile(r"failed in column '([^'\n]*)' for \d+ out of \d+ values")
+
+
+def polars_problem(err: Exception) -> str:
+    """What a Polars error says is wrong, without the file's values.
+
+    Polars repeats what it could not read. After an unclosed quote that is the
+    whole rest of the file, classified columns included, and the message goes to
+    logs, load history and the API. So only the kind of problem and the column
+    are taken from it, and any wording not known here gives just the error's type.
+    """
+    text = str(err)
+    if getattr(err, _VALUE_FREE_MARK, False):  # already said by without_file_values
+        return text
+    for known in _VALUE_FREE:
+        if text.startswith(known):
+            return known
+    # The value comes before the place in one message and after it in the other.
+    parse = _PARSE_PLACE.findall(text) if text.startswith("could not parse ") else []
+    if parse:
+        column, number = parse[-1]
+        return (
+            f"could not parse a value in column '{column}' (column number {number}); "
+            "look for an unclosed or stray quote, or a value of another type"
+        )
+    cast = _CAST_PLACE.search(text) if text.startswith("conversion from ") else None
+    if cast:
+        return f"could not convert a value in column '{cast.group(1)}'"
+    return f"Polars could not read it ({type(err).__name__})"
+
+
+@contextmanager
+def without_file_values() -> Iterator[None]:
+    """Re-raise a Polars error as the same type, saying only :func:`polars_problem`."""
+    try:
+        yield
+    except pl.exceptions.PolarsError as err:
+        said = type(err)(polars_problem(err))
+        setattr(said, _VALUE_FREE_MARK, True)
+        raise said from None
 
 
 def header_renames(path: str | Path, separator: str = ",", has_header: bool = True) -> dict[str, str]:
@@ -176,19 +226,20 @@ class DumpReader:
         renames = self._header_renames()
         path, kwargs = self._csv_path(), self._polars_csv_kwargs(renames)
         try:
-            try:
-                frame = pl.read_csv(path, **kwargs)
-                wide = wide_integer_columns(frame.schema)
-            except pl.exceptions.ComputeError:
-                # A whole number past 128 bits does not parse as the integer
-                # Polars inferred for its column. Any other failure is real.
-                wide = wide_integer_columns(pl.scan_csv(path, **kwargs).collect_schema())
-                if not wide:
-                    raise
-            if wide:
-                # Rare, so the second read is paid only by a file that needs it.
-                frame = pl.read_csv(path, **self._with_text(kwargs, wide))
-            return frame.rename(renames) if renames else frame
+            with without_file_values():
+                try:
+                    frame = pl.read_csv(path, **kwargs)
+                    wide = wide_integer_columns(frame.schema)
+                except pl.exceptions.ComputeError:
+                    # A whole number past 128 bits does not parse as the integer
+                    # Polars inferred for its column. Any other failure is real.
+                    wide = wide_integer_columns(pl.scan_csv(path, **kwargs).collect_schema())
+                    if not wide:
+                        raise
+                if wide:
+                    # Rare, so the second read is paid only by a file that needs it.
+                    frame = pl.read_csv(path, **self._with_text(kwargs, wide))
+                return frame.rename(renames) if renames else frame
         except Exception as e:
             logger.error("error_reading_dump", **self._logged(e))
             raise
@@ -197,8 +248,9 @@ class DumpReader:
         if not self.file_path.exists():
             raise FileNotFoundError(f"Dump file not found: {self.file_path}")
         try:
-            lf = pl.scan_csv(self._csv_path(), **self._polars_csv_kwargs(self._header_renames()))
-            return int(lf.select(pl.len()).collect().item())
+            with without_file_values():
+                lf = pl.scan_csv(self._csv_path(), **self._polars_csv_kwargs(self._header_renames()))
+                return int(lf.select(pl.len()).collect().item())
         except Exception as e:
             logger.error("error_counting_rows", **self._logged(e))
             raise
@@ -209,15 +261,16 @@ class DumpReader:
         if not self.file_path.exists():
             raise FileNotFoundError(f"Dump file not found: {self.file_path}")
         try:
-            renames = self._header_renames()
-            path, kwargs = self._csv_path(), self._polars_csv_kwargs(renames)
-            lf = pl.scan_csv(path, **kwargs)
-            wide = wide_integer_columns(lf.collect_schema())
-            if wide:
-                lf = pl.scan_csv(path, **self._with_text(kwargs, wide))
-            if renames:
-                lf = lf.rename(renames)
-            yield from lf.collect_batches(chunk_size=chunk_size)
+            with without_file_values():
+                renames = self._header_renames()
+                path, kwargs = self._csv_path(), self._polars_csv_kwargs(renames)
+                lf = pl.scan_csv(path, **kwargs)
+                wide = wide_integer_columns(lf.collect_schema())
+                if wide:
+                    lf = pl.scan_csv(path, **self._with_text(kwargs, wide))
+                if renames:
+                    lf = lf.rename(renames)
+                yield from lf.collect_batches(chunk_size=chunk_size)
         except Exception as e:
             logger.error("error_reading_chunks", **self._logged(e))
             raise
