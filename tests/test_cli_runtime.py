@@ -1167,6 +1167,38 @@ class TestMcpCommand:
         assert "supersecret" not in out
 
 
+class TestMcpSseHosts:
+    """Which names the real SSE app answers to. A web page can rebind its own to 127.0.0.1."""
+
+    def _status(self, args, host, headers=None):
+        from starlette.testclient import TestClient
+
+        fake_uvicorn = MagicMock()
+        with patch.dict("sys.modules", {"uvicorn": fake_uvicorn}):
+            result = runner.invoke(app, ["mcp", "--transport", "sse", *args])
+        assert result.exit_code == 0, plain_output(result)
+        client = TestClient(fake_uvicorn.run.call_args.args[0], base_url=f"http://{host}")
+        # No session is given, so a request that is let in gets 400.
+        return client.post("/messages/", json={}, headers=headers).status_code
+
+    @pytest.mark.parametrize("host, status", [
+        ("localhost:8502", 400), ("127.0.0.1:8502", 400), ("[::1]:8502", 400),
+        ("rebound.example.test:8502", 421)])
+    def test_without_a_token_only_a_local_name(self, monkeypatch, host, status):
+        monkeypatch.delenv("R2G_API_TOKEN", raising=False)
+        assert self._status([], host) == status
+
+    def test_without_a_token_no_page_of_another_site(self, monkeypatch):
+        monkeypatch.delenv("R2G_API_TOKEN", raising=False)
+        assert self._status([], "localhost:8502", {"Origin": "http://evil.example.test"}) == 403
+
+    def test_with_a_token_any_name_but_not_without_it(self, monkeypatch):
+        monkeypatch.setenv("R2G_API_TOKEN", "tok")
+        for args in (["--host", "0.0.0.0"], []):
+            assert self._status(args, "r2g.example.test") == 401
+            assert self._status(args, "r2g.example.test", {"Authorization": "Bearer tok"}) == 400
+
+
 class TestBearerGuard:
     def _run(self, guard, headers):
         """Drive the ASGI guard once and capture the response status."""

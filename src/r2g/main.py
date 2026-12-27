@@ -3135,6 +3135,9 @@ def ui_cmd(
     uvicorn.run(app_instance, host=host, port=port, log_level="info")
 
 
+_MCP_LOCAL_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
 @app.command("mcp")
 def mcp_cmd(
     transport: str = typer.Option("stdio", "--transport", "-t", help="Transport: stdio or sse"),
@@ -3177,6 +3180,7 @@ def mcp_cmd(
     import secrets
 
     import uvicorn
+    from mcp.server.transport_security import TransportSecuritySettings
 
     from r2g.security import LOOPBACK_HOSTS
 
@@ -3187,6 +3191,14 @@ def mcp_cmd(
 
     mcp_app.settings.host = host
     mcp_app.settings.port = port
+    # A web page can rebind its own host name to 127.0.0.1, so without a token only
+    # requests addressed to a local name are answered. The token already stops such a page,
+    # and the names other machines and proxies use for this one are not known here.
+    mcp_app.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=not require_auth,
+        allowed_hosts=[f"{name}:*" for name in _MCP_LOCAL_NAMES],
+        allowed_origins=[f"http://{name}:*" for name in _MCP_LOCAL_NAMES],
+    )
     sse_app = mcp_app.sse_app()
     if require_auth:
         sse_app = _bearer_guard(sse_app, token)
