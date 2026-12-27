@@ -23,6 +23,11 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `_r2g_lsn` as an UPDATE did. If you use this policy and moved the source to a new PostgreSQL
   cluster, reload its tables: the new positions can be lower than the stored ones. The default,
   `source_wins`, is not affected.
+- **`--conflict-policy last_write_wins` dropped updates with nothing to replace (PRD P3.4).** Filling
+  in a foreign key that was NULL created no edge, and changing a primary key created no new document,
+  even when no change arrived late. Both are now written, as `source_wins` does. An UPDATE that arrives
+  late can now recreate a deleted document, as an INSERT already could. If you use this policy, reload
+  the tables where either happened.
 - **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
   0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both
   plugins now log `cdc_truncate_not_carried` for each table. If you capture with `wal2json`, reload any
