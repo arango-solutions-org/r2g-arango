@@ -32,10 +32,10 @@ class ConflictPolicy(str, Enum):
     DELETE is idempotent.  This is the safest default."""
 
     LAST_WRITE_WINS = "last_write_wins"
-    """Compare event LSN/timestamp against a stored watermark.
-    Reject events whose LSN is older than the last successfully
-    applied LSN for the same _key.  Requires per-document LSN
-    tracking in ArangoDB (via a ``_r2g_lsn`` field)."""
+    """Reject an insert, update or delete whose log position (LSN) is
+    older than the one the stored document was last written from, kept
+    in its ``_r2g_lsn`` field.  A document without one (bulk loaded, say)
+    accepts any change, and a deleted document leaves no position behind."""
 
     LOG_AND_SKIP = "log_and_skip"
     """Log every conflict as a warning and skip the failing
@@ -94,6 +94,19 @@ class ConflictLog:
         }
 
 
+def _position(lsn: str) -> int | None:
+    """*lsn* as a number, or None when it is not a PostgreSQL log position.
+
+    PostgreSQL writes it as two hexadecimal halves (``0/16B3748``) and Debezium as the
+    same 64 bits in decimal. As text, ``0/10000000`` sorts before ``0/9000000``.
+    """
+    high, slash, low = lsn.partition("/")
+    try:
+        return (int(high, 16) << 32) + int(low, 16) if slash else int(lsn)
+    except ValueError:
+        return None
+
+
 class ConflictResolver:
     """Applies conflict resolution policy to CDC write operations.
 
@@ -108,6 +121,7 @@ class ConflictResolver:
     ) -> None:
         self.policy = policy
         self.log = ConflictLog()
+        self._warned_no_position = False
 
     def resolve_insert(
         self,
@@ -117,6 +131,8 @@ class ConflictResolver:
         lsn: str | None = None,
     ) -> bool:
         """Attempt an INSERT, resolving duplicates per policy."""
+        if self.policy == ConflictPolicy.LAST_WRITE_WINS:
+            document = self._stamp_lsn(document, lsn)
         try:
             writer.insert_document(collection, document)
             return True
@@ -145,15 +161,13 @@ class ConflictResolver:
                 return True
 
             if self.policy == ConflictPolicy.LAST_WRITE_WINS:
-                if self._should_overwrite(writer, collection, document, lsn):
+                stale = self._is_stale(writer, collection, document.get("_key"), lsn)
+                if not stale:
                     writer.replace_document(collection, document)
-                    conflict.resolved = True
-                    conflict.resolution = "overwritten (newer LSN)"
-                else:
-                    conflict.resolved = True
-                    conflict.resolution = "skipped (stale LSN)"
+                conflict.resolved = True
+                conflict.resolution = "skipped (stale LSN)" if stale else "overwritten (newer LSN)"
                 self.log.record(conflict)
-                return conflict.resolution.startswith("overwritten")
+                return not stale
 
             if self.policy == ConflictPolicy.LOG_AND_SKIP:
                 conflict.resolved = True
@@ -183,9 +197,11 @@ class ConflictResolver:
 
         *keep_fields* keep the stored document's values: the source did not send them.
         """
+        if self.policy == ConflictPolicy.LAST_WRITE_WINS:
+            if self._skip_stale(writer, collection, document.get("_key"), lsn):
+                return False
+            document = self._stamp_lsn(document, lsn)
         try:
-            if self.policy == ConflictPolicy.LAST_WRITE_WINS:
-                document = self._stamp_lsn(document, lsn)
             if keep_fields:
                 writer.replace_document(collection, document, keep_fields=keep_fields)
             else:
@@ -240,14 +256,20 @@ class ConflictResolver:
         writer: Any,
         collection: str,
         key: str,
+        lsn: str | None = None,
     ) -> bool:
         """Attempt a DELETE, resolving missing documents per policy.
 
         The writer ignores a missing document, so a delete is already
         idempotent and conflicts here are rare: deleting a row that is
-        already gone counts as applied.  This method exists for
-        completeness and conflict logging.
+        already gone counts as applied.  Under ``last_write_wins`` a
+        delete older than the stored document is skipped: the row was
+        written again after it.
         """
+        if self.policy == ConflictPolicy.LAST_WRITE_WINS and self._skip_stale(
+            writer, collection, key, lsn,
+        ):
+            return False
         writer.delete_document(collection, key)
         return True
 
@@ -264,29 +286,33 @@ class ConflictResolver:
             document = {**document, "_r2g_lsn": lsn}
         return document
 
-    @staticmethod
-    def _should_overwrite(
-        writer: Any,
-        collection: str,
-        document: dict[str, Any],
-        lsn: str | None,
-    ) -> bool:
-        """Check if the incoming LSN is newer than what's stored."""
-        if lsn is None:
-            return True
-        key = document.get("_key")
-        if key is None:
-            return True
-        try:
-            existing = writer.get_document(collection, key)
-            if existing is None:
-                return True
-            stored_lsn = existing.get("_r2g_lsn")
-            if stored_lsn is None:
-                return True
-            return lsn >= stored_lsn
-        except Exception:
-            return True
+    def _is_stale(self, writer: Any, collection: str, key: str | None, lsn: str | None) -> bool:
+        """Whether the stored document was written from a later position than *lsn*."""
+        position = _position(lsn) if lsn is not None else None
+        if position is None:
+            if not self._warned_no_position:
+                self._warned_no_position = True
+                logger.warning(
+                    "cdc_change_without_position", collection=collection, key=key, lsn=lsn,
+                    detail="last_write_wins cannot tell whether such a change is out of date, "
+                           "so it is applied; logged once",
+                )
+            return False
+        existing = writer.get_document(collection, key) if key is not None else None
+        stored = (existing or {}).get("_r2g_lsn")
+        stored_position = _position(stored) if stored is not None else None
+        return stored_position is not None and position < stored_position
+
+    def _skip_stale(self, writer: Any, collection: str, key: str | None, lsn: str | None) -> bool:
+        """Whether an update or delete is out of date; records and logs it if so."""
+        if not self._is_stale(writer, collection, key, lsn):
+            return False
+        self.log.record(ConflictEvent(
+            conflict_type=ConflictType.STALE_OVERWRITE, collection=collection, key=key or "",
+            policy=self.policy, resolved=True, resolution="skipped (stale LSN)",
+        ))
+        logger.warning("conflict_skipped", type="stale_overwrite", collection=collection, key=key, lsn=lsn)
+        return True
 
     # ------------------------------------------------------------------
     # Error classification
