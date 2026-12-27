@@ -69,3 +69,4 @@ forge-out/
 .claude/skills/pattern-search/SKILL.md
 .claude/skills/arangodb-visualizer-customizer/SKILL.md
 .claude/skills/arangodb-visualizer-customizer/examples.md
+.claude/skills/prd-sync/sweep_alerts.py
