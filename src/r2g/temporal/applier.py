@@ -149,9 +149,11 @@ class TemporalApplier:
         document: dict[str, Any],
         now: float | None = None,
         keep_fields: Sequence[str] = (),
+        moved_from: str | None = None,
     ) -> None:
         """Write a new version. It takes *keep_fields*, which the source did not send,
-        from the version it supersedes."""
+        from the version the row had: the one this supersedes, or if the row's key changed,
+        the one under *moved_from*."""
         now = now if now is not None else now_ts()
         self.ensure_temporal_collections(entity_collection)
         base_key = self._base_key(document)
@@ -160,12 +162,21 @@ class TemporalApplier:
             return
         proxy_key = self.naming.proxy_key(base_key, document)
         current = self._find_current_version(entity_collection, proxy_key)
+        if keep_fields:
+            had = current
+            if moved_from is not None:
+                had = self._find_current_version(
+                    entity_collection, self.naming.proxy_key(moved_from, document))
+            document = {
+                **self._unsent_values(
+                    entity_collection, moved_from or base_key, document, keep_fields, had),
+                **document,
+            }
         if current is None:
             # Nothing live to supersede -- treat as a first insert.
             self._write_proxies(entity_collection, base_key, document)
             self._write_version(entity_collection, base_key, document, version=0, now=now)
             return
-        document = {**{f: current[f] for f in keep_fields if f in current}, **document}
         self._expire_version(entity_collection, current["_key"], now)
         self._write_version(
             entity_collection,
@@ -270,6 +281,36 @@ class TemporalApplier:
             {"@coll": entity_collection, "pk": proxy_key, "never": NEVER_EXPIRES},
         )
         return rows[0] if rows else None
+
+    def _unsent_values(
+        self, entity_collection: str, base_key: str, document: dict[str, Any],
+        fields: Sequence[str], version: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """*fields* as the row under *base_key* has them, less any it does not have.
+        *version* is its live version, if it has one."""
+        proxy_in = self.naming.proxy_in(entity_collection)
+        stored: dict[str, Any] = {}
+        if version is not None:
+            stored = self.writer.get_document(entity_collection, version["_key"]) or {}
+        elif self.writer.get_document(
+            proxy_in, self.naming.proxy_key(base_key, document)
+        ) is None:
+            # Never versioned, so its values are still the ones a bulk load wrote.
+            stored = self.writer.get_document(entity_collection, base_key) or {}
+            if FIELD_PROXY in stored:  # another row's version, whose key looks the same
+                stored = {}
+        values = {f: stored[f] for f in fields if f in stored}
+        missing = [f for f in fields if f not in values]
+        if missing:
+            # Not a key that holds a whole row (see shown_key): that needs every column sent.
+            logger.warning(
+                "cdc_document_incomplete", collection=entity_collection,
+                key=document.get("_key"), missing_fields=missing,
+                detail="the version before it does not hold these large values, which the "
+                       "source did not send; an UPDATE of the row under REPLICA IDENTITY FULL "
+                       "supplies them",
+            )
+        return values
 
     def _expire_version(self, entity_collection: str, entity_key: str, now: float) -> None:
         """Close the interval on an entity version and its two version edges."""

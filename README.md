@@ -959,7 +959,7 @@ Without it, PostgreSQL sends at most the old primary key, and r2g does not know 
 
 Identical rows of a table without a primary key share one document, so an UPDATE or DELETE of one of them removes it for all.
 
-Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result.
+Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result. In temporal mode each new version takes the value from the version before it, or from the document a bulk load wrote. If neither has it, r2g logs `cdc_document_incomplete`; an UPDATE of that row after you set `REPLICA IDENTITY FULL` supplies it.
 
 ### Snowflake CDC (streams)
 

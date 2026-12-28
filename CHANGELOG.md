@@ -7,6 +7,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
+  large value (roughly 2 kB and up) out of an UPDATE unless the table has `REPLICA IDENTITY FULL`. Each
+  UPDATE then wrote a version without that field, and nothing was logged. The new version now takes the
+  value from the one before it, also when the primary key changed, or from the document a bulk load
+  wrote. If neither has it, r2g logs `cdc_document_incomplete`. Upgrading does not repair versions
+  already written. To find the rows whose current version lacks a field, here `body`, run
+  `FOR d IN <collection> FILTER d.expired >= 9e18 AND !HAS(d, "body") RETURN d._proxy`. Then, with
+  capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`): each gets a complete new version. Older versions stay
+  incomplete.
+
 ## [0.25.0] — 2026-12-27
 
 ### Upgrading

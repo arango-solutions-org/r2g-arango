@@ -20,6 +20,7 @@ from r2g.cdc.parsers import TestDecodingParser
 from r2g.cdc.pg_listener import PGReplicationListener
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.temporal.applier import TemporalApplier
+from r2g.temporal.models import NEVER_EXPIRES
 from r2g.types import (
     CollectionMapping,
     Column,
@@ -173,10 +174,57 @@ class TestHowItIsWritten:
         assert log.warning.call_args.args == ("cdc_document_incomplete",)
         assert log.warning.call_args.kwargs["missing_fields"] == ["body"]
 
-    def test_a_temporal_version_takes_it_from_the_one_before(self):
-        applier = TemporalApplier(MagicMock(spec=ArangoWriter))
-        with patch.object(applier, "_find_current_version",
-                          return_value={"_key": "1:0", "version": 0, "body": "long", "title": "old"}), \
-                patch.object(applier, "_write_version") as write:
-            applier.apply_update("Doc", {"_key": "1", "title": "new"}, keep_fields=["body"])
-        assert write.call_args.args[2] == {"_key": "1", "title": "new", "body": "long"}
+
+def _version(key: str, number: int, **fields) -> dict:
+    return {"_key": f"{key}-{number}", "_proxy": key, "_version": number, "expired": NEVER_EXPIRES,
+            **fields}
+
+
+class TestTemporalMode:
+    """The live half is test_a_temporal_version_has_the_large_values."""
+
+    def _new_version(self, stored: dict[str, list[dict]], moved_from: str | None = None):
+        """What an UPDATE of row 1 without its body writes, and the fields reported missing."""
+        docs = {(c, d["_key"]): d for c, ds in stored.items() for d in ds}
+
+        def live_version(query, bind):
+            # What the query asks for, not the whole document: returning that hid the defect.
+            return [{"_key": d["_key"], "_version": d["_version"]} for d in stored.get("Doc", [])
+                    if "RETURN {" in query and d.get("_proxy") == bind["pk"]]
+
+        writer = MagicMock(spec=ArangoWriter, db=MagicMock())
+        writer.execute_aql.side_effect = live_version
+        writer.get_document.side_effect = lambda c, key: docs.get((c, key))
+        with patch("r2g.temporal.applier.logger") as log:
+            TemporalApplier(writer).apply_update(
+                "Doc", {"_key": "1", "title": "new"}, keep_fields=["body"], moved_from=moved_from)
+        ((new,),) = [c.args[1] for c in writer.import_batch.call_args_list if c.args[0] == "Doc"]
+        warned = [c for c in log.warning.call_args_list if c.args == ("cdc_document_incomplete",)]
+        return new, [c.kwargs["missing_fields"] for c in warned]
+
+    def test_it_comes_from_the_version_before(self):
+        new, missing = self._new_version(
+            {"Doc": [_version("1", 0, body="long", title="old")], "DocProxyIn": [{"_key": "1"}]})
+        assert (new["_key"], new["title"], new["body"], missing) == ("1-1", "new", "long", [])
+
+    def test_or_from_the_key_the_row_had(self):
+        """Key 1 has a live version too: another row's, which this one replaces."""
+        new, missing = self._new_version(
+            {"Doc": [_version("1", 0, body="other"), _version("9", 3, body="long")]}, moved_from="9")
+        assert (new["_key"], new["body"], missing) == ("1-1", "long", [])
+
+    @pytest.mark.parametrize("moved_from", [None, "9"])
+    def test_or_from_the_document_a_bulk_load_wrote(self, moved_from):
+        new, missing = self._new_version(
+            {"Doc": [{"_key": moved_from or "1", "body": "long"}]}, moved_from=moved_from)
+        assert (new["_key"], new["body"], missing) == ("1-0", "long", [])
+
+    @pytest.mark.parametrize("stored", [
+        {"Doc": [_version("1", 0)]},
+        {},
+        {"Doc": [{"_key": "1", "body": "old"}], "DocProxyIn": [{"_key": "1"}]},
+        {"Doc": [{**_version("x", 0, body="other"), "_key": "1"}]},
+    ], ids=["version-lacks-it", "nothing-stored", "versioned-since-the-load", "another-rows-version"])
+    def test_what_is_not_known_is_reported_not_guessed(self, stored):
+        new, missing = self._new_version(stored)
+        assert "body" not in new and missing == [["body"]]
