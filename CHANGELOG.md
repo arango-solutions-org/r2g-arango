@@ -7,6 +7,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal` with `--smart-field`, repair the graph.** Earlier releases kept deleted rows
+  current and gave every relationship ends that do not exist. The entry under *Fixed* has the steps.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Fixed
 
 - **`--temporal --smart-field` ignored deletes, and its relationships led nowhere (PRD P5.8).** The keys
@@ -2651,7 +2659,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...HEAD
+[0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
