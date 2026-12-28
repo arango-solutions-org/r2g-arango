@@ -224,7 +224,7 @@ class TestTemporalMode:
     @pytest.mark.parametrize("stored", [
         {"Doc": [_version("1", 0)]},
         {},
-        {"Doc": [{"_key": "1", "body": "old"}], "DocProxyIn": [{"_key": "1"}]},
+        {"Doc": [{"_key": "1", "body": "old"}], "DocProxyOut": [{"_key": "1"}]},
         {"Doc": [{**_version("x", 0, body="other"), "_key": "1"}]},
     ], ids=["version-lacks-it", "nothing-stored", "versioned-since-the-load", "another-rows-version"])
     def test_what_is_not_known_is_reported_not_guessed(self, stored):

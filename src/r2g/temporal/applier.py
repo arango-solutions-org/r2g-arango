@@ -35,6 +35,7 @@ from r2g.temporal.models import (
     FIELD_CREATED,
     FIELD_EXPIRED,
     FIELD_PROXY,
+    FIELD_ROW,
     FIELD_TTL,
     FIELD_VERSION,
     NEVER_EXPIRES,
@@ -70,6 +71,7 @@ class TemporalApplier:
         self.writer.ensure_collection(self.naming.proxy_out(entity_collection), edge=False)
         self.writer.ensure_collection(self.naming.has_version, edge=True)
         self.ensure_temporal_indexes(entity_collection)
+        self._ensure_row_index(self.naming.proxy_in(entity_collection))
         self._ensured.add(entity_collection)
 
     # Index types tried, in order, for the temporal interval index. ``mdi`` is
@@ -79,6 +81,7 @@ class TemporalApplier:
     _INTERVAL_INDEX_NAME = "temporal_interval"
     _TTL_INDEX_NAME = "temporal_ttl"
     _VERSION_INDEX_NAME = "temporal_version"
+    _ROW_INDEX_NAME = "temporal_row"
     _LINK_BATCH = 5000
 
     def ensure_temporal_indexes(self, entity_collection: str) -> None:
@@ -163,6 +166,22 @@ class TemporalApplier:
             logger.warning("temporal_version_index_failed", collection=collection, error=str(exc))
             return False
 
+    def _ensure_row_index(self, proxy_in: str) -> None:
+        """With a smart field, index the key each proxy's row has (see :meth:`_proxy_key`)."""
+        if not self.config.smart_field or proxy_in in self._ensured:
+            return
+        self.writer.ensure_collection(proxy_in, edge=False)
+        try:
+            self.writer.db.collection(proxy_in).add_index({
+                "type": "persistent",
+                "fields": [FIELD_ROW],
+                "inBackground": True,
+                "name": self._ROW_INDEX_NAME,
+            })
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("temporal_row_index_failed", collection=proxy_in, error=str(exc))
+        self._ensured.add(proxy_in)
+
     # ── Public operations (P5.1) ──────────────────────────────────────
 
     def apply_insert(
@@ -178,15 +197,16 @@ class TemporalApplier:
             logger.warning("temporal_insert_no_key", collection=entity_collection)
             return
         number = 0
-        if not self._write_proxies(entity_collection, base_key, document):
+        proxy_key, new = self._write_proxies(entity_collection, base_key, document)
+        if not new:
             # Seen before: a replay, or a row that was deleted and is back.
-            current, number = self._versions(
-                entity_collection, self.naming.proxy_key(base_key, document))
+            current, number = self._versions(entity_collection, proxy_key)
             if current is not None:
                 # Written already, but perhaps not its edges, if that run was cut short.
                 self._link_missing(entity_collection, current["_key"])
                 return
-        self._write_version(entity_collection, base_key, document, version=number, now=now)
+        self._write_version(
+            entity_collection, base_key, document, proxy_key, version=number, now=now)
 
     def apply_update(
         self,
@@ -205,24 +225,26 @@ class TemporalApplier:
         if base_key is None:
             logger.warning("temporal_update_no_key", collection=entity_collection)
             return
-        proxy_key = self.naming.proxy_key(base_key, document)
+        proxy_key, known = self._proxy_key(entity_collection, base_key, document)
         current, number = self._versions(entity_collection, proxy_key)
         if keep_fields:
-            had = current
+            had, had_proxy = current, proxy_key
             if moved_from is not None:
-                had, _ = self._versions(
-                    entity_collection, self.naming.proxy_key(moved_from, document))
+                had_proxy = self._proxy_key(entity_collection, moved_from, document)[0]
+                had, _ = self._versions(entity_collection, had_proxy)
             document = {
                 **self._unsent_values(
-                    entity_collection, moved_from or base_key, document, keep_fields, had),
+                    entity_collection, moved_from or base_key, had_proxy, document,
+                    keep_fields, had),
                 **document,
             }
-        if current is None:
-            # Nothing live to supersede -- treat as an insert.
+        if current is None or (self.config.smart_field and not known):
+            # Nothing live to supersede, as for an insert; or an earlier r2g wrote its proxies.
             self._write_proxies(entity_collection, base_key, document)
-        else:
+        if current is not None:
             self._expire_version(entity_collection, current["_key"], now)
-        self._write_version(entity_collection, base_key, document, version=number, now=now)
+        self._write_version(
+            entity_collection, base_key, document, proxy_key, version=number, now=now)
 
     def apply_delete(
         self,
@@ -233,7 +255,7 @@ class TemporalApplier:
     ) -> None:
         now = now if now is not None else now_ts()
         self.ensure_temporal_collections(entity_collection)
-        proxy_key = self.naming.proxy_key(base_key, document)
+        proxy_key = self._proxy_key(entity_collection, base_key, document)[0]
         current, _ = self._versions(entity_collection, proxy_key)
         if current is None:
             logger.debug("temporal_delete_no_current", collection=entity_collection,
@@ -244,8 +266,20 @@ class TemporalApplier:
     def has_current(self, entity_collection: str, base_key: str) -> bool:
         """Whether the entity with this key has a live version."""
         self.ensure_temporal_collections(entity_collection)
-        proxy_key = self.naming.proxy_key(base_key, None)
+        proxy_key = self._proxy_key(entity_collection, base_key, None)[0]
         return self._versions(entity_collection, proxy_key)[0] is not None
+
+    def write_edge(self, edge_collection: str, edge: dict[str, Any]) -> None:
+        """Write a relationship between two rows as one between their proxies, so that it
+        survives new versions: from the source's ``ProxyOut`` to the target's ``ProxyIn``."""
+        self.writer.ensure_collection(edge_collection, edge=True)
+        out = dict(edge)
+        for field, proxies in (("_from", self.naming.proxy_out), ("_to", self.naming.proxy_in)):
+            collection, slash, key = edge.get(field, "").partition("/")
+            if slash:
+                out[field] = f"{proxies(collection)}/{self._referenced_proxy(collection, key)}"
+        # An earlier r2g gave these edges ends that do not exist, if there is a smart field.
+        self._put(edge_collection, [out], "replace" if self.config.smart_field else "ignore")
 
     # ── Internals ─────────────────────────────────────────────────────
 
@@ -259,28 +293,72 @@ class TemporalApplier:
     ) -> dict[str, int]:
         return self.writer.import_batch(collection, docs, on_duplicate=on_duplicate)
 
+    def _proxy_key(
+        self, entity_collection: str, base_key: str, document: dict[str, Any] | None
+    ) -> tuple[str, bool]:
+        """The key of the proxies of the row *base_key*, and whether it was looked up.
+
+        With a smart field only the row's first write says what it is. Until then it is the
+        one that write would give, if it is *document*.
+        """
+        if self.config.smart_field:
+            found = self.writer.execute_aql(
+                f"FOR p IN @@proxies FILTER p.{FIELD_ROW} == @row LIMIT 1 RETURN p._key",
+                {"@proxies": self.naming.proxy_in(entity_collection), "row": base_key},
+            )
+            if found:
+                return found[0], True
+        return self.naming.proxy_key(base_key, document), False
+
+    def _referenced_proxy(self, entity_collection: str, base_key: str) -> str:
+        """The key of the proxies of a row that an edge names. A row not written yet gets
+        its ``ProxyIn`` now, since the edge has to say its key."""
+        if not self.config.smart_field:
+            return base_key
+        proxy_in = self.naming.proxy_in(entity_collection)
+        self._ensure_row_index(proxy_in)
+        proxy_key, known = self._proxy_key(entity_collection, base_key, None)
+        if not known:
+            self.writer.ensure_collection(entity_collection, edge=False)
+            loaded = self.writer.get_document(entity_collection, base_key) or {}
+            if FIELD_PROXY in loaded:  # another row's version, whose key looks the same
+                loaded = {}
+            proxy = self._proxy(base_key, loaded)
+            proxy_key = proxy["_key"]
+            self._put(proxy_in, [proxy], "update")
+        return proxy_key
+
+    def _proxy(self, base_key: str, document: dict[str, Any]) -> dict[str, Any]:
+        proxy = {"_key": self.naming.proxy_key(base_key, document)}
+        if self.config.smart_field:
+            proxy[FIELD_ROW] = base_key
+            if self.config.smart_field in document:
+                proxy[self.config.smart_field] = document[self.config.smart_field]
+        return proxy
+
     def _write_proxies(
         self, entity_collection: str, base_key: str, document: dict[str, Any]
-    ) -> bool:
-        """Write the row's proxies. True if it had none, so it has no version either."""
-        proxy_key = self.naming.proxy_key(base_key, document)
-        proxy_doc: dict[str, Any] = {"_key": proxy_key}
-        if self.config.smart_field and self.config.smart_field in document:
-            proxy_doc[self.config.smart_field] = document[self.config.smart_field]
-        # Proxies are stable; never overwrite an existing one (replay-safe).
-        result = self._put(self.naming.proxy_in(entity_collection), [proxy_doc], "ignore")
-        self._put(self.naming.proxy_out(entity_collection), [proxy_doc], "ignore")
-        return result.get("created") == 1
+    ) -> tuple[str, bool]:
+        """Write the row's proxies. Returns their key, and True if it had none, so it has
+        no version either."""
+        proxy_key, known = self._proxy_key(entity_collection, base_key, document)
+        proxy = {**self._proxy(base_key, document), "_key": proxy_key}
+        # Proxies are stable; never overwrite an existing one (replay-safe). Except that one
+        # not found by its row, which an earlier r2g wrote, has to be from now on.
+        self._put(self.naming.proxy_in(entity_collection), [proxy],
+                  "update" if self.config.smart_field and not known else "ignore")
+        result = self._put(self.naming.proxy_out(entity_collection), [proxy], "ignore")
+        return proxy_key, result.get("created") == 1
 
     def _write_version(
         self,
         entity_collection: str,
         base_key: str,
         document: dict[str, Any],
+        proxy_key: str,
         version: int,
         now: float,
     ) -> None:
-        proxy_key = self.naming.proxy_key(base_key, document)
         entity_key = self.naming.entity_key(base_key, version, document)
         entity: dict[str, Any] = {
             **document,
@@ -290,9 +368,17 @@ class TemporalApplier:
             FIELD_CREATED: now,
             FIELD_EXPIRED: NEVER_EXPIRES,
         }
-        self._put(entity_collection, [entity], "ignore")
+        while self._put(entity_collection, [entity], "ignore").get("created") == 0:
+            taken = self.writer.get_document(entity_collection, entity["_key"])
+            if taken is None or taken.get(FIELD_PROXY) == proxy_key:
+                break  # not a taken key, or taken by this version, sent again after a lost answer
+            # By a row whose key looks the same, or by what an earlier r2g wrote for this one
+            # under other proxies, before its smart field changed.
+            entity[FIELD_VERSION] += 1
+            entity["_key"] = self.naming.entity_key(base_key, entity[FIELD_VERSION], document)
 
-        self._put(self.naming.has_version, self._links(entity_collection, entity), "ignore")
+        # Any that are there are an aged-out version's with the same number, not yet removed.
+        self._put(self.naming.has_version, self._links(entity_collection, entity), "replace")
 
     def _links(self, entity_collection: str, version: dict[str, Any]) -> list[dict[str, Any]]:
         """The ``hasVersion`` edges into and out of *version*, which carry its interval."""
@@ -360,18 +446,16 @@ class TemporalApplier:
         return found["live"], int(found["next"])
 
     def _unsent_values(
-        self, entity_collection: str, base_key: str, document: dict[str, Any],
-        fields: Sequence[str], version: dict[str, Any] | None,
+        self, entity_collection: str, base_key: str, proxy_key: str,
+        document: dict[str, Any], fields: Sequence[str], version: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """*fields* as the row under *base_key* has them, less any it does not have.
         *version* is its live version, if it has one."""
-        proxy_in = self.naming.proxy_in(entity_collection)
+        proxy_out = self.naming.proxy_out(entity_collection)  # an edge may have made the other
         stored: dict[str, Any] = {}
         if version is not None:
             stored = self.writer.get_document(entity_collection, version["_key"]) or {}
-        elif self.writer.get_document(
-            proxy_in, self.naming.proxy_key(base_key, document)
-        ) is None:
+        elif self.writer.get_document(proxy_out, proxy_key) is None:
             # Never versioned, so its values are still the ones a bulk load wrote.
             stored = self.writer.get_document(entity_collection, base_key) or {}
             if FIELD_PROXY in stored:  # another row's version, whose key looks the same

@@ -23,6 +23,7 @@ from r2g.config import ConfigManager
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.connectors.postgres import PostgresConnector
 from r2g.streaming.pipeline import StreamingPipeline
+from r2g.temporal.models import TemporalConfig
 
 from .conftest import (
     ARANGO_ENDPOINT,
@@ -79,7 +80,7 @@ def _documents(db, config) -> dict[str, list[dict]]:
 def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: list[str],
                           plugin: str = "test_decoding", configure=lambda config: None,
                           policy: ConflictPolicy = ConflictPolicy.SOURCE_WINS,
-                          temporal: bool = False,
+                          temporal: bool = False, smart_field: str | None = None,
                           apply=lambda handler, events: handler.handle_events(events)):
     """Load the tables *ddl* makes, capture *changes*, then load again from scratch.
 
@@ -98,7 +99,8 @@ def captured_and_reloaded(source, writer, arango_test_db, ddl: str, changes: lis
             StreamingPipeline(arango_writer=writer, schema=schema, config=config,
                               pg_conn_string=source, drop_collections=True).run()
 
-        handler = CDCHandler(writer, schema, config, conflict_policy=policy, temporal=temporal)
+        handler = CDCHandler(writer, schema, config, conflict_policy=policy, temporal=temporal,
+                             temporal_config=TemporalConfig(smart_field=smart_field))
         listener = PGReplicationListener(source, handler, plugin=plugin,
                                          slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
         try:
@@ -250,6 +252,57 @@ def test_a_temporal_row_that_comes_back(source, writer, arango_test_db, plugin):
     live = {d["_proxy"]: d["name"] for d in captured["t"] if "ttlExpireAt" not in d}
     assert live == {d["_key"]: d["name"] for d in fresh["t"]}
     assert live == {"1": "back!", "2": "old!", "3": "at once!"} and stats.deltas_failed == 0
+
+
+@pytest.mark.parametrize("identity", ["DEFAULT", "FULL"])
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+def test_a_temporal_graph_with_a_smart_field(source, writer, arango_test_db, plugin, identity):
+    """Neither a delete nor a foreign key says its row's tenant, which the proxies' keys start
+    with: so deleted rows stayed live, and every relationship led to a missing document. A row
+    that changed tenant was live twice, and one whose tenant is not legal in a key was refused."""
+    captured, fresh, stats = captured_and_reloaded(source, writer, arango_test_db, f"""
+        CREATE TABLE ref (id int PRIMARY KEY, name text);
+        CREATE TABLE a (id int PRIMARY KEY, tenant text, name text);
+        CREATE TABLE b (id int PRIMARY KEY, tenant text, name text,
+                        a_id int REFERENCES a ON UPDATE CASCADE DEFERRABLE,
+                        ref_id int REFERENCES ref);
+        ALTER TABLE a REPLICA IDENTITY {identity}; ALTER TABLE b REPLICA IDENTITY {identity};
+        INSERT INTO a VALUES (9, 'acme', 'loaded');
+    """, [
+        "INSERT INTO ref VALUES (1, 'in no tenant')",
+        "INSERT INTO a SELECT i, 'acme', 'old' FROM generate_series(1, 4) i",
+        "INSERT INTO b SELECT i, 'acme', 'old', i, 1 FROM generate_series(1, 4) i",
+        "INSERT INTO a VALUES (5, 'a b/c:d', 'x'), (6, NULL, 'x')",
+        "INSERT INTO b VALUES (5, 'a b/c:d', 'x', 5, 1), (6, NULL, 'x', 6, 1), (9, 'acme', 'x', 9, 1)",
+        "DELETE FROM b WHERE id IN (1, 5)",
+        "INSERT INTO b VALUES (1, 'globex', 'back', 2, 1)",
+        "UPDATE a SET tenant = 'globex' WHERE id = 2",
+        "UPDATE b SET tenant = 'globex' WHERE id = 3",
+        "UPDATE b SET tenant = NULL, id = 40 WHERE id = 4",
+        "UPDATE a SET id = 30 WHERE id = 3",
+        "BEGIN; SET CONSTRAINTS ALL DEFERRED; INSERT INTO b VALUES (7, 'acme', 'first', 7, 1); "
+        "INSERT INTO a VALUES (7, 'acme', 'after what refers to it'); COMMIT",
+        "UPDATE a SET name = name || '!'",
+        "UPDATE b SET name = name || '!'",
+    ], plugin=plugin, temporal=True, smart_field="tenant")
+    db = arango_test_db[1]
+    rows = {f"{t}ProxyIn/{p['_key']}": f"{t}/{p['_row']}"
+            for t in ("a", "b", "ref") for p in db.collection(f"{t}ProxyIn").all()}
+    live = {}
+    for table in ("a", "b", "ref"):
+        for d in captured[table]:
+            if "_proxy" in d and "ttlExpireAt" not in d:
+                row = rows[f"{table}ProxyIn/{d['_proxy']}"]
+                assert row not in live, "it is live twice"
+                live[row] = (d.get("tenant"), d["name"])
+    assert live == {f"{t}/{d['_key']}": (d.get("tenant"), d["name"])
+                    for t in ("a", "b", "ref") for d in fresh[t]}
+    for name in ("b_to_a", "b_to_ref"):  # the edges of rows no longer live are kept
+        ends = {(rows[e["_from"].replace("ProxyOut/", "ProxyIn/")], rows[e["_to"]])
+                for e in captured[name]}
+        assert {(f, t) for f, t in ends if f in live} >= {
+            (e["_from"], e["_to"]) for e in fresh[name]}
+    assert stats.deltas_failed == 0
 
 
 @pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
