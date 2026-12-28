@@ -279,7 +279,7 @@ class GatedSampler:
 
     def __getattr__(self, name: str) -> Any:
         # Anything not explicitly gated passes through, so a value probe added later
-        # would be ungated: TestEveryProbeIsGated fails until it is listed above.
+        # would be ungated: test_every_probe_is_gated fails until it is listed above.
         return getattr(self._inner, name)
 
 
