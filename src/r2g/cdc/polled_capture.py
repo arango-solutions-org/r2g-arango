@@ -471,23 +471,79 @@ def clear_mapping_fingerprints(db: Any, schema: Schema, mapping: MappingConfig) 
     return recorder.cleared
 
 
+def captured_objects(
+    schema: Schema, mapping: MappingConfig, *,
+    include: Iterable[str] | None = None, exclude: Iterable[str] | None = None,
+) -> list[str]:
+    """The mapped source objects a run reads changes of, sorted: those present in
+    ``schema``, less what ``--include-tables`` and ``--exclude-tables`` leave out.
+
+    The filters name tables as ``r2g stream`` does (exactly, an excluded table left
+    out even when also included), but more strictly, since a run left alone for
+    months repeats a mistake every cycle.
+
+    Raises:
+        ChangeCaptureError: a filter names a table the run would not read anyway, the
+            filters leave nothing, or a table left out also writes a collection this
+            run would write. That collection's freshness stamp would claim it is
+            current although nothing captures the other table's changes, so it is
+            refused by name. Under the LPG layout every table shares the node
+            collection, so any filter that leaves a table out is refused.
+    """
+    mapped = sorted({
+        cm.source_table for cm in mapping.collections.values() if cm.source_table in schema.tables
+    })
+    if include is None and exclude is None:
+        return mapped
+    wanted = set(mapped) if include is None else set(include)
+    unwanted = set(exclude or ())
+    for option, names in (("--include-tables", wanted), ("--exclude-tables", unwanted)):
+        unknown = sorted(names - set(mapped))
+        if unknown:
+            raise ChangeCaptureError(
+                f"{option} names {', '.join(repr(n) for n in unknown)}, which "
+                f"{'is' if len(unknown) == 1 else 'are'} not mapped from this schema; "
+                f"the mapped tables are {', '.join(mapped) or 'none'}."
+            )
+    chosen = sorted(wanted - unwanted)
+    if not chosen:
+        raise ChangeCaptureError(
+            "--include-tables and --exclude-tables leave no table to read changes from."
+        )
+    transformer = DeltaTransformer(schema, mapping)
+    writes: set[str] = set().union(*(transformer.collections_for_table(t) for t in chosen))
+    shared = {
+        table: sorted(writes & transformer.collections_for_table(table))
+        for table in mapped if table not in chosen
+    }
+    named = [f"{', '.join(colls)} (from {table})" for table, colls in shared.items() if colls]
+    if named:
+        raise ChangeCaptureError(
+            "A table left out also writes a collection this run writes: "
+            f"{'; '.join(named)}. The collection would be stamped current without that "
+            "table's changes. Include the table, or leave out every table that writes "
+            "the collection."
+        )
+    return chosen
+
+
 def plan_r2rml(
     schema: Schema, mapping: MappingConfig, r2rml: R2RMLReference, *, log_prefix: str = "cdc",
+    objects: Iterable[str] | None = None,
 ) -> tuple[Coverage, frozenset[str], dict[str, set[str]]]:
     """Check ``r2rml`` against what change capture of ``mapping`` writes.
 
     Pure: no database or source connection, so ``cdc-start`` runs it before it
     touches ArangoDB. Returns the coverage, the physical collections whose every
     writer the R2RML covers, and per mapped object present in ``schema`` the
-    physical collections it writes (the transformer change capture uses).
+    physical collections it writes (the transformer change capture uses). ``objects``
+    limits all three to a run's own (:func:`captured_objects`; default: every one).
 
     Raises:
         MappingProvenanceError: the R2RML does not match the load.
     """
     transformer = DeltaTransformer(schema, mapping)
-    objects = sorted({
-        cm.source_table for cm in mapping.collections.values() if cm.source_table in schema.tables
-    })
+    objects = sorted(captured_objects(schema, mapping) if objects is None else objects)
     writes = {obj: transformer.collections_for_table(obj) for obj in objects}
     in_run = {
         cm.target_collection for cm in mapping.collections.values() if cm.source_table in objects
