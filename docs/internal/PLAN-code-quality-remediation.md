@@ -5,6 +5,9 @@
 > Baseline: **6436 passed, 3 skipped, 18 xfailed; 92% line coverage** on the unit suite
 > (`pytest -m "not integration" --cov=r2g`); ruff and mypy clean.
 > `file:line` references are as of `9e22eb3`.
+>
+> **Updated 2026-12-28** at 0.25.0 (`20f002e`): groups 1 and 2 are done and released, and parts of
+> units 12 and 20 with them. Unit suite there: 7027 passed, 3 skipped, 18 xfailed; 93% line coverage.
 
 ## How to read this plan
 
@@ -22,8 +25,8 @@ found by reading and still needs a reproduction.
 
 | Order | Units | Why here |
 |---|---|---|
-| 1 | 26 | Security fixes, prepared privately |
-| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. **All merged 2026-12-26:** 27 (#236, #237), 28 (#235), 13 (#239), 25 (#238) |
+| 1 | 26 | Security fixes. **Merged 2026-12-27** (#254), released in 0.25.0 |
+| 2 | 27, 28, 13, 25 | Data is lost or wrong and nothing reports it. **All merged 2026-12-26** and released in 0.24.0: 27 (#236, #237), 28 (#235), 13 (#239), 25 (#238) |
 | 3 | 14, 11, 29, 40 | Loads that skip the project's own rules. 14 creates the shared load service that 11 then puts the gate in |
 | 4 | 31, 30 | 31 before 30: comparing every mapping field plans more reloads, and those must refuse a layout they cannot handle |
 | 5 | 32, 33, 34, 35 | Small and independent; any order |
@@ -38,10 +41,10 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 
 ### A. Security
 
-26. **Findings held privately.** This repository is public, so their details are not here.
-    Each moves to the CHANGELOG's Security section when its fix ships, as in 0.12.0 and
-    0.22.0. *Test.* Before release, an unanchored reader tries to bypass each fix: that found
-    three of five 0.12.0 fixes incomplete after their own tests passed.
+26. **The audit's security findings** (fixed by #254, merged 2026-12-27, released in 0.25.0). The
+    CHANGELOG's Security section for 0.25.0 is the record of what was wrong and what to do after
+    upgrading. This repository is public, so a security finding is not described here before its
+    fix ships. *Test.* Unanchored readers tried to bypass the fixes before release.
 
 ### B. Silent data loss
 
@@ -95,7 +98,8 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     control-plane checks stay as Studio hooks. Endpoint comparison there should ignore a
     trailing slash, as the browser does (`ui/server.py:198`). *Test* (both surfaces hand the
     pipeline the same thing).
-11. **The sensitivity gate on every load path** (drift gap P9.5). On by default: the Studio
+11. **The sensitivity gate on every load path** (drift gap P9.5). Value sampling follows the
+    classifications on every path since 0.25.0; not every load does. On by default: the Studio
     and `r2g bundle`. Only with `--govern`: `cdc-start`, `kafka-start`. Never: `stream`,
     `selective-reload`, `transform-*`, the generated scripts, MCP `start_load`.
     `entitlements report` still tells its reader that a load leaves these fields out
@@ -154,8 +158,8 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     `key_fields` is refused a resync that Delta allows (`:1004`). Move the per-table loop
     into `cdc/polled_capture.py`. The second may be deliberate: CHANGELOG records the refusal
     without a reason. *Test* (drafted).
-12. **Hardening batch**, *test* where noted: DLQ files 0600, DLQ and catalog directories 0700
-    (`dlq.py:23,41`, `catalog.py:379`) *test*; MCP `validate_mapping`, `diff_mappings` and
+12. **Hardening batch**, *test* where noted (DLQ files are 0600 since 0.25.0): DLQ and catalog
+    directories 0700 (`dlq.py:23`, `catalog.py:379`) *test*; MCP `validate_mapping`, `diff_mappings` and
     `create_project` confined like `_jailed_save_path` *test*; gitignore `*.p8`, `*.pem`,
     `*.key`, `secret.key`, `catalog.json` *test*; constant-time bearer comparison
     (`ui/server.py:447`); a `permissions:` block in `ci.yml` and actions pinned by SHA,
@@ -167,12 +171,9 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     unit suite (no `psycopg`). MCP `add_source` omits `clickhouse` and `delta`
     (`mcp_server.py:126`). Merge into `tests/test_docs_consistency.py`: commands named in
     prose, install lines, MCP tool names, `.env.example` against the integration defaults.
-20. **PRD restructuring.** 336k characters, up from 258k on 2026-11-22; the longest line is
-    8,663. Lowest risk first:
-    - correct the stale status prose. The patches are drafted and go through `/prd-sync`,
-      never by direct edit. Four rows contradict an open drift alert: P6.7 and P13.12 read as
-      done, P6.19 and P9.5 have no status. P13.7's schema citation points at the wrong lines
-      and passes the evidence check, because its search term was copied from the wrong line;
+20. **PRD restructuring.** 343k characters, up from 258k on 2026-11-22; the longest line is
+    8,667. The stale status prose is corrected (#240, and three patches accepted 2026-12-28).
+    What is left, lowest risk first:
     - move the Document history (46k) to `docs/internal/PRD-HISTORY.md`, verbatim;
     - move phasing and research narrative (about 19k) to the matching plans;
     - give all 55 rows without a status one, then split the omnibus rows (P6.16, P6.18–P6.22,
@@ -222,8 +223,7 @@ tree reaches it.
   names is the product, and the Studio is a local tool.
 - **Importing RSA's identical copies** (`topo_sort.py`, `naming.py`, the MySQL and SQL Server
   URL parsers) — a 73,194-word differential on `naming` found no mismatch.
-- **A coverage-only push** — 92%. `bundle_runtime.py` (70%) is the lowest large module, and
-  unit 26 or its follow-ups will add tests there.
+- **A coverage-only push** — 93%. `bundle_runtime.py` (73%) is the lowest large module.
 - **Small drift with no consequence yet** — `cdc-start --batch-size` means a fetch size for
   Snowflake and Delta; `project_exports.py:670` repeats the catalog-directory rule.
 
