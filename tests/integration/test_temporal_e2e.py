@@ -9,6 +9,10 @@ flagged as pending; it is skipped automatically when ArangoDB is unreachable.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
+import pytest
+
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.temporal import queries
 from r2g.temporal.applier import TemporalApplier
@@ -156,3 +160,69 @@ class TestTemporalEndToEnd:
         assert [e["_key"] for e in current] == ["7-0"]
         # The replay did not overwrite the original interval.
         assert db.collection(ENTITY).get("7-0")[FIELD_CREATED] == T_INSERT
+
+    @pytest.mark.parametrize("back", ["insert", "update"])
+    @pytest.mark.parametrize("aged_out", [0, 2, 3], ids=["none", "some", "all"])
+    def test_a_deleted_row_that_comes_back_is_live(self, arango_test_db, back, aged_out):
+        """Its new version was numbered 0, which the old version 0 already had, so nothing was
+        written. With version 0 aged out it was written, below versions that were still there."""
+        db_name, db = arango_test_db
+        writer = self._writer(db_name)
+        applier = TemporalApplier(writer, TemporalConfig(ttl_retain_seconds=TTL_RETAIN))
+        applier.apply_insert(ENTITY, {"_key": "1", "name": "a"}, now=10.0)
+        applier.apply_update(ENTITY, {"_key": "1", "name": "b"}, now=20.0)
+        applier.apply_update(ENTITY, {"_key": "1", "name": "c"}, now=30.0)
+        applier.apply_delete(ENTITY, "1", now=40.0)
+        for number in range(aged_out):  # what the TTL index does, oldest first
+            db.collection(ENTITY).delete(f"1-{number}")
+            for end in ("in", "out"):
+                db.collection("hasVersion").delete(f"1-{number}-{end}")
+
+        apply = applier.apply_insert if back == "insert" else applier.apply_update
+        apply(ENTITY, {"_key": "1", "name": "back"}, now=50.0)
+        applier.apply_update(ENTITY, {"_key": "1", "name": "later"}, now=60.0)
+
+        def names_at(t: float) -> list[str]:
+            return [e["name"] for e in writer.execute_aql(queries.snapshot_at(ENTITY), {"t": t})]
+
+        assert [names_at(t) for t in (45.0, 55.0, 65.0)] == [[], ["back"], ["later"]]
+        history = writer.execute_aql(queries.version_history(ENTITY, "1"), {})
+        assert [v["name"] for v in history] == ["later", "back", "c", "b", "a"][:5 - aged_out]
+
+    def test_a_replayed_insert_after_version_0_aged_out(self, arango_test_db):
+        """It wrote version 0 again, so the row had two live versions."""
+        db_name, db = arango_test_db
+        writer = self._writer(db_name)
+        applier = TemporalApplier(writer, TemporalConfig(ttl_retain_seconds=TTL_RETAIN))
+        applier.apply_insert(ENTITY, {"_key": "1", "name": "a"}, now=10.0)
+        applier.apply_update(ENTITY, {"_key": "1", "name": "b"}, now=20.0)
+        db.collection(ENTITY).delete("1-0")
+        applier.apply_insert(ENTITY, {"_key": "1", "name": "a"}, now=30.0)
+        assert [d["name"] for d in db.collection(ENTITY).all()] == ["b"]
+
+    def test_a_live_version_below_expired_ones(self, arango_test_db):
+        """An earlier r2g could leave this. The next version was numbered after the live one,
+        which an expired version already had."""
+        db_name, db = arango_test_db
+        writer = self._writer(db_name)
+        applier = TemporalApplier(writer, TemporalConfig(ttl_retain_seconds=TTL_RETAIN))
+        applier.apply_insert(ENTITY, {"_key": "1", "name": "live"}, now=30.0)
+        db.collection(ENTITY).insert({"_key": "1-1", "_proxy": "1", FIELD_VERSION: 1, "name": "old",
+                                      FIELD_CREATED: 10.0, FIELD_EXPIRED: 20.0})
+        applier.apply_update(ENTITY, {"_key": "1", "name": "new"}, now=40.0)
+        current = writer.execute_aql(queries.current_version(ENTITY), {"never": NEVER_EXPIRES})
+        assert [(d["_key"], d["name"]) for d in current] == [("1-2", "new")]
+
+    def test_the_versions_of_a_row_are_found_by_index(self, arango_test_db):
+        """The lookup read every live version, so a write took longer the larger the table."""
+        db_name, db = arango_test_db
+        writer = self._writer(db_name)
+        applier = TemporalApplier(writer)
+        applier.apply_insert(ENTITY, {"_key": "1"})
+        with patch.object(writer, "execute_aql", wraps=writer.execute_aql) as aql:
+            assert applier.has_current(ENTITY, "1")
+        ((query, binds),) = [c.args for c in aql.call_args_list]
+        nodes = db.aql.explain(query, bind_vars=binds)["nodes"]
+        read = [n["indexes"][0]["name"] if n["type"] == "IndexNode" else n["type"] for n in nodes
+                if n["type"] in ("IndexNode", "EnumerateCollectionNode", "SortNode")]
+        assert read == ["temporal_version", "temporal_version"]

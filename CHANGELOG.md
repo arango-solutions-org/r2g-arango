@@ -7,8 +7,25 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`--temporal` adds an index named `temporal_version` to each document collection (PRD P5.6).** It is
+  built the first time r2g writes to the collection after you upgrade, and that write waits for it; reads
+  and other writes go on. Each UPDATE and DELETE read every current version to find its row's, so they
+  slowed as the table grew. In a test with 100,000 rows an UPDATE took 88 ms, and now takes about 5 ms,
+  the same as with 1,000.
+
 ### Fixed
 
+- **`--temporal` lost rows that were deleted and came back (PRD P5.1).** When a deleted row was inserted
+  again, or a primary key changed and later changed back, no version was written and nothing was logged.
+  The row stayed absent, whatever changed in it later, until its first version aged out (`--ttl-seconds`,
+  30 days by default). It now gets the next version number. Upgrading does not bring back rows already
+  lost; the next change to each one does. To find them, run
+  `FOR p IN <collection>ProxyIn FILTER LENGTH(FOR d IN <collection> FILTER d._proxy == p._key AND
+  d.expired >= 9e18 LIMIT 1 RETURN 1) == 0 RETURN p._key`, which also lists rows that really are deleted.
+  Then, with capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`).
 - **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
   large value (roughly 2 kB and up) out of an UPDATE unless the table has `REPLICA IDENTITY FULL`. Each
   UPDATE then wrote a version without that field, and nothing was logged. The new version now takes the
