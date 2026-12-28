@@ -311,9 +311,9 @@ flowchart LR
 
 Three vertically-aligned graphs, left to right:
 
-- **Source graph (left):** Force-laid-out entity-relationship diagram of the source tables. Tables are rectangular nodes; foreign-key relationships are directed edges between tables. Each table expands on click to reveal its columns with connector ports.
+- **Source graph (left):** The source tables as cards. Each expands on click to reveal its columns with connector ports (P5c.2.1).
 - **Mapping graph (center):** Mapping function nodes rendered as circles on the connector lines. Each function node shows its target-property name; clicking it opens an expression editor.
-- **Target graph (right):** Force-laid-out graph model of the ArangoDB target. Vertex collections are nodes; edge collections are labeled, directed edges between vertex nodes. Each vertex collection expands to show its property list with connector ports.
+- **Target graph (right):** The ArangoDB target as cards, one for each vertex collection and each edge collection. Each expands to show its properties with connector ports (P5c.2.2).
 
 #### Expression engines
 
@@ -344,7 +344,7 @@ Three vertically-aligned graphs, left to right:
 | **P5c.2.3** | **Mapping function nodes** | Each connector line carries a circular function node in the center canvas. The node labels its target property; hovering shows the expression preview; clicking opens an expression editor modal. Default (identity) functions render as small hollow circles; non-identity as filled circles in a distinct colour. | P5c.1.1 | Done |
 | **P5c.2.4** | **Fan-in via drag-and-drop** | Users drag a source column connector dot onto an existing function circle to add that column as another input (multi-input fan-in). The function's `sources` list is updated in the mapping config. | P5c.2.3 | Done |
 | **P5c.2.5** | **Expression editor** | Modal editor with engine selector, syntax-highlighted textarea, available-sources picker (columns already bound to this function), optional description field, and a live preview button that evaluates the expression against one source row. The engine selector offers only engines with a backend (today AQL); KSQL appears once P5c.1.7 ships (P5c.1.4). | P5c.2.3 | Partial — the UI still offers KSQL and Python (`src/r2g/ui/static/index.html:1252` (`ksql`), `:6864` (`setFxEngine`)). Otherwise done (editor modal + engine selector + sources picker + textarea + reset-to-identity; syntax highlighting and live server-side preview implemented via `highlightExpr()` and `POST /api/expressions/preview`; autocomplete / UDFs deferred) |
-| **P5c.2.6** | **Graph-of-graphs consistency** | All three graphs (source, mapping, target) stay aligned during scroll, window resize, and layout simulation ticks. Connectors reroute when either source or target nodes move. | P5c.2.1, P5c.2.2, P5c.2.3 | Done |
+| **P5c.2.6** | **Graph-of-graphs consistency** | The source, mapping and target graphs stay aligned during scroll and window resize. Connectors reroute when either source or target nodes move. | P5c.2.1, P5c.2.2, P5c.2.3 | Done |
 | **P5c.2.7** | **Expression validation feedback** | When a user closes the editor, the mapping is validated: source references must exist, the expression must parse under the selected engine, and the target property must not conflict with another mapping. Errors shown inline in the properties panel. | P5c.2.5 | Done (inline validation via `POST /api/projects/{name}/validate-draft` on a debounce; per-entity validation badges and a validation lens shared with Phase 5e) |
 
 #### Out of scope (V1 of Phase 5c)

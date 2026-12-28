@@ -172,7 +172,7 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     (`mcp_server.py:126`). Merge into `tests/test_docs_consistency.py`: commands named in
     prose, install lines, MCP tool names, `.env.example` against the integration defaults.
 20. **PRD restructuring.** 343k characters, up from 258k on 2026-11-22; the longest line is
-    8,667. The stale status prose is corrected (#240, and three patches accepted 2026-12-28).
+    8,667. The stale status prose is corrected (#240, and four patches accepted 2026-12-28).
     What is left, lowest risk first:
     - move the Document history (46k) to `docs/internal/PRD-HISTORY.md`, verbatim;
     - move phasing and research narrative (about 19k) to the matching plans;
