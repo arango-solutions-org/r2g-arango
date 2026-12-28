@@ -7,6 +7,21 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A read-only PostgreSQL login sees primary keys.** r2g read them from `information_schema`, which
+  hides a table's constraints from a login that has only `SELECT` on it. Such a table looked
+  keyless, so its R2RML subject was usually built from every column, and R2RML gives a row with a `NULL` in
+  any of them no subject. Keys are now read from `pg_catalog`, as foreign keys already were, and a
+  composite key keeps its declared column order. A key with a column the login may not read is still
+  left out. **To upgrade** a graph
+  loaded through such a login: (1) take a new schema first (`r2g source snapshot` or
+  `r2g ingest-schema`), since loads and exports use the saved one; (2) if a key overlay or a
+  mapping's `key_fields` gave such a table its key, check it, because the table's own primary key now
+  wins over an overlay's; (3) empty the affected tables' collections and every edge collection that
+  starts or ends at them, then reload. Both are keyed differently now, so loading over them leaves
+  second documents and stale edges; (4) export the R2RML mapping again.
+
 ## [0.25.0] — 2026-12-27
 
 ### Upgrading

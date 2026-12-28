@@ -275,20 +275,27 @@ class PostgresConnector:
         )
         columns_data = cur.fetchall()
 
+        # pg_catalog, not information_schema: that hides a table's constraints from
+        # a login that has only SELECT on it, so a read-only login would see no key.
         cur.execute(
             """
-            SELECT kcu.column_name
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-              AND tc.table_schema = kcu.table_schema
-            WHERE tc.constraint_type = 'PRIMARY KEY'
-              AND tc.table_schema = %s
-              AND tc.table_name = %s;
+            SELECT a.attname AS column_name
+            FROM pg_constraint c
+            JOIN pg_class cr ON c.conrelid = cr.oid
+            JOIN pg_namespace nr ON cr.relnamespace = nr.oid
+            CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(col, ord)
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.col
+            WHERE c.contype = 'p'
+              AND nr.nspname = %s
+              AND cr.relname = %s
+            ORDER BY u.ord;
             """,
             (self.schema_name, table_name),
         )
         pks = [row["column_name"] for row in cur.fetchall()]
+        if not {c["column_name"] for c in columns_data}.issuperset(pks):
+            # The login may not read a column of the key, so no row could be keyed by it.
+            pks = []
 
         columns = []
         for c in columns_data:
