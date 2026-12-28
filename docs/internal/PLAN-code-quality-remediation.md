@@ -103,9 +103,9 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
     and `r2g bundle`. Only with `--govern`: `cdc-start`, `kafka-start`. Never: `stream`,
     `selective-reload`, `transform-*`, the generated scripts, MCP `start_load`.
     `entitlements report` still tells its reader that a load leaves these fields out
-    (`main.py:4672`). *Test* (each path, one classified column).
+    (`main.py:4720`). *Test* (each path, one classified column).
 29. **`ontology suggest --apply` keeps the saved settings.** It rebuilds the mapping from the
-    proposal and keeps only `source_schema` (`main.py:4996`). Run: a saved
+    proposal and keeps only `source_schema` (`main.py:5044`). Run: a saved
     `exclude_fields: [ssn]` came back empty and `graph_layout: lpg` became `pg`, and the
     printed plan mentions neither. Carry collection settings over in `proposal_to_mapping`.
     Check the Studio's auto-map for the same loss. #200 is the same fault in
@@ -154,7 +154,7 @@ Units 15 and 22 wait on work elsewhere (§3). Units 17, 38 and 39 are decisions 
 ### E. Consistency, hardening, documentation
 
 36. **Snowflake capture matches Delta's.** One table's unexpected error stops the others
-    (`cdc/snowflake_streams.py:1081`; `delta_listener.py:464` carries on), and a view with
+    (`cdc/snowflake_streams.py:1087`; `delta_listener.py:468` carries on), and a view with
     `key_fields` is refused a resync that Delta allows (`:1004`). Move the per-table loop
     into `cdc/polled_capture.py`. The second may be deliberate: CHANGELOG records the refusal
     without a reason. *Test* (drafted).
