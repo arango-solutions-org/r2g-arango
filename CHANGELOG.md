@@ -7,6 +7,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`cdc-start` reads the tables you choose (PRD P6.23, #214).** `--include-tables` and
+  `--exclude-tables`, as on `r2g stream`, keep a copy that holds only some of the mapped tables current
+  from a Snowflake or Delta Lake source. Until now `cdc-start` read every mapped table and wrote the
+  others into the copy too. A name that is not a mapped table, a filter that leaves no table, and one that
+  leaves out a table writing into a collection the run also writes are refused before anything is written.
+  A PostgreSQL source refuses both options, since reading its slot uses up every table's changes.
+
 ## [0.26.0] — 2026-12-28
 
 ### Upgrading

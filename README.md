@@ -202,7 +202,7 @@ reports that export as malformed instead of merging the tables.
 - **Progress bars and throughput** -- Rich progress bars during streaming with real-time row counts; elapsed time and rows/second throughput displayed on completion
 - **Retry with backoff** -- transient ArangoDB write failures (connection errors, server overload) are retried with exponential backoff
 - **Collection management** -- `--drop-collections` flag drops each target collection once, just before the first table that writes it is imported, for idempotent re-runs; a collection that tables outside the run also write is kept and its rows replaced
-- **Table filtering** -- `--include-tables` and `--exclude-tables` on the `stream` command for selective import of large schemas
+- **Table filtering** -- `--include-tables` and `--exclude-tables` on `stream` for selective import of large schemas, and on `cdc-start` (Snowflake and Delta Lake) to keep such a copy current
 - **Import error reporting** -- document-level errors from ArangoDB bulk imports are captured, logged, and displayed in the summary table instead of silently dropped
 - **Comprehensive type mapping** -- 50+ PostgreSQL types explicitly mapped to JSON types: integer variants, float variants, boolean, JSON/JSONB, UUID, timestamps, intervals, network types, geometric types, and text search types
 - **Schema diff** -- `diff-schema` command compares two schema snapshots and reports added/removed tables, column type changes, nullable changes, primary key changes, and foreign key changes; supports `--json` output for scripting
@@ -722,7 +722,7 @@ r2g stream --dry-run \
 | `cdc-setup` | Create a PostgreSQL logical replication slot for CDC (`--slot`, `--plugin test_decoding\|wal2json`) |
 | `cdc-teardown` | Drop a logical replication slot |
 | `cdc-status` | Show replication slot metadata (active, LSN positions) |
-| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
+| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml`, `--include-tables` and `--exclude-tables` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
 | `kafka-start` | Start Kafka CDC consumer: consumes Debezium or flat JSON messages from Kafka topics, transforms via mapping config, applies deltas to ArangoDB (`--brokers`, `--topics`, `--group-id`, `--format`, `--offset-reset`, `--conflict-policy`, `--temporal`, `--govern`) |
 | `stream` | Stream data directly from a source to ArangoDB via HTTP API (no intermediate files): `--source` for a catalog source, or `--pg-conn`; supports `--dry-run`, `--pg-schema`, `--drop-collections`, `--workers`, `--include-tables`, `--exclude-tables`, `--skip-existing`, `--on-duplicate`, `--since`, and `--since-column` |
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
@@ -1005,6 +1005,9 @@ r2g cdc-start --source crm schema.json mapping.yaml --database crm --once
 
 # Streams in their own schema, so the reading role needs no CREATE rights on the data
 r2g cdc-start --source crm schema.json mapping.yaml --database crm --stream-schema R2G_CDC
+
+# Only some of the mapped tables
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --include-tables ACCOUNT,CASES
 ```
 
 r2g creates any missing stream (`R2G_<object>`; change the prefix with `--stream-prefix`, or pass
@@ -1121,6 +1124,15 @@ is off and names that command. Snowflake keeps changes only within the object's 
 retention, and none from before it was recreated. A mark beyond either is recovered as an unreadable
 stream is, without a stream to recreate. The object is read as of the new mark (Time Travel `AT`), so
 the case above that a stream resync does not correct cannot happen here.
+
+**Only some tables (`--include-tables`, `--exclude-tables`).** For a copy that holds only some of the
+mapped tables, give the names you gave `r2g stream`. A table left out gets no stream, is not read, and
+the records of the collections only it writes stay as they are; `--r2rml` checks the chosen tables
+only. Before it touches ArangoDB, r2g refuses a name that is not a mapped table (names match exactly),
+a filter that names or leaves no table, and a filter that leaves out a table writing into a collection
+the run also writes (always so in the LPG layout): that collection would be stamped current without the
+missing table's changes. The options work the same for Delta Lake. A PostgreSQL source refuses them,
+because reading its replication slot uses up every table's changes.
 
 ### Delta Lake CDC (change data feed)
 

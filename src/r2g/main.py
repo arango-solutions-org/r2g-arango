@@ -2264,9 +2264,11 @@ def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
     poll_interval, batch_size, once, recover_streams=True, r2rml=None, changes=(),
+    include_tables=None, exclude_tables=None,
 ) -> None:
     """Drive the Snowflake stream listener for ``cdc-start --source``; the objects in
-    *changes* are read with a ``CHANGES`` query instead of a stream."""
+    *changes* are read with a ``CHANGES`` query instead of a stream, and the tables the
+    filters leave out are not read at all."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
 
     listener = SnowflakeStreamListener(
@@ -2275,6 +2277,7 @@ def _run_snowflake_cdc(
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
         r2rml=r2rml, changes_objects=changes,
+        include_tables=include_tables, exclude_tables=exclude_tables,
     )
     _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
@@ -2301,6 +2304,7 @@ def _run_snowflake_cdc(
 def _run_delta_cdc(
     root, handler, schema, mapping, *,
     poll_interval, batch_size, once, recover=True, r2rml=None,
+    include_tables=None, exclude_tables=None,
 ) -> None:
     """Drive the Delta Lake listener for ``cdc-start --source`` (PRD P6.19).
 
@@ -2315,6 +2319,7 @@ def _run_delta_cdc(
         root, handler, schema, mapping,
         poll_interval=poll_interval, batch_size=batch_size,
         recover=recover, r2rml=r2rml,
+        include_tables=include_tables, exclude_tables=exclude_tables,
     )
     try:
         # Discovery reads no rows and writes nothing, so a run it refuses leaves every
@@ -2342,6 +2347,21 @@ def _run_delta_cdc(
                 f"  Granted the mapping fingerprint to {', '.join(granted)}: the table "
                 "writing each was resynced from a snapshot through the checked R2RML"
             )
+
+
+def _table_filter(option: str, value: str | None) -> set[str] | None:
+    """The table names of a comma-separated ``cdc-start`` filter; None when not given.
+
+    A filter that names no table (``--include-tables "$TABLES"`` with TABLES unset) is
+    refused: read as "every table", it would capture what it was meant to leave out.
+    """
+    if value is None:
+        return None
+    names = {name for part in value.split(",") if (name := part.strip())}
+    if not names:
+        console.print(f"[red]{option} names no table.[/red] Leave it out to read them all.")
+        raise typer.Exit(code=1)
+    return names
 
 
 #: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
@@ -2450,6 +2470,16 @@ def cdc_start(
         help="Snowflake: read this mapped object with a CHANGES query from a stored "
         "high-water mark instead of a stream, for a role that may not create streams; "
         "its change tracking must be on. Repeat for each object",
+    ),
+    include_tables: Optional[str] = typer.Option(
+        None, "--include-tables",
+        help="Snowflake and Delta Lake: comma-separated list of tables to read changes from "
+        "(default: every mapped table), for a copy that `r2g stream --include-tables` "
+        "loaded. Refused when a table left out also writes a collection this run writes",
+    ),
+    exclude_tables: Optional[str] = typer.Option(
+        None, "--exclude-tables",
+        help="Snowflake and Delta Lake: comma-separated list of tables to leave out",
     ),
     recover_streams: bool = typer.Option(
         True, "--recover-streams/--no-recover-streams",
@@ -2574,6 +2604,15 @@ def cdc_start(
             "PostgreSQL source is read through its replication slot."
         )
         raise typer.Exit(code=1)
+    included = _table_filter("--include-tables", include_tables)
+    excluded = _table_filter("--exclude-tables", exclude_tables)
+    if not polled and (included is not None or excluded is not None):
+        console.print(
+            "[red]--include-tables and --exclude-tables need a Snowflake or Delta Lake "
+            "--source:[/red] a PostgreSQL replication slot carries every table's changes "
+            "and reading it uses them up, so the changes of a table left out would be lost."
+        )
+        raise typer.Exit(code=1)
     if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
             "[red]last_write_wins needs a per-change position to compare, and "
@@ -2626,8 +2665,14 @@ def cdc_start(
             threshold=sensitivity_threshold,
         )
 
+        # These checks are pure, so a refusal leaves ArangoDB untouched; the listener
+        # runs them again.
+        objects = None
+        if polled:
+            from r2g.cdc.polled_capture import captured_objects
+
+            objects = captured_objects(schema, mapping, include=included, exclude=excluded)
         if r2rml_ref is not None:
-            # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
             from r2g.cdc.delta_listener import LOG_PREFIX as DELTA_LOG_PREFIX
             from r2g.cdc.polled_capture import plan_r2rml
             from r2g.cdc.snowflake_streams import LOG_PREFIX as SNOWFLAKE_LOG_PREFIX
@@ -2635,6 +2680,7 @@ def cdc_start(
             plan_r2rml(
                 schema, mapping, r2rml_ref,
                 log_prefix=DELTA_LOG_PREFIX if is_delta else SNOWFLAKE_LOG_PREFIX,
+                objects=objects,
             )
 
         if not polled:
@@ -2683,6 +2729,7 @@ def cdc_start(
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
                 r2rml=r2rml_ref, changes=changes,
+                include_tables=included, exclude_tables=excluded,
             )
             _print_cdc_session(handler, policy)
             writer.close()
@@ -2692,6 +2739,7 @@ def cdc_start(
                 source_conn, handler, schema, mapping,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
                 recover=recover_streams, r2rml=r2rml_ref,
+                include_tables=included, exclude_tables=excluded,
             )
             _print_cdc_session(handler, policy)
             writer.close()
