@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -153,6 +154,15 @@ def overrides_for_polars(renames: Mapping[str, str], overrides: Mapping[str, Any
     return {back.get(name, name): value for name, value in overrides.items()}
 
 
+#: The Polars read option that keeps a bare empty text field as ``""``. Polars 1.44
+#: turned ``missing_utf8_is_empty_string=True`` into ``empty_string_is_null=False``.
+_EMPTY_FIELD_IS_TEXT: dict[str, bool] = (
+    {"empty_string_is_null": False}
+    if "empty_string_is_null" in inspect.signature(pl.read_csv).parameters
+    else {"missing_utf8_is_empty_string": True}
+)
+
+
 class DumpReader:
     def __init__(
         self,
@@ -162,6 +172,7 @@ class DumpReader:
         null_values: Optional[Sequence[str]] = None,
         table: Optional[Table] = None,
         secrets: Sequence[str] = (),
+        null_marker: Optional[str] = None,
     ):
         self.file_path = Path(file_path)
         #: Masked in what is logged: a CSV source's path may hold a filled-in value.
@@ -184,6 +195,10 @@ class DumpReader:
         # Text that reads as null besides an unquoted empty field, which Polars
         # already reads as null. None or empty adds nothing.
         self.null_values = tuple(null_values or ())
+        # The ``--null-value`` the file was dumped with. Such a dump writes only NULL
+        # as the marker, and PostgreSQL writes an empty string in it as a bare empty
+        # field, so in a text column that field is "" and not null.
+        self.null_marker = null_marker
 
     def _logged(self, err: Exception) -> dict[str, str]:
         from r2g.security import redact
@@ -217,6 +232,9 @@ class DumpReader:
         }
         if self.null_values:
             kwargs["null_values"] = list(self.null_values)
+        if self.null_marker is not None:
+            kwargs["null_values"] = [*self.null_values, self.null_marker]
+            kwargs.update(_EMPTY_FIELD_IS_TEXT)
         if self.text_columns:
             kwargs["schema_overrides"] = overrides_for_polars(renames or {}, self.text_columns)
         return kwargs

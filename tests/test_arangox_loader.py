@@ -386,17 +386,17 @@ class TestVersionCheck:
         preamble, call = ARANGOX_VERSION_CHECK.rsplit("require_arangox\n", 1)[0], "require_arangox"
         return _run(preamble, f"arangox() {{ {body}; }}", call)
 
-    @pytest.mark.parametrize("version", ["0.1.4", "0.1.10", "0.2.0", "1.0.0", "0.1.5-rc.1"])
+    @pytest.mark.parametrize("version", ["0.1.5", "0.1.10", "0.2.0", "1.0.0", "0.1.6-rc.1"])
     def test_this_release_and_later_are_accepted(self, version):
         result = self._check(f"echo 'arangox {version}'")
         assert result.returncode == 0, result.stderr
         assert "SCRIPT CONTINUED" in result.stdout
 
-    @pytest.mark.parametrize("version", ["0.1.0", "0.1.1", "0.1.3", "0.0.9"])
+    @pytest.mark.parametrize("version", ["0.1.0", "0.1.3", "0.1.4", "0.0.9"])
     def test_an_earlier_release_stops_the_script(self, version):
         result = self._check(f"echo 'arangox {version}'")
         assert result.returncode == 1
-        assert "needs arangox 0.1.4 or later" in result.stderr
+        assert "needs arangox 0.1.5 or later" in result.stderr
         assert f"found {version}" in result.stderr
         assert "SCRIPT CONTINUED" not in result.stdout
 

@@ -7,6 +7,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CSV-direct loads nullable text columns exactly with arangox.** `dump-tables` and `source dump`
+  take `--null-value TEXT` and write NULL as that text; `generate-csv-import --loader arangox` takes
+  the same option and loads it as `null`. Text such as `true` or `789` then stays text, and NULL stays
+  apart from an empty string. A table that holds the text itself is refused, since that value would
+  load as NULL. `validate-data`, `transform-all`, `transform-nodes` and `transform-edges` take the
+  option to read such a dump. Without it nothing changes.
+
+### Changed
+
+- **Scripts written with `--loader arangox` need arangox 0.1.5 or later** (it was 0.1.4), and stop
+  before touching any data on an older one.
+
 ### Fixed
 
 - **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
