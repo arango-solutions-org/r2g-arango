@@ -26,6 +26,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A generated import script reported success when a collection could not be created (PRD P1.9).**
+  `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
+  that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,
+  such as `2020_sales`) or the user cannot write to the database. The script now stops and shows
+  ArangoDB's message, and so does loading a package. Scripts for arangox already stopped. **To
+  upgrade:** generate your scripts again, and look for empty or missing collections in what the old ones
+  loaded.
 - **`--temporal` left out version links when two tables had a row with the same key (PRD P5.3).** All
   tables' links share the `hasVersion` collection, and their keys did not name the table. If two tables
   both had a row 1, the second one's links were dropped and nothing was logged. The version history query
