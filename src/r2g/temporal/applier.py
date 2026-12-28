@@ -13,12 +13,20 @@ pattern, applied through an :class:`~r2g.connectors.arango_writer.ArangoWriter`:
   proxies and topology edges are preserved (queryable at any past time).
 
 A replayed INSERT of a row that has a live version changes nothing.
+
+Every table's version edges share one collection, so an edge's key is made from both of its
+ends. Earlier releases left the table out of it, and only the first table to have a row 1 got
+edges for that row; the first write to a collection adds the ones that are missing.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
-from typing import Any
+from itertools import islice
+from typing import Any, cast
+
+from arango.cursor import Cursor
 
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.keys import shown_key
@@ -71,6 +79,7 @@ class TemporalApplier:
     _INTERVAL_INDEX_NAME = "temporal_interval"
     _TTL_INDEX_NAME = "temporal_ttl"
     _VERSION_INDEX_NAME = "temporal_version"
+    _LINK_BATCH = 5000
 
     def ensure_temporal_indexes(self, entity_collection: str) -> None:
         """Add interval + TTL indexes on the entity and version collections.
@@ -82,7 +91,8 @@ class TemporalApplier:
           documents (which carry that field) are aged out; current versions
           are skipped.
         - Version index, on the entity collection: finds a row's versions, which every
-          write but a new row's needs.
+          write but a new row's needs. It also marks that no version lacks its edges
+          (:meth:`_link_missing`), so it is added only once that is so.
 
         Failures are logged and swallowed so a missing index never blocks a
         load (e.g. against an ArangoDB build lacking a given index type).
@@ -90,6 +100,17 @@ class TemporalApplier:
         for name in (entity_collection, self.naming.has_version):
             self._ensure_interval_index(name)
             self._ensure_ttl_index(name)
+        try:
+            indexes = cast("list[dict[str, Any]]",
+                           self.writer.db.collection(entity_collection).indexes())
+            if any(index["name"] == self._VERSION_INDEX_NAME for index in indexes):
+                return
+            self._link_missing(entity_collection)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("temporal_links_failed", collection=entity_collection, error=str(exc),
+                           detail="some versions may have no hasVersion edges; the next run "
+                                  "tries again")
+            return
         self._ensure_version_index(entity_collection)
 
     def _ensure_interval_index(self, collection: str) -> str | None:
@@ -162,7 +183,9 @@ class TemporalApplier:
             current, number = self._versions(
                 entity_collection, self.naming.proxy_key(base_key, document))
             if current is not None:
-                number = current[FIELD_VERSION]  # already written, so this changes nothing
+                # Written already, but perhaps not its edges, if that run was cut short.
+                self._link_missing(entity_collection, current["_key"])
+                return
         self._write_version(entity_collection, base_key, document, version=number, now=now)
 
     def apply_update(
@@ -259,7 +282,7 @@ class TemporalApplier:
     ) -> None:
         proxy_key = self.naming.proxy_key(base_key, document)
         entity_key = self.naming.entity_key(base_key, version, document)
-        entity = {
+        entity: dict[str, Any] = {
             **document,
             "_key": entity_key,
             FIELD_PROXY: proxy_key,
@@ -269,22 +292,48 @@ class TemporalApplier:
         }
         self._put(entity_collection, [entity], "ignore")
 
-        entity_id = f"{entity_collection}/{entity_key}"
-        in_edge = {
-            "_key": f"{entity_key}-in",
-            "_from": f"{self.naming.proxy_in(entity_collection)}/{proxy_key}",
-            "_to": entity_id,
-            FIELD_CREATED: now,
-            FIELD_EXPIRED: NEVER_EXPIRES,
-        }
-        out_edge = {
-            "_key": f"{entity_key}-out",
-            "_from": entity_id,
-            "_to": f"{self.naming.proxy_out(entity_collection)}/{proxy_key}",
-            FIELD_CREATED: now,
-            FIELD_EXPIRED: NEVER_EXPIRES,
-        }
-        self._put(self.naming.has_version, [in_edge, out_edge], "ignore")
+        self._put(self.naming.has_version, self._links(entity_collection, entity), "ignore")
+
+    def _links(self, entity_collection: str, version: dict[str, Any]) -> list[dict[str, Any]]:
+        """The ``hasVersion`` edges into and out of *version*, which carry its interval."""
+        entity_id, proxy_key = f"{entity_collection}/{version['_key']}", version[FIELD_PROXY]
+        ends = [(f"{self.naming.proxy_in(entity_collection)}/{proxy_key}", entity_id),
+                (entity_id, f"{self.naming.proxy_out(entity_collection)}/{proxy_key}")]
+        interval = {f: version[f] for f in (FIELD_CREATED, FIELD_EXPIRED, FIELD_TTL)
+                    if version.get(f) is not None}
+        return [{"_key": hashlib.sha256(f"{start} {end}".encode()).hexdigest(),
+                 "_from": start, "_to": end, **interval} for start, end in ends]
+
+    def _link_missing(self, entity_collection: str, key: str | None = None) -> None:
+        """Add the edges that the version *key*, or any version in the collection, lacks.
+
+        It looks for them by their ends: an earlier r2g gave them other keys.
+        """
+        has = "LENGTH(FOR l IN @@hv FILTER l.{} == e._id LIMIT 1 RETURN 1) == 1"
+        # Every document gets a result, null if it lacks none, and they are streamed: so each
+        # request ends in time however large the collection is.
+        cursor = self.writer.db.aql.execute(
+            f"FOR e IN @@coll {'' if key is None else 'FILTER e._key == @key '}"
+            f"LET linked = e.{FIELD_PROXY} == null ? [true, true] "  # a row a bulk load wrote
+            f": [{has.format('_to')}, {has.format('_from')}] "
+            "RETURN linked == [true, true] ? null : { linked, version: KEEP(e, '_key', "
+            f"'{FIELD_PROXY}', '{FIELD_CREATED}', '{FIELD_EXPIRED}', '{FIELD_TTL}') }}",
+            bind_vars={"@coll": entity_collection, "@hv": self.naming.has_version,
+                       **({} if key is None else {"key": key})},
+            batch_size=self._LINK_BATCH, stream=True, ttl=cast("Any", 600),
+        )
+        lacking = (
+            link for found in cast("Cursor", cursor) if found is not None
+            for link, there in zip(
+                self._links(entity_collection, found["version"]), found["linked"])
+            if not there
+        )
+        added = 0
+        while batch := list(islice(lacking, self._LINK_BATCH)):
+            self._put(self.naming.has_version, batch, "ignore")
+            added += len(batch)
+        if added:
+            logger.info("temporal_links_added", collection=entity_collection, edges=added)
 
     def _versions(
         self, entity_collection: str, proxy_key: str
