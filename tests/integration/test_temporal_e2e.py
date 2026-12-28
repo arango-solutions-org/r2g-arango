@@ -40,7 +40,9 @@ T_UPDATE = 2_000_000.0
 T_BETWEEN_12 = 2_500_000.0
 T_DELETE = 3_000_000.0
 T_NOW = 4_000_000.0
-TTL_RETAIN = 60
+# The times above are long past, so with a short one ArangoDB's TTL thread, which runs every 30
+# seconds, could delete a version in the middle of a test.
+TTL_RETAIN = 10_000_000_000
 
 
 def _links(db) -> dict[tuple[str, str], tuple]:
@@ -222,6 +224,28 @@ class TestTemporalEndToEnd:
         current = writer.execute_aql(queries.current_version(ENTITY), {"never": NEVER_EXPIRES})
         assert [(d["_key"], d["name"]) for d in current] == [("1-2", "new")]
 
+    def test_a_row_whose_key_looks_like_a_version(self, arango_test_db):
+        """Row 1's version 0 has the key that row 1-0 has already, and was not written."""
+        writer = self._writer(arango_test_db[0])
+        writer.ensure_collection(ENTITY)
+        writer.import_batch(ENTITY, [{"_key": "1-0", "name": "loaded"}])
+        applier = TemporalApplier(writer)
+        for name in ("a", "b"):
+            applier.apply_update(ENTITY, {"_key": "1", "name": name})
+        assert [d["name"] for d in writer.execute_aql(
+            queries.current_version(ENTITY), {"never": NEVER_EXPIRES})] == ["b"]
+        assert [v["_key"] for v in writer.execute_aql(queries.version_history(ENTITY, "1"))] == [
+            "1-2", "1-1"]
+        assert writer.get_document(ENTITY, "1-0")["name"] == "loaded"
+
+    def test_a_version_written_twice_after_a_lost_answer_is_one(self, arango_test_db):
+        applier = TemporalApplier(self._writer(arango_test_db[0]))
+        send = applier.writer.import_batch
+        with patch.object(applier.writer, "import_batch",
+                          side_effect=lambda *a, **k: (send(*a, **k), send(*a, **k))[1]):
+            applier.apply_insert(ENTITY, {"_key": "1"})
+        assert arango_test_db[1].collection(ENTITY).count() == 1
+
     def test_the_versions_of_a_row_are_found_by_index(self, arango_test_db):
         """The lookup read every live version, so a write took longer the larger the table."""
         db_name, db = arango_test_db
@@ -308,6 +332,17 @@ class TestVersionLinksOfSeveralTables:
             TemporalApplier(writer).ensure_temporal_collections("City")
         again.assert_not_called()
 
+    def test_a_row_that_comes_back_before_its_old_edges_age_out(self, arango_test_db):
+        """The TTL index removes the versions and their edges separately. The new version 0
+        had the edges of the old one, which had expired."""
+        db_name, db = arango_test_db
+        applier = self._written(db_name)
+        applier.apply_delete("City", "1", now=30.0)
+        db.collection("City").delete_match({"_proxy": "1"})
+        applier.apply_insert("City", {"_key": "1", "name": "back"}, now=40.0)
+        assert _links(db)["CityProxyIn/1", "City/1-0"] == (40.0, NEVER_EXPIRES, None)
+        assert _links(db)["City/1-0", "CityProxyOut/1"] == (40.0, NEVER_EXPIRES, None)
+
     def test_it_tries_again_if_adding_them_failed(self, arango_test_db):
         db_name, db = arango_test_db
         writer = self._written(db_name).writer
@@ -326,3 +361,97 @@ class TestVersionLinksOfSeveralTables:
         db.collection("hasVersion").delete_match({"_to": "City/1-1"})
         applier.apply_insert("City", {"_key": "1", "name": "b"}, now=40.0)
         assert _links(db) == complete
+
+
+@requires_arango
+class TestSmartField:
+    """A delete and a foreign key do not say their row's tenant, which its proxies' key starts
+    with. The live half is test_a_temporal_graph_with_a_smart_field."""
+
+    CONFIG = TemporalConfig(ttl_retain_seconds=TTL_RETAIN, smart_field="tenant")
+
+    @pytest.fixture
+    def applier(self, arango_test_db):
+        writer = ArangoWriter(endpoint=ARANGO_ENDPOINT, database=arango_test_db[0],
+                              username=ARANGO_USER, password=ARANGO_PASSWORD)
+        return TemporalApplier(writer, self.CONFIG)
+
+    def _live(self, applier) -> list[tuple[str, str]]:
+        return [(d["_key"], d["_proxy"]) for d in applier.writer.execute_aql(
+            queries.current_version(ENTITY), {"never": NEVER_EXPIRES})]
+
+    def test_a_row_keeps_its_proxies_and_history(self, applier):
+        """Its version's key starts with the tenant it has, as a SmartGraph requires."""
+        for number, tenant in enumerate(["acme", "globex", None, "acme"]):
+            applier.apply_update(ENTITY, {"_key": "1", "tenant": tenant}, now=10.0 + number)
+        assert self._live(applier) == [("acme:1-3", "acme:1")]
+        assert applier.has_current(ENTITY, "1")
+        applier.apply_delete(ENTITY, "1", now=20.0)
+        assert self._live(applier) == [] and not applier.has_current(ENTITY, "1")
+        applier.apply_insert(ENTITY, {"_key": "1", "tenant": "globex"}, now=30.0)
+        assert self._live(applier) == [("globex:1-4", "acme:1")]
+        history = applier.writer.execute_aql(queries.version_history(ENTITY, "acme:1", self.CONFIG))
+        assert [v["_key"] for v in history] == [
+            "globex:1-4", "acme:1-3", "1-2", "globex:1-1", "acme:1-0"]
+
+    def test_a_row_whose_key_changed_keeps_the_values_not_sent(self, applier):
+        applier.apply_insert(ENTITY, {"_key": "1", "tenant": "acme", "body": "long"}, now=10.0)
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "globex"}, now=20.0,
+                             keep_fields=["body"], moved_from="1")
+        assert applier.writer.get_document(ENTITY, "globex:2-0")["body"] == "long"
+
+    @pytest.mark.parametrize("loaded, proxy", [
+        ({"_key": "1", "tenant": "acme", "body": "long"}, "acme:1"),
+        (None, "1"),
+        ({"_key": "1", "tenant": "acme", "body": "another row's", "_proxy": "x"}, "1"),
+    ], ids=["loaded", "not-there", "another-rows-version"])
+    def test_an_edge_to_a_row_not_written_yet(self, applier, loaded, proxy):
+        """The row then takes the proxy that the edge names, and if a bulk load wrote it, the
+        value its first change does not have."""
+        writer = applier.writer
+        writer.connect()
+        if loaded:
+            writer.ensure_collection(ENTITY)
+            writer.import_batch(ENTITY, [loaded])
+        applier.write_edge("knows", {"_key": "2_1", "_from": "Person/2", "_to": "Person/1"})
+        assert writer.get_document("knows", "2_1")["_to"] == f"PersonProxyIn/{proxy}"
+        applier.apply_update(ENTITY, {"_key": "1", "tenant": "acme"}, keep_fields=["body"])
+        assert self._live(applier) == [("acme:1-0", proxy)]
+        assert writer.get_document(ENTITY, "acme:1-0").get("body") == ("long" if proxy == "acme:1" else None)
+
+    def test_the_proxy_is_found_by_index(self, applier):
+        applier.apply_insert(ENTITY, {"_key": "1", "tenant": "acme"})
+        with patch.object(applier.writer, "execute_aql", wraps=applier.writer.execute_aql) as aql:
+            assert applier._proxy_key(ENTITY, "1", None) == ("acme:1", True)
+        ((query, binds),) = [c.args for c in aql.call_args_list]
+        plan = applier.writer.db.aql.explain(query, bind_vars=binds)
+        assert [n["indexes"][0]["name"] for n in plan["nodes"] if n["type"] == "IndexNode"] == [
+            "temporal_row"]
+
+    @pytest.mark.parametrize("edge_first", [False, True])
+    def test_a_graph_an_earlier_r2g_wrote_is_right_once_its_rows_are_written_again(
+        self, applier, edge_first
+    ):
+        """Its proxies had no ``_row``, and its edges' ends no tenant. An edge written first
+        gives its rows other proxies than their old versions have."""
+        writer = applier.writer
+        for key in ("1", "2"):
+            applier.apply_insert(ENTITY, {"_key": key, "tenant": "acme"}, now=10.0)
+        for end in ("In", "Out"):
+            writer.execute_aql(f"FOR p IN PersonProxy{end} REPLACE p WITH {{ tenant: p.tenant }} "
+                               f"IN PersonProxy{end}")
+        edge = {"_key": "2_1", "_from": "Person/2", "_to": "Person/1"}
+        writer.ensure_collection("knows", edge=True)
+        writer.import_batch("knows", [{**edge, "_from": "PersonProxyOut/2", "_to": "PersonProxyIn/1"}])
+        if edge_first:
+            applier.write_edge("knows", edge)
+        for key in ("1", "2"):
+            applier.apply_update(ENTITY, {"_key": key, "tenant": "acme"}, now=20.0)
+        applier.write_edge("knows", edge)
+        shard = "" if edge_first else "acme:"
+        written = writer.get_document("knows", "2_1")
+        assert (written["_from"], written["_to"]) == (
+            f"PersonProxyOut/{shard}2", f"PersonProxyIn/{shard}1")
+        applier.apply_delete(ENTITY, "1", now=30.0)
+        left_over = [("acme:1-0", "acme:1"), ("acme:2-0", "acme:2")] if edge_first else []
+        assert sorted(self._live(applier)) == [*left_over, ("acme:2-1", f"{shard}2")]

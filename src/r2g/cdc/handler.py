@@ -257,9 +257,7 @@ class CDCHandler:
                 if delta.operation == ArangoOperation.DELETE:
                     self.stats.deltas_skipped += 1
                     return True
-                edge = self._proxify_edge(delta.document)
-                applier.writer.ensure_collection(delta.collection, edge=True)
-                applier.writer.import_batch(delta.collection, [edge], on_duplicate="ignore")
+                applier.write_edge(delta.collection, delta.document)
                 self.stats.deltas_applied += 1
                 return True
 
@@ -288,24 +286,6 @@ class CDCHandler:
                         f"failed: {delta.shown_error(exc)}") from None
                 raise
             return False
-
-    @staticmethod
-    def _proxify_edge(edge: dict[str, Any]) -> dict[str, Any]:
-        """Rewrite an edge's endpoints from entity collections to proxies.
-
-        ``_from`` attaches to the source's ``ProxyOut`` and ``_to`` to the
-        target's ``ProxyIn`` so the relationship survives entity versioning.
-        """
-        out = dict(edge)
-        frm = edge.get("_from", "")
-        to = edge.get("_to", "")
-        if "/" in frm:
-            coll, key = frm.split("/", 1)
-            out["_from"] = f"{coll}ProxyOut/{key}"
-        if "/" in to:
-            coll, key = to.split("/", 1)
-            out["_to"] = f"{coll}ProxyIn/{key}"
-        return out
 
     def is_noop_update(self, event: ChangeEvent) -> bool:
         """True when an UPDATE changes nothing the mapping writes.

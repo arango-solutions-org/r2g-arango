@@ -26,6 +26,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`--temporal --smart-field` ignored deletes, and its relationships led nowhere (PRD P5.8).** The keys
+  of a row's documents start with its value of that field, and neither a delete nor a foreign key says
+  it. So deleted rows stayed current, every relationship pointed to a document that does not exist, and
+  a row whose value changed was current twice. A value that is not legal in a key, such as one with a
+  space, was refused. r2g now stores each row's own key in its `ProxyIn` document (`_row`) and finds the
+  document by that. When a row's value changes, it keeps its history and relationships. A graph written
+  with this option by an earlier release needs repair. With capture running, write every row again
+  (`UPDATE <table> SET id = id`), referenced tables first. Current versions created before that are left
+  over from the defects above: list them with `FOR d IN <collection> FILTER d.expired >= 9e18 AND
+  d.created < <when you started> RETURN d`, and set their `expired` to the current time.
+- **`--temporal` lost a version whose key another row had (PRD P5.1).** Version 0 of row 1 has the key
+  `1-0`. If a bulk load had written a row whose own key is `1-0`, the version was not written, and
+  nothing was logged. It now takes the next number that is free.
 - **`--temporal` left out version links when two tables had a row with the same key (PRD P5.3).** All
   tables' links share the `hasVersion` collection, and their keys did not name the table. If two tables
   both had a row 1, the second one's links were dropped and nothing was logged. The version history query
