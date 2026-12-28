@@ -91,12 +91,19 @@ class TestApplyInsert:
         # two version edges
         edges = imports["hasVersion"]
         assert len(edges) == 2
-        in_edge = next(e for e in edges if e["_key"] == "42-0-in")
-        out_edge = next(e for e in edges if e["_key"] == "42-0-out")
+        in_edge = next(e for e in edges if e["_to"] == "Person/42-0")
+        out_edge = next(e for e in edges if e["_from"] == "Person/42-0")
         assert in_edge["_from"] == "PersonProxyIn/42"
         assert in_edge["_to"] == "Person/42-0"
         assert out_edge["_from"] == "Person/42-0"
         assert out_edge["_to"] == "PersonProxyOut/42"
+
+    def test_two_tables_with_the_same_key_get_their_own_edges(self, writer):
+        """The edge keys left out the table, and an edge whose key is there is not written."""
+        applier = TemporalApplier(writer)
+        applier.apply_insert("Person", {"_key": "42"}, now=1.0)
+        applier.apply_insert("City", {"_key": "42"}, now=1.0)
+        assert len({e["_key"] for e in _imports_by_collection(writer)["hasVersion"]}) == 4
 
     def test_no_key_is_noop(self, writer):
         applier = TemporalApplier(writer)
@@ -122,7 +129,7 @@ class TestSmartField:
         ent = imports["Person"][0]
         assert ent["_key"] == "acme:42-0"
         assert ent["_proxy"] == "acme:42"
-        in_edge = next(e for e in imports["hasVersion"] if e["_key"].endswith("-in"))
+        in_edge = next(e for e in imports["hasVersion"] if e["_to"] == "Person/acme:42-0")
         assert in_edge["_from"] == "PersonProxyIn/acme:42"
 
 

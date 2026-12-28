@@ -43,6 +43,14 @@ T_NOW = 4_000_000.0
 TTL_RETAIN = 60
 
 
+def _links(db) -> dict[tuple[str, str], tuple]:
+    """The hasVersion edges by their ends, with created, expired and ttlExpireAt."""
+    links = [((e["_from"], e["_to"]), (e[FIELD_CREATED], e[FIELD_EXPIRED], e.get(FIELD_TTL)))
+             for e in db.collection("hasVersion").all()]
+    assert len(dict(links)) == len(links), "an edge is there twice"
+    return dict(links)
+
+
 @requires_arango
 class TestTemporalEndToEnd:
     def _writer(self, db_name: str) -> ArangoWriter:
@@ -77,8 +85,8 @@ class TestTemporalEndToEnd:
         assert v0["name"] == "Ada"
 
         # Both version edges exist and are live.
-        assert db.collection("hasVersion").get("1-0-in") is not None
-        assert db.collection("hasVersion").get("1-0-out") is not None
+        assert _links(db) == {("PersonProxyIn/1", "Person/1-0"): (T_INSERT, NEVER_EXPIRES, None),
+                              ("Person/1-0", "PersonProxyOut/1"): (T_INSERT, NEVER_EXPIRES, None)}
 
         current = writer.execute_aql(queries.current_version(ENTITY), {"never": NEVER_EXPIRES})
         assert [e["_key"] for e in current] == ["1-0"]
@@ -98,8 +106,9 @@ class TestTemporalEndToEnd:
         assert v1["name"] == "Ada Lovelace"
 
         # The v0 version edges were closed too.
-        assert db.collection("hasVersion").get("1-0-in")[FIELD_EXPIRED] == T_UPDATE
-        assert db.collection("hasVersion").get("1-0-out")[FIELD_EXPIRED] == T_UPDATE
+        closed = (T_INSERT, T_UPDATE, T_UPDATE + TTL_RETAIN)
+        assert _links(db)["PersonProxyIn/1", "Person/1-0"] == closed
+        assert _links(db)["Person/1-0", "PersonProxyOut/1"] == closed
 
         current = writer.execute_aql(queries.current_version(ENTITY), {"never": NEVER_EXPIRES})
         assert [e["_key"] for e in current] == ["1-1"]
@@ -175,8 +184,8 @@ class TestTemporalEndToEnd:
         applier.apply_delete(ENTITY, "1", now=40.0)
         for number in range(aged_out):  # what the TTL index does, oldest first
             db.collection(ENTITY).delete(f"1-{number}")
-            for end in ("in", "out"):
-                db.collection("hasVersion").delete(f"1-{number}-{end}")
+            for end in ("_from", "_to"):
+                db.collection("hasVersion").delete_match({end: f"{ENTITY}/1-{number}"})
 
         apply = applier.apply_insert if back == "insert" else applier.apply_update
         apply(ENTITY, {"_key": "1", "name": "back"}, now=50.0)
@@ -226,3 +235,94 @@ class TestTemporalEndToEnd:
         read = [n["indexes"][0]["name"] if n["type"] == "IndexNode" else n["type"] for n in nodes
                 if n["type"] in ("IndexNode", "EnumerateCollectionNode", "SortNode")]
         assert read == ["temporal_version", "temporal_version"]
+
+
+@requires_arango
+class TestVersionLinksOfSeveralTables:
+    """All tables' version edges share hasVersion. Their keys left out the table, so of two
+    tables with a row 1 only the first got edges, and the other's history was empty."""
+
+    TABLES = ("Person", "City")
+
+    def _written(self, db_name: str) -> TemporalApplier:
+        writer = ArangoWriter(endpoint=ARANGO_ENDPOINT, database=db_name,
+                              username=ARANGO_USER, password=ARANGO_PASSWORD)
+        writer.ensure_collection("City")
+        writer.import_batch("City", [{"_key": "9", "name": "bulk-loaded, never versioned"}])
+        applier = TemporalApplier(writer, TemporalConfig(ttl_retain_seconds=TTL_RETAIN))
+        for table in self.TABLES:
+            applier.apply_insert(table, {"_key": "1", "name": "a"}, now=10.0)
+            applier.apply_update(table, {"_key": "1", "name": "b"}, now=20.0)
+            applier.apply_insert(table, {"_key": "2", "name": "c"}, now=20.0)
+            applier.apply_delete(table, "2", now=30.0)
+        return applier
+
+    def _complete(self, db) -> dict:
+        links = _links(db)
+        assert len(links) == 12  # two for each of a table's three versions
+        return links
+
+    def _as_0_26_left_it(self, db) -> None:
+        """The keys it gave the edges, those City then lacks, and no temporal_version index."""
+        links = db.collection("hasVersion")
+        old = [{k: v for k, v in e.items() if k not in ("_id", "_rev")} for e in links.all()]
+        links.truncate()
+        for e in old:
+            version, end = ((e["_to"], "in") if "ProxyIn/" in e["_from"] else (e["_from"], "out"))
+            table, key = version.split("/")
+            if table == "Person":
+                links.insert({**e, "_key": f"{key}-{end}"})
+        for table in self.TABLES:
+            coll = db.collection(table)
+            for index in coll.indexes():
+                if index["name"] == "temporal_version":
+                    coll.delete_index(index["id"])
+
+    def _histories(self, applier: TemporalApplier) -> dict[str, list[str]]:
+        return {t: [v["_id"] for v in applier.writer.execute_aql(queries.version_history(t, "1"), {})]
+                for t in self.TABLES}
+
+    def test_each_table_has_its_own(self, arango_test_db):
+        db_name, db = arango_test_db
+        applier = self._written(db_name)
+        assert self._histories(applier) == {t: [f"{t}/1-1", f"{t}/1-0"] for t in self.TABLES}
+        self._complete(db)
+
+    @pytest.mark.parametrize("batch", [1, 5000])
+    def test_the_first_write_after_an_upgrade_adds_the_missing_ones(
+        self, arango_test_db, monkeypatch, batch
+    ):
+        db_name, db = arango_test_db
+        writer = self._written(db_name).writer
+        complete = self._complete(db)
+        self._as_0_26_left_it(db)
+        db.collection("hasVersion").delete("1-0-in")
+        assert len(_links(db)) == 5
+        monkeypatch.setattr(TemporalApplier, "_LINK_BATCH", batch)
+        applier = TemporalApplier(writer, TemporalConfig(ttl_retain_seconds=TTL_RETAIN))
+        for table in self.TABLES:  # a replay, which writes nothing itself
+            applier.apply_insert(table, {"_key": "1", "name": "b"}, now=40.0)
+        assert _links(db) == complete
+
+        with patch.object(TemporalApplier, "_link_missing") as again:
+            TemporalApplier(writer).ensure_temporal_collections("City")
+        again.assert_not_called()
+
+    def test_it_tries_again_if_adding_them_failed(self, arango_test_db):
+        db_name, db = arango_test_db
+        writer = self._written(db_name).writer
+        complete = self._complete(db)
+        self._as_0_26_left_it(db)
+        with patch.object(writer, "import_batch", side_effect=OSError("down")):
+            TemporalApplier(writer).ensure_temporal_collections("City")
+        assert len(_links(db)) == 6
+        TemporalApplier(writer).ensure_temporal_collections("City")
+        assert _links(db) == complete
+
+    def test_a_replayed_insert_adds_the_ones_a_crash_left_out(self, arango_test_db):
+        db_name, db = arango_test_db
+        applier = self._written(db_name)
+        complete = self._complete(db)
+        db.collection("hasVersion").delete_match({"_to": "City/1-1"})
+        applier.apply_insert("City", {"_key": "1", "name": "b"}, now=40.0)
+        assert _links(db) == complete

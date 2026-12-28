@@ -26,6 +26,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`--temporal` left out version links when two tables had a row with the same key (PRD P5.3).** All
+  tables' links share the `hasVersion` collection, and their keys did not name the table. If two tables
+  both had a row 1, the second one's links were dropped and nothing was logged. The version history query
+  then returned nothing for that row, and a traversal could not get from it to its relationships or back.
+  The rows themselves were stored correctly. Existing graphs are repaired: the first time r2g writes to a
+  collection after you upgrade, it adds the links that are missing, with their dates, and logs
+  `temporal_links_added`. That write waits for it, about 5 seconds for 100,000 versions in a test. A
+  collection that r2g does not write to again is not repaired. New links have a different kind of `_key`,
+  so find a link by its `_from` or `_to`.
 - **`--temporal` lost rows that were deleted and came back (PRD P5.1).** When a deleted row was inserted
   again, or a primary key changed and later changed back, no version was written and nothing was logged.
   The row stayed absent, whatever changed in it later, until its first version aged out (`--ttl-seconds`,
