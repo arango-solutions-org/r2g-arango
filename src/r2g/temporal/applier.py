@@ -6,14 +6,13 @@ pattern, applied through an :class:`~r2g.connectors.arango_writer.ArangoWriter`:
 
 - **INSERT** creates ``ProxyIn`` + ``ProxyOut`` documents and entity version 0
   (``created=now``, ``expired=NEVER_EXPIRES``) plus the two ``hasVersion``
-  edges.
+  edges. A row that was deleted and comes back takes the next version number.
 - **UPDATE** expires the current entity version and its version edges
   (``expired=now``, ``ttlExpireAt=now+retain``) and inserts a fresh version.
 - **DELETE** soft-deletes by expiring the current version and its edges;
   proxies and topology edges are preserved (queryable at any past time).
 
-All inserts are replay-safe (``on_duplicate='ignore'`` with deterministic
-keys), so a replayed INSERT does not create a phantom version.
+A replayed INSERT of a row that has a live version changes nothing.
 """
 
 from __future__ import annotations
@@ -71,6 +70,7 @@ class TemporalApplier:
     _INTERVAL_INDEX_TYPES = ("mdi", "zkd", "persistent")
     _INTERVAL_INDEX_NAME = "temporal_interval"
     _TTL_INDEX_NAME = "temporal_ttl"
+    _VERSION_INDEX_NAME = "temporal_version"
 
     def ensure_temporal_indexes(self, entity_collection: str) -> None:
         """Add interval + TTL indexes on the entity and version collections.
@@ -81,6 +81,8 @@ class TemporalApplier:
         - TTL index (P5.5): sparse on ``ttlExpireAt`` so only expired
           documents (which carry that field) are aged out; current versions
           are skipped.
+        - Version index, on the entity collection: finds a row's versions, which every
+          write but a new row's needs.
 
         Failures are logged and swallowed so a missing index never blocks a
         load (e.g. against an ArangoDB build lacking a given index type).
@@ -88,6 +90,7 @@ class TemporalApplier:
         for name in (entity_collection, self.naming.has_version):
             self._ensure_interval_index(name)
             self._ensure_ttl_index(name)
+        self._ensure_version_index(entity_collection)
 
     def _ensure_interval_index(self, collection: str) -> str | None:
         coll = self.writer.db.collection(collection)
@@ -126,6 +129,19 @@ class TemporalApplier:
             logger.warning("temporal_ttl_index_failed", collection=collection, error=str(exc))
             return False
 
+    def _ensure_version_index(self, collection: str) -> bool:
+        try:
+            self.writer.db.collection(collection).add_index({
+                "type": "persistent",
+                "fields": [FIELD_PROXY, FIELD_VERSION],
+                "inBackground": True,
+                "name": self._VERSION_INDEX_NAME,
+            })
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("temporal_version_index_failed", collection=collection, error=str(exc))
+            return False
+
     # ── Public operations (P5.1) ──────────────────────────────────────
 
     def apply_insert(
@@ -140,8 +156,14 @@ class TemporalApplier:
         if base_key is None:
             logger.warning("temporal_insert_no_key", collection=entity_collection)
             return
-        self._write_proxies(entity_collection, base_key, document)
-        self._write_version(entity_collection, base_key, document, version=0, now=now)
+        number = 0
+        if not self._write_proxies(entity_collection, base_key, document):
+            # Seen before: a replay, or a row that was deleted and is back.
+            current, number = self._versions(
+                entity_collection, self.naming.proxy_key(base_key, document))
+            if current is not None:
+                number = current[FIELD_VERSION]  # already written, so this changes nothing
+        self._write_version(entity_collection, base_key, document, version=number, now=now)
 
     def apply_update(
         self,
@@ -161,11 +183,11 @@ class TemporalApplier:
             logger.warning("temporal_update_no_key", collection=entity_collection)
             return
         proxy_key = self.naming.proxy_key(base_key, document)
-        current = self._find_current_version(entity_collection, proxy_key)
+        current, number = self._versions(entity_collection, proxy_key)
         if keep_fields:
             had = current
             if moved_from is not None:
-                had = self._find_current_version(
+                had, _ = self._versions(
                     entity_collection, self.naming.proxy_key(moved_from, document))
             document = {
                 **self._unsent_values(
@@ -173,18 +195,11 @@ class TemporalApplier:
                 **document,
             }
         if current is None:
-            # Nothing live to supersede -- treat as a first insert.
+            # Nothing live to supersede -- treat as an insert.
             self._write_proxies(entity_collection, base_key, document)
-            self._write_version(entity_collection, base_key, document, version=0, now=now)
-            return
-        self._expire_version(entity_collection, current["_key"], now)
-        self._write_version(
-            entity_collection,
-            base_key,
-            document,
-            version=int(current.get(FIELD_VERSION, 0)) + 1,
-            now=now,
-        )
+        else:
+            self._expire_version(entity_collection, current["_key"], now)
+        self._write_version(entity_collection, base_key, document, version=number, now=now)
 
     def apply_delete(
         self,
@@ -196,7 +211,7 @@ class TemporalApplier:
         now = now if now is not None else now_ts()
         self.ensure_temporal_collections(entity_collection)
         proxy_key = self.naming.proxy_key(base_key, document)
-        current = self._find_current_version(entity_collection, proxy_key)
+        current, _ = self._versions(entity_collection, proxy_key)
         if current is None:
             logger.debug("temporal_delete_no_current", collection=entity_collection,
                          key=shown_key(base_key, holds_row=True))
@@ -207,7 +222,7 @@ class TemporalApplier:
         """Whether the entity with this key has a live version."""
         self.ensure_temporal_collections(entity_collection)
         proxy_key = self.naming.proxy_key(base_key, None)
-        return self._find_current_version(entity_collection, proxy_key) is not None
+        return self._versions(entity_collection, proxy_key)[0] is not None
 
     # ── Internals ─────────────────────────────────────────────────────
 
@@ -216,19 +231,23 @@ class TemporalApplier:
         key = document.get("_key")
         return str(key) if key is not None and key != "" else None
 
-    def _put(self, collection: str, docs: list[dict[str, Any]], on_duplicate: str) -> None:
-        self.writer.import_batch(collection, docs, on_duplicate=on_duplicate)
+    def _put(
+        self, collection: str, docs: list[dict[str, Any]], on_duplicate: str
+    ) -> dict[str, int]:
+        return self.writer.import_batch(collection, docs, on_duplicate=on_duplicate)
 
     def _write_proxies(
         self, entity_collection: str, base_key: str, document: dict[str, Any]
-    ) -> None:
+    ) -> bool:
+        """Write the row's proxies. True if it had none, so it has no version either."""
         proxy_key = self.naming.proxy_key(base_key, document)
         proxy_doc: dict[str, Any] = {"_key": proxy_key}
         if self.config.smart_field and self.config.smart_field in document:
             proxy_doc[self.config.smart_field] = document[self.config.smart_field]
         # Proxies are stable; never overwrite an existing one (replay-safe).
-        self._put(self.naming.proxy_in(entity_collection), [proxy_doc], "ignore")
+        result = self._put(self.naming.proxy_in(entity_collection), [proxy_doc], "ignore")
         self._put(self.naming.proxy_out(entity_collection), [proxy_doc], "ignore")
+        return result.get("created") == 1
 
     def _write_version(
         self,
@@ -267,20 +286,29 @@ class TemporalApplier:
         }
         self._put(self.naming.has_version, [in_edge, out_edge], "ignore")
 
-    def _find_current_version(
+    def _versions(
         self, entity_collection: str, proxy_key: str
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, int]:
+        """The key and number of the row's live version, or None, and the number for its next.
+
+        That is one more than the highest there is. An earlier r2g could leave a live
+        version below expired ones, so the live one's number does not give it.
+        """
+        # Named, because on a small table the optimizer reads all live versions instead.
+        versions = (f"FOR e IN @@coll OPTIONS {{ indexHint: '{self._VERSION_INDEX_NAME}' }} "
+                    f"FILTER e.{FIELD_PROXY} == @pk")
+        highest_first = f"SORT e.{FIELD_VERSION} DESC LIMIT 1"
         query = (
-            "FOR e IN @@coll "
-            f"FILTER e.{FIELD_PROXY} == @pk AND e.{FIELD_EXPIRED} >= @never "
-            f"SORT e.{FIELD_VERSION} DESC LIMIT 1 "
-            f"RETURN {{ _key: e._key, {FIELD_VERSION}: e.{FIELD_VERSION} }}"
+            f"LET live = FIRST({versions} AND e.{FIELD_EXPIRED} >= @never {highest_first} "
+            f"RETURN {{ _key: e._key, {FIELD_VERSION}: e.{FIELD_VERSION} }}) "
+            f"LET last = FIRST({versions} {highest_first} RETURN e.{FIELD_VERSION}) "
+            "RETURN { live, next: last == null ? 0 : last + 1 }"
         )
-        rows = self.writer.execute_aql(
+        (found,) = self.writer.execute_aql(
             query,
             {"@coll": entity_collection, "pk": proxy_key, "never": NEVER_EXPIRES},
         )
-        return rows[0] if rows else None
+        return found["live"], int(found["next"])
 
     def _unsent_values(
         self, entity_collection: str, base_key: str, document: dict[str, Any],

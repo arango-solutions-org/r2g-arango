@@ -189,8 +189,10 @@ class TestTemporalMode:
 
         def live_version(query, bind):
             # What the query asks for, not the whole document: returning that hid the defect.
-            return [{"_key": d["_key"], "_version": d["_version"]} for d in stored.get("Doc", [])
-                    if "RETURN {" in query and d.get("_proxy") == bind["pk"]]
+            live = [{"_key": d["_key"], "_version": d["_version"]} for d in stored.get("Doc", [])
+                    if d.get("_proxy") == bind.get("pk")]
+            return [{"live": live[0], "next": live[0]["_version"] + 1} if live
+                    else {"live": None, "next": 0}] if "LET live" in query else []
 
         writer = MagicMock(spec=ArangoWriter, db=MagicMock())
         writer.execute_aql.side_effect = live_version

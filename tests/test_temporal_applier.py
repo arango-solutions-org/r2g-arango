@@ -128,10 +128,10 @@ class TestSmartField:
 
 class TestApplyUpdate:
     def test_expires_current_and_writes_next_version(self, writer):
-        # find_current returns version 0; expiry queries return [].
+        # The row has version 0; expiry queries return [].
         def aql(query, bind=None):
-            if "SORT" in query and "RETURN {" in query:
-                return [{"_key": "42-0", "_version": 0}]
+            if "LET live" in query:
+                return [{"live": {"_key": "42-0", "_version": 0}, "next": 1}]
             return []
 
         writer.execute_aql.side_effect = aql
@@ -156,7 +156,7 @@ class TestApplyUpdate:
         assert binds["ttl"] == 2100.0
 
     def test_update_without_current_inserts_v0(self, writer):
-        writer.execute_aql.return_value = []  # no current version
+        writer.execute_aql.return_value = [{"live": None, "next": 0}]
         applier = TemporalApplier(writer)
         applier.apply_update("Person", {"_key": "7", "name": "x"}, now=5.0)
         imports = _imports_by_collection(writer)
@@ -167,8 +167,8 @@ class TestApplyUpdate:
 class TestApplyDelete:
     def test_soft_delete_expires_current_only(self, writer):
         def aql(query, bind=None):
-            if "SORT" in query and "RETURN {" in query:
-                return [{"_key": "42-2", "_version": 2}]
+            if "LET live" in query:
+                return [{"live": {"_key": "42-2", "_version": 2}, "next": 3}]
             return []
 
         writer.execute_aql.side_effect = aql
@@ -189,7 +189,7 @@ class TestApplyDelete:
         assert entity_update["ttl"] == 3010.0
 
     def test_delete_no_current_is_noop(self, writer):
-        writer.execute_aql.return_value = []
+        writer.execute_aql.return_value = [{"live": None, "next": 0}]
         applier = TemporalApplier(writer)
         applier.apply_delete("Person", "999", now=1.0)
         # only the find query ran; no UPDATE

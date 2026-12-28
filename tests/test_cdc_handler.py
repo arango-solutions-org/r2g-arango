@@ -312,7 +312,7 @@ class TestAKeyThatChanged:
         assert handler.stats.deltas_applied == 4
 
     def test_temporal_mode_expires_the_old_version_and_keeps_topology(self, schema, config, mock_writer):
-        mock_writer.execute_aql.return_value = []
+        mock_writer.execute_aql.return_value = [{"live": None, "next": 0}]
         handler = CDCHandler(mock_writer, schema, config, temporal=True)
         with patch.object(handler._temporal_applier, "apply_delete") as expire:
             handler.handle_event(self._moved(1, 2))

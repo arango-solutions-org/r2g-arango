@@ -234,6 +234,25 @@ def test_a_temporal_version_has_the_large_values(source, writer, arango_test_db,
 
 
 @pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
+def test_a_temporal_row_that_comes_back(source, writer, arango_test_db, plugin):
+    """A row deleted and inserted again, or whose key changed and changed back, vanished: its
+    version 0 was there already, so the new one was not written."""
+    captured, fresh, stats = captured_and_reloaded(
+        source, writer, arango_test_db, "CREATE TABLE t (id int PRIMARY KEY, name text)", [
+            "INSERT INTO t SELECT i, 'old' FROM generate_series(1, 4) i",
+            "DELETE FROM t WHERE id IN (1, 4)",
+            "INSERT INTO t VALUES (1, 'back')",
+            "UPDATE t SET id = 20 WHERE id = 2",
+            "UPDATE t SET id = 2 WHERE id = 20",
+            "BEGIN; DELETE FROM t WHERE id = 3; INSERT INTO t VALUES (3, 'at once'); COMMIT",
+            "UPDATE t SET name = name || '!'",
+        ], plugin=plugin, temporal=True)
+    live = {d["_proxy"]: d["name"] for d in captured["t"] if "ttlExpireAt" not in d}
+    assert live == {d["_key"]: d["name"] for d in fresh["t"]}
+    assert live == {"1": "back!", "2": "old!", "3": "at once!"} and stats.deltas_failed == 0
+
+
+@pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
 def test_a_truncate_is_logged(source, writer, arango_test_db, monkeypatch, plugin):
     """It is not carried, so the log is the only sign that the graph keeps the old rows."""
     warned: list[tuple[str, str]] = []
