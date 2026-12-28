@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, expect the first write to each collection to take longer.** r2g builds an
+  index on it and adds version links that earlier releases left out. In a test, adding the links took
+  about 5 seconds for 100,000 versions.
+- **If you use `--temporal`, check for rows that were deleted and came back.** Earlier releases could
+  leave them absent, and upgrading does not bring them back. The entry under *Fixed* has the query that
+  lists them and how to repair them.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Added
 
 - **`cdc-start` reads the tables you choose (PRD P6.23, #214).** `--include-tables` and
@@ -2623,7 +2635,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
