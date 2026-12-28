@@ -689,17 +689,23 @@ def _source(**fields):
     return SourceConfig(created_at=now, updated_at=now, **fields)
 
 
+def _snapshot(namespace):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(pg_schema=namespace, schema_data=Schema(tables={}))
+
+
 class TestSourceValueSampler:
     def test_builds_from_the_sources_type_connection_and_params(self, tmp_path):
         source = _source(name="files", source_type="csv", connection_string=str(tmp_path),
                          source_params={"delimiter": ";", "null_values": ["NA"]})
-        s = source_value_sampler(source, "public", 500)
+        s = source_value_sampler(source, _snapshot("public"), 500)
         assert isinstance(s, CsvValueSampler)
         assert (s.delimiter, s.null_values, s.limit) == (";", ("NA",), 500)
 
     def test_reads_the_given_namespace(self):
         source = _source(name="pg", connection_string="postgresql://u:p@h/db")
-        s = source_value_sampler(source, "sales", 100)
+        s = source_value_sampler(source, _snapshot("sales"), 100)
         assert isinstance(s, PostgresValueSampler)
         assert s.schema_name == "sales"
 

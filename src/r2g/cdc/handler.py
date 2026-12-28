@@ -21,6 +21,7 @@ from r2g.cdc.models import (
     TransactionBatch,
 )
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.keys import shown_key
 from r2g.log import get_logger
 from r2g.types import MappingConfig, Schema
 
@@ -57,6 +58,11 @@ class CDCStats:
             "transactions_completed": self.transactions_completed,
             "last_lsn": self.last_lsn,
         }
+
+
+class ChangeNotAppliedError(RuntimeError):
+    """A change that could not be written, under the ``fail`` policy, for a table whose keys
+    are whole rows: it stands for ArangoDB's error, whose text would repeat one."""
 
 
 class CDCHandler:
@@ -139,6 +145,7 @@ class CDCHandler:
                 ):
                     if self.resolver.resolve_delete(
                         self.writer, delta.collection, key, lsn=lsn,
+                        shown_key=shown_key(key, holds_row=delta.key_holds_row),
                     ):
                         self.stats.deltas_applied += 1
                     else:
@@ -149,15 +156,18 @@ class CDCHandler:
             if delta.operation == ArangoOperation.INSERT:
                 ok = self.resolver.resolve_insert(
                     self.writer, delta.collection, delta.document, lsn=lsn,
+                    shown_key=delta.shown_key,
                 )
             elif delta.operation == ArangoOperation.REPLACE:
                 ok = self.resolver.resolve_replace(
                     self.writer, delta.collection, delta.document, lsn=lsn,
                     keep_fields=delta.keep_fields, may_be_new=delta.may_be_new,
+                    shown_key=delta.shown_key,
                 )
             elif delta.operation == ArangoOperation.DELETE:
                 ok = self.resolver.resolve_delete(
                     self.writer, delta.collection, delta.effective_key, lsn=lsn,
+                    shown_key=delta.shown_key,
                 )
             else:
                 self.writer.apply_delta(delta)
@@ -174,10 +184,14 @@ class CDCHandler:
                 "cdc_delta_failed",
                 collection=delta.collection,
                 operation=delta.operation.value,
-                key=delta.effective_key,
-                error=str(exc),
+                key=delta.shown_key,
+                error=delta.shown_error(exc),
             )
             if self.resolver.policy == ConflictPolicy.FAIL:
+                if delta.key_holds_row:  # whoever catches this logs its text
+                    raise ChangeNotAppliedError(
+                        f"{delta.collection}: {delta.operation.value} of {delta.shown_key} "
+                        f"failed: {delta.shown_error(exc)}") from None
                 raise
             return False
 
@@ -192,7 +206,7 @@ class CDCHandler:
         missing = [f for f in delta.keep_fields if f not in stored]
         if missing:
             logger.warning(
-                "cdc_document_incomplete", collection=delta.collection, key=delta.effective_key,
+                "cdc_document_incomplete", collection=delta.collection, key=delta.shown_key,
                 missing_fields=missing,
                 detail="the document it had does not hold these large values, which the source "
                        "did not send; reload the table",
@@ -264,10 +278,14 @@ class CDCHandler:
                 "cdc_temporal_delta_failed",
                 collection=delta.collection,
                 operation=delta.operation.value,
-                key=delta.effective_key,
-                error=str(exc),
+                key=delta.shown_key,
+                error=delta.shown_error(exc),
             )
             if self.resolver.policy == ConflictPolicy.FAIL:
+                if delta.key_holds_row:  # whoever catches this logs its text
+                    raise ChangeNotAppliedError(
+                        f"{delta.collection}: {delta.operation.value} of {delta.shown_key} "
+                        f"failed: {delta.shown_error(exc)}") from None
                 raise
             return False
 
@@ -459,7 +477,7 @@ class CDCHandler:
             return self.writer.get_document(delta.collection, delta.effective_key) is not None
         except Exception as exc:  # noqa: BLE001
             logger.warning("cdc_old_key_not_checked", collection=delta.collection,
-                           key=delta.effective_key, error=str(exc),
+                           key=delta.shown_key, error=delta.shown_error(exc),
                            detail="its document is kept; reload the table")
             return True
 

@@ -129,8 +129,11 @@ class ConflictResolver:
         collection: str,
         document: dict[str, Any],
         lsn: str | None = None,
+        shown_key: str | None = None,
     ) -> bool:
-        """Attempt an INSERT, resolving duplicates per policy."""
+        """Attempt an INSERT, resolving duplicates per policy. ``shown_key`` is the key
+        as a log may show it (:attr:`ArangoDelta.shown_key`)."""
+        shown = document.get("_key") if shown_key is None else shown_key
         if self.policy == ConflictPolicy.LAST_WRITE_WINS:
             document = self._stamp_lsn(document, lsn)
         try:
@@ -156,12 +159,12 @@ class ConflictResolver:
                 logger.info(
                     "conflict_resolved_upsert",
                     collection=collection,
-                    key=document.get("_key"),
+                    key=shown,
                 )
                 return True
 
             if self.policy == ConflictPolicy.LAST_WRITE_WINS:
-                stale = self._is_stale(writer, collection, document.get("_key"), lsn)
+                stale = self._is_stale(writer, collection, document.get("_key"), lsn, shown)
                 if not stale:
                     writer.replace_document(collection, document)
                 conflict.resolved = True
@@ -177,7 +180,7 @@ class ConflictResolver:
                     "conflict_skipped",
                     type="insert_duplicate",
                     collection=collection,
-                    key=document.get("_key"),
+                    key=shown,
                 )
                 return False
 
@@ -192,6 +195,7 @@ class ConflictResolver:
         document: dict[str, Any],
         lsn: str | None = None,
         keep_fields: Sequence[str] = (),
+        shown_key: str | None = None,
         may_be_new: bool = False,
     ) -> bool:
         """Attempt a REPLACE, resolving missing documents per policy.
@@ -200,9 +204,11 @@ class ConflictResolver:
         With *may_be_new* a missing document is what the change expects, such as the edge
         for a foreign key that just changed: it is inserted under every policy, and is not
         a conflict.
+        *shown_key* is the key as a log may show it.
         """
+        shown = document.get("_key") if shown_key is None else shown_key
         if self.policy == ConflictPolicy.LAST_WRITE_WINS:
-            if self._skip_stale(writer, collection, document.get("_key"), lsn):
+            if self._skip_stale(writer, collection, document.get("_key"), lsn, shown):
                 return False
             document = self._stamp_lsn(document, lsn)
         try:
@@ -231,7 +237,7 @@ class ConflictResolver:
                 if keep_fields:
                     logger.warning(
                         "cdc_document_incomplete", collection=collection,
-                        key=document.get("_key"), missing_fields=list(keep_fields),
+                        key=shown, missing_fields=list(keep_fields),
                         detail="the document was missing and the source did not send these "
                                "large values; reload the table",
                     )
@@ -248,7 +254,7 @@ class ConflictResolver:
                     "conflict_skipped",
                     type="replace_missing",
                     collection=collection,
-                    key=document.get("_key"),
+                    key=shown,
                 )
                 return False
 
@@ -261,6 +267,7 @@ class ConflictResolver:
         collection: str,
         key: str,
         lsn: str | None = None,
+        shown_key: str | None = None,
     ) -> bool:
         """Attempt a DELETE, resolving missing documents per policy.
 
@@ -268,10 +275,10 @@ class ConflictResolver:
         idempotent and conflicts here are rare: deleting a row that is
         already gone counts as applied.  Under ``last_write_wins`` a
         delete older than the stored document is skipped: the row was
-        written again after it.
+        written again after it.  *shown_key* is the key as a log may show it.
         """
         if self.policy == ConflictPolicy.LAST_WRITE_WINS and self._skip_stale(
-            writer, collection, key, lsn,
+            writer, collection, key, lsn, key if shown_key is None else shown_key,
         ):
             return False
         writer.delete_document(collection, key)
@@ -290,14 +297,16 @@ class ConflictResolver:
             document = {**document, "_r2g_lsn": lsn}
         return document
 
-    def _is_stale(self, writer: Any, collection: str, key: str | None, lsn: str | None) -> bool:
+    def _is_stale(
+        self, writer: Any, collection: str, key: str | None, lsn: str | None, shown: str | None,
+    ) -> bool:
         """Whether the stored document was written from a later position than *lsn*."""
         position = _position(lsn) if lsn is not None else None
         if position is None:
             if not self._warned_no_position:
                 self._warned_no_position = True
                 logger.warning(
-                    "cdc_change_without_position", collection=collection, key=key, lsn=lsn,
+                    "cdc_change_without_position", collection=collection, key=shown, lsn=lsn,
                     detail="last_write_wins cannot tell whether such a change is out of date, "
                            "so it is applied; logged once",
                 )
@@ -307,15 +316,17 @@ class ConflictResolver:
         stored_position = _position(stored) if stored is not None else None
         return stored_position is not None and position < stored_position
 
-    def _skip_stale(self, writer: Any, collection: str, key: str | None, lsn: str | None) -> bool:
+    def _skip_stale(
+        self, writer: Any, collection: str, key: str | None, lsn: str | None, shown: str | None,
+    ) -> bool:
         """Whether an update or delete is out of date; records and logs it if so."""
-        if not self._is_stale(writer, collection, key, lsn):
+        if not self._is_stale(writer, collection, key, lsn, shown):
             return False
         self.log.record(ConflictEvent(
             conflict_type=ConflictType.STALE_OVERWRITE, collection=collection, key=key or "",
             policy=self.policy, resolved=True, resolution="skipped (stale LSN)",
         ))
-        logger.warning("conflict_skipped", type="stale_overwrite", collection=collection, key=key, lsn=lsn)
+        logger.warning("conflict_skipped", type="stale_overwrite", collection=collection, key=shown, lsn=lsn)
         return True
 
     # ------------------------------------------------------------------

@@ -50,6 +50,13 @@ _DEBEZIUM_UNAVAILABLE: tuple[Any, ...] = (
 )
 
 
+
+def _shown_op(op: object) -> str:
+    """An operation code a message gave, for a log. Debezium's are one letter; anything
+    longer may be a column of the row that is called ``op``."""
+    return op if isinstance(op, str) and len(op) == 1 else type(op).__name__
+
+
 class DebeziumParser:
     """Parse Debezium JSON envelope messages into ChangeEvents.
 
@@ -87,7 +94,7 @@ class DebeziumParser:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning("debezium_invalid_json", data=str(raw)[:120])
+                logger.warning("debezium_invalid_json", length=len(raw))  # not the text: it holds the row
                 return None
         else:
             payload = raw
@@ -102,7 +109,7 @@ class DebeziumParser:
 
         operation = _DEBEZIUM_OP_MAP.get(op_code)
         if operation is None:
-            logger.warning("debezium_unknown_op", op=op_code)
+            logger.warning("debezium_unknown_op", op=_shown_op(op_code))
             return None
 
         source = payload.get("source", {})
@@ -167,7 +174,7 @@ class FlatJsonParser:
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning("flat_json_invalid", data=str(raw)[:120])
+                logger.warning("flat_json_invalid", length=len(raw))  # not the text: it holds the row
                 return None
         else:
             payload = raw
@@ -175,7 +182,7 @@ class FlatJsonParser:
         op_str = payload.get("operation", "")
         operation = _FLAT_OP_MAP.get(op_str.upper())
         if operation is None:
-            logger.debug("flat_json_unknown_op", op=op_str)
+            logger.debug("flat_json_unknown_op", op=_shown_op(op_str))
             return None
 
         table = payload.get("table_name", "")

@@ -688,6 +688,7 @@ def sweep_owned(
                 collection=scope.collection,
                 key=key,
                 is_edge=scope.is_edge,
+                key_holds_row=scope.key_holds_row,
             ))
             swept += 1
     failed = handler.stats.deltas_failed - failed_before

@@ -68,7 +68,7 @@ class ImportedOntology:
     normalized_bundle: dict[str, Any]
 
 
-def _canonical_json(value: Any) -> bytes:
+def canonical_json(value: Any) -> bytes:
     return json.dumps(
         value,
         ensure_ascii=False,
@@ -77,8 +77,9 @@ def _canonical_json(value: Any) -> bytes:
     ).encode("utf-8")
 
 
-def _sha256(value: bytes) -> str:
-    return "sha256:" + hashlib.sha256(value).hexdigest()
+def canonical_digest(value: Any) -> str:
+    """The hash an ontology's record gives of one part of its normalized bundle."""
+    return "sha256:" + hashlib.sha256(canonical_json(value)).hexdigest()
 
 
 def _safe_filename(filename: str, index: int) -> str:
@@ -193,7 +194,7 @@ def import_ontology_bundle(
         primary_paths = write_set(primary, "source")
         bundle, provenance = _rsa_import(primary_paths[0], primary_paths[1:])
         graph_digest = _provenance_digest(provenance, "canonicalGraphDigest")
-        mapping_digest = _sha256(_canonical_json(bundle.get("physicalMapping") or {}))
+        mapping_digest = canonical_digest(bundle.get("physicalMapping") or {})
 
         equivalent_ok: bool | None = None
         if equivalent:
@@ -204,9 +205,7 @@ def import_ontology_bundle(
             equivalent_graph = _provenance_digest(
                 equivalent_provenance, "canonicalGraphDigest"
             )
-            equivalent_mapping = _sha256(
-                _canonical_json(equivalent_bundle.get("physicalMapping") or {})
-            )
+            equivalent_mapping = canonical_digest(equivalent_bundle.get("physicalMapping") or {})
             equivalent_ok = (
                 equivalent_graph == graph_digest
                 and equivalent_mapping == mapping_digest
@@ -217,7 +216,7 @@ def import_ontology_bundle(
                 )
 
         normalized = staging / "normalized.json"
-        normalized.write_bytes(_canonical_json(bundle) + b"\n")
+        normalized.write_bytes(canonical_json(bundle) + b"\n")
         documents = provenance.get("documents")
         document_iris: dict[str, str] = {}
         if isinstance(documents, list):

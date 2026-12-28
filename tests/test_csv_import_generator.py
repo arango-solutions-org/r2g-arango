@@ -249,8 +249,8 @@ class TestBuildDocCommand:
 
     def test_includes_server_env_vars(self, generator):
         cmd = self._normalize(generator._build_doc_command("customers", "customers"))
-        assert "$ARANGO_ENDPOINT" in cmd
-        assert "$ARANGO_DB" in cmd
+        assert "${ARANGO_ENDPOINT//@/@@}" in cmd
+        assert "${ARANGO_DB//@/@@}" in cmd
 
 
 class TestBuildEdgeCommand:

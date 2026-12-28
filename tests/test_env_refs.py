@@ -159,7 +159,7 @@ class TestAListedValueStaysOutOfErrors:
         source = SimpleNamespace(source_type="mysql", source_params={},
                                  connection_string="mysql://u:$APP_SECRET@127.0.0.1:9/db")
         with pytest.raises(Exception) as e:
-            source_value_sampler(source, "public", 10)
+            source_value_sampler(source, SimpleNamespace(pg_schema="public", schema_data=None), 10)
         assert "4dor" not in str(e.value) and "Tr0" not in str(e.value)
 
 

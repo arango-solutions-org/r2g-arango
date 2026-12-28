@@ -133,9 +133,14 @@ def _redact_dlq_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """Mask source-row VALUES in a DLQ entry returned to API clients.
 
     Failed rows can contain PII; expose only which fields were present (and the
-    error/collection metadata needed to debug), not their values.
+    error/collection metadata needed to debug), not their values. ArangoDB's own error
+    quotes the whole document it rejected, so that part is left out too.
     """
-    out = dict(entry)
+    from r2g.dlq import without_document
+
+    out = {k: v for k, v in entry.items() if k != "detail"}
+    if isinstance(out.get("error"), str):
+        out["error"] = without_document(out["error"])
     row = out.get("row")
     if isinstance(row, dict):
         out["row_fields"] = sorted(row.keys())
@@ -438,11 +443,12 @@ def create_app(
     if require_auth:
         @app.middleware("http")
         async def _require_token(request: Request, call_next):
-            path = request.url.path
+            # The path the router will match, as in the control-plane check above.
+            path = get_route_path(request.scope)
             protected = (
                 path.startswith("/api/")
                 and path != "/api/health"
-                and not path.endswith("/stream")
+                and not _STREAM_ROUTE.match(path)
             )
             if protected and request.method != "OPTIONS":
                 if request.headers.get("authorization", "") != f"Bearer {token}":
@@ -522,7 +528,8 @@ def create_app(
         )
 
     def _snapshot_for_project(project: Any) -> Any:
-        """Return the exact source snapshot a project was reviewed against."""
+        """The source snapshot a project was reviewed against, with the classifications
+        its source has been given since (:meth:`CatalogManager.get_project_snapshot`)."""
         snapshot_id = str(getattr(project, "schema_snapshot_id", "") or "")
         if not snapshot_id:
             raise HTTPException(
@@ -532,8 +539,8 @@ def create_app(
                     "the latest snapshot before continuing"
                 ),
             )
-        snapshot = catalog.get_snapshot(snapshot_id)
-        if snapshot is None or snapshot.source_name != project.source_name:
+        snapshot = catalog.get_project_snapshot(project)
+        if snapshot is None:
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1075,7 +1082,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                sampler = source_value_sampler(source, snap, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
@@ -1162,7 +1169,7 @@ def create_app(
                     )
                     continue
                 try:
-                    sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                    sampler = source_value_sampler(source, snap, req.sample_limit)
                 except EnvRefError:
                     raise
                 except Exception as err:  # noqa: BLE001
@@ -1221,7 +1228,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                sampler = source_value_sampler(source, snap, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(

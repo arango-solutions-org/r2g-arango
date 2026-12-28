@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.keys import shown_key
 from r2g.log import get_logger
 from r2g.temporal.models import (
     FIELD_CREATED,
@@ -197,7 +198,8 @@ class TemporalApplier:
         proxy_key = self.naming.proxy_key(base_key, document)
         current = self._find_current_version(entity_collection, proxy_key)
         if current is None:
-            logger.debug("temporal_delete_no_current", collection=entity_collection, key=base_key)
+            logger.debug("temporal_delete_no_current", collection=entity_collection,
+                         key=shown_key(base_key, holds_row=True))
             return
         self._expire_version(entity_collection, current["_key"], now)
 
@@ -300,6 +302,7 @@ class TemporalApplier:
         values = {f: stored[f] for f in fields if f in stored}
         missing = [f for f in fields if f not in values]
         if missing:
+            # Not a key that holds a whole row (see shown_key): that needs every column sent.
             logger.warning(
                 "cdc_document_incomplete", collection=entity_collection,
                 key=document.get("_key"), missing_fields=missing,

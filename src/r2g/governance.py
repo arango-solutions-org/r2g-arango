@@ -57,6 +57,11 @@ class EntitlementField(BaseModel):
     mask_kind: Optional[str] = None
     # Set by the gate: the field was excluded from the load.
     excluded: bool = False
+    # Columns that would load as this same property if its expression were not there.
+    # For the gate, so not part of the report anyone reads.
+    hidden_columns: list[str] = Field(default_factory=list, exclude=True, repr=False)
+    # The key in ``MappingConfig.collections`` of the mapping this field is in.
+    mapping_key: str = Field(default="", exclude=True, repr=False)
 
 
 class KeyExposure(BaseModel):
@@ -142,7 +147,7 @@ def build_entitlement_report(
         edge_levels=dict(mosaic.edges),
     )
 
-    for cm in config.collections.values():
+    for mapping_key, cm in config.collections.items():
         table = schema.tables.get(cm.source_table)
         if table is None:
             continue
@@ -198,6 +203,8 @@ def build_entitlement_report(
                     tier=tier,
                     masked=fx.target in mask_by_target,
                     mask_kind=mask_by_target.get(fx.target),
+                    hidden_columns=[c for c in kept if cm.field_mappings.get(c, c) == fx.target],
+                    mapping_key=mapping_key,
                 )
             )
             seen_targets.add(fx.target)
@@ -219,6 +226,7 @@ def build_entitlement_report(
                     tier=clf.tier,
                     masked=target_prop in mask_by_target,
                     mask_kind=mask_by_target.get(target_prop),
+                    mapping_key=mapping_key,
                 )
             )
 
@@ -412,7 +420,8 @@ def apply_sensitivity_gate(
     The gate is the migration's refusal to *silently* launder sensitive data: by
     default the contributing source columns of every above-threshold, unmasked
     field are added to that collection's ``exclude_fields`` for the run, and the
-    field's expression, if it has one, is removed. Passing
+    field's expression, if it has one, is removed, with any column that would then load
+    as the same property in its place. Passing
     ``allow_sensitive=True`` is the explicit opt-out (config returned unchanged).
 
     Returns ``(gated_config, excluded_fields)`` where each excluded field has
@@ -424,20 +433,16 @@ def apply_sensitivity_gate(
     gated = config.model_copy(deep=True)
     excluded: list[EntitlementField] = []
     for field in report.above_threshold:
-        # The field's own collection: the one that reads its table and writes it.
-        # (Validation refuses two document collections on one table, which a load
-        # could not honour.)
-        for cm in gated.collections.values():
-            if (cm.source_table != field.source_table
-                    or cm.target_collection != field.target_collection):
-                continue
-            for col in field.source_columns:
-                if col not in cm.exclude_fields:
-                    cm.exclude_fields.append(col)
-            # An expression reads its columns from the row, excluded or not, so the
-            # field's expression goes too; otherwise it would load what it computes.
-            cm.field_expressions = [fx for fx in cm.field_expressions
-                                    if fx.target != field.target_property]
+        # The field's own mapping only: another may load the same table into the same
+        # collection, and its expression of this name may be the mask of another column.
+        cm = gated.collections[field.mapping_key]
+        for col in [*field.source_columns, *field.hidden_columns]:
+            if col not in cm.exclude_fields:
+                cm.exclude_fields.append(col)
+        # An expression reads its columns from the row, excluded or not, so the
+        # field's expression goes too; otherwise it would load what it computes.
+        cm.field_expressions = [fx for fx in cm.field_expressions
+                                if fx.target != field.target_property]
         marked = field.model_copy(update={"excluded": True})
         excluded.append(marked)
     return gated, excluded
