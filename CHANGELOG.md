@@ -7,6 +7,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, check for incomplete versions.** Earlier releases could drop an unchanged
+  large value from the version an UPDATE wrote. The entry under *Fixed* has the query that finds the
+  affected rows and how to repair them.
+- **Install arangox 0.1.5 before you generate scripts with `--loader arangox` again.** New scripts stop on
+  an older one.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Added
 
 - **CSV-direct loads nullable text columns exactly with arangox.** `dump-tables` and `source dump`
@@ -2574,7 +2585,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0
