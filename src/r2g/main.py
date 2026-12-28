@@ -80,6 +80,27 @@ def _not_system_database(value: str) -> str:
         raise typer.BadParameter(str(err)) from err
 
 
+def _null_marker(value: Optional[str]) -> Optional[str]:
+    """Every ``--null-value`` option's check."""
+    from r2g.connectors.base import check_null_marker
+
+    try:
+        return None if value is None else check_null_marker(value)
+    except ValueError as err:
+        raise typer.BadParameter(str(err)) from err
+
+
+_WRITE_NULL_AS: Any = typer.Option(
+    None, "--null-value", callback=_null_marker, metavar="TEXT",
+    help="Write NULL as this text, such as __NULL__, instead of an empty field. Whatever reads "
+    "the files needs the same value; arangoimport cannot. A table holding the text is refused.",
+)
+_READ_NULL_AS: Any = typer.Option(
+    None, "--null-value", callback=_null_marker, metavar="TEXT",
+    help="The --null-value the CSV files were dumped with, if any",
+)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         from r2g import __version__
@@ -134,6 +155,7 @@ def validate_data_cmd(
     dumps_dir: str = typer.Option(..., "--data-dir", help="Directory containing CSV dump files"),
     file_pattern: str = typer.Option("*.csv", "--file-pattern", help="Glob pattern for dump files"),
     max_issues: int = typer.Option(100, "--max-issues", help="Max issues to report per FK relationship"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Validate referential integrity of dump data before import.
 
@@ -147,7 +169,7 @@ def validate_data_cmd(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
-        report = validate_data(schema, mapping, dumps_dir, file_pattern, max_issues)
+        report = validate_data(schema, mapping, dumps_dir, file_pattern, max_issues, null_value)
 
         console.print(
             f"[dim]Scanned {report.rows_scanned:,} rows across "
@@ -291,6 +313,7 @@ def transform_edges(
     dump_file: str = typer.Option(..., "--input", "-i", help="Input dump file"),
     output_file: str = typer.Option(..., "--output", "-o", help="Output JSONL file (base name if multiple edges)"),
     limit: Optional[int] = typer.Option(None, help="Max rows to process"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform a table dump into ArangoDB edge documents (JSONL)."""
     try:
@@ -308,7 +331,7 @@ def transform_edges(
             )
 
         soft_deletes = SoftDeletes(mapping)
-        reader = DumpReader(dump_file, table=table_def)
+        reader = DumpReader(dump_file, table=table_def, null_marker=null_value)
         out_path = Path(output_file)
         transformers = [
             (
@@ -383,6 +406,7 @@ def transform_all(
     input_dir: str = typer.Option(..., "--input-dir", help="Directory of dump files (one per table)"),
     output_dir: str = typer.Option("./output", "--output-dir", help="Output directory for JSONL files"),
     file_pattern: str = typer.Option("*.csv", "--file-pattern", help="Glob pattern for input files"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform an entire dataset: node JSONL per table, then edge JSONL per edge definition."""
     summary: list[tuple[str, str, int]] = []
@@ -468,7 +492,7 @@ def transform_all(
                     key_separator=mapping.key_separator,
                     type_overrides=mapping.type_overrides,
                 )
-                reader = DumpReader(str(dump_path), table=table_def)
+                reader = DumpReader(str(dump_path), table=table_def, null_marker=null_value)
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
@@ -496,7 +520,7 @@ def transform_all(
                     from_name=edge_end_collection(mapping, edge, "from"),
                     to_name=edge_end_collection(mapping, edge, "to"),
                 )
-                reader = DumpReader(str(dump_path), table=table_def)
+                reader = DumpReader(str(dump_path), table=table_def, null_marker=null_value)
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
@@ -569,7 +593,7 @@ def generate_import(
         "arangoimport",
         "--loader",
         help="Tool the script calls: arangoimport (default) or arangox "
-        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.4 or later)",
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.5 or later)",
     ),
 ) -> None:
     """Generate an arangoimport shell script (and optional arangosh graph creation script)."""
@@ -635,7 +659,12 @@ def generate_csv_import(
         "arangoimport",
         "--loader",
         help="Tool the script calls: arangoimport (default) or arangox "
-        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.4 or later)",
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.5 or later)",
+    ),
+    null_value: Optional[str] = typer.Option(
+        None, "--null-value", callback=_null_marker, metavar="TEXT",
+        help="The --null-value the CSV files were dumped with. Loads nullable text columns "
+        "exactly; needs --loader arangox",
     ),
 ) -> None:
     """Generate an arangoimport script that imports PG CSV dumps directly.
@@ -659,6 +688,7 @@ def generate_csv_import(
             data_dir,
             on_duplicate,
             loader=loader,
+            null_value=null_value,
         )
         gen.generate_csv_script(output, overwrite_on_initial=True, graph_name=graph_name)
         console.print(f"[green]Wrote CSV import script:[/green] [bold]{output}[/bold]")
@@ -1128,6 +1158,7 @@ def transform_nodes(
         None, "--config", "-c", help="Mapping config YAML (enables type coercion)"
     ),
     limit: Optional[int] = typer.Option(None, help="Max rows to process"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform a table dump into ArangoDB node documents (JSONL)."""
     try:
@@ -1167,7 +1198,7 @@ def transform_nodes(
             key_separator=key_sep,
             type_overrides=type_ovr,
         )
-        reader = DumpReader(dump_file, table=table_def)
+        reader = DumpReader(dump_file, table=table_def, null_marker=null_value)
 
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
@@ -1914,6 +1945,7 @@ def dump_tables(
     output_dir: str = typer.Option("./dumps", "--output-dir", "-o", help="Directory to write CSV files"),
     schema_filter: Optional[str] = typer.Option("public", "--schema", help="PostgreSQL schema to dump"),
     tables: Optional[str] = typer.Option(None, "--tables", "-t", help="Comma-separated list of tables (default: all)"),
+    null_value: Optional[str] = _WRITE_NULL_AS,
 ) -> None:
     """Connect to PostgreSQL and dump each table to a CSV file.
 
@@ -1921,10 +1953,9 @@ def dump_tables(
     (or a subset if --tables is specified). Output files are named <table>.csv.
     """
     import psycopg
-    from psycopg import sql as pg_sql
 
-    from r2g.connectors.base import create_source_connector, table_output_file
-    from r2g.connectors.postgres import pg_connect
+    from r2g.connectors.base import create_source_connector, refuse_marker_in_copy, table_output_file
+    from r2g.connectors.postgres import copy_csv_sql, pg_connect
     from r2g.env_refs import expand_env_vars
 
     out = Path(output_dir)
@@ -1963,13 +1994,13 @@ def dump_tables(
         with conn:
             for tbl in table_names:
                 csv_path = table_output_file(out, tbl)
-                copy_sql = pg_sql.SQL("COPY {} TO STDOUT WITH CSV HEADER").format(
-                    pg_sql.Identifier(pg_schema_name, tbl)
-                )
+                copy_sql = copy_csv_sql(pg_schema_name, tbl, null_value=null_value)
                 with csv_path.open("wb") as f:
                     with conn.cursor().copy(copy_sql) as copy:
                         for chunk in copy:
                             f.write(chunk)
+                if null_value is not None:
+                    refuse_marker_in_copy(csv_path, null_value)
                 row_count = sum(1 for _ in csv_path.open("r")) - 1
                 console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({row_count} rows)")
 
@@ -3477,6 +3508,7 @@ def source_dump(
         "-t",
         help="Comma-separated list of tables (default: latest snapshot's tables)",
     ),
+    null_value: Optional[str] = _WRITE_NULL_AS,
 ) -> None:
     """Dump every table in a cataloged source to CSV files.
 
@@ -3534,6 +3566,8 @@ def source_dump(
         f"{source.source_type} source '{name}' → {output_dir}/[/green]"
     )
 
+    # Passed only when asked for: the shared session protocol does not name it.
+    marked: dict[str, Any] = {} if null_value is None else {"null_value": null_value}
     session = connector.open_session()
     failed: list[str] = []
     try:
@@ -3541,7 +3575,7 @@ def source_dump(
         for tbl in table_names:
             try:
                 csv_path = table_output_file(out, tbl)
-                rows = session.dump_table_to_csv(tbl, csv_path)
+                rows = session.dump_table_to_csv(tbl, csv_path, **marked)
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
                 console.print(f"  [red]{tbl}[/red] → failed: {err}")

@@ -598,6 +598,7 @@ class SnowflakeSession:
         out_path: Path,
         *,
         header: bool = True,
+        null_value: str | None = None,
     ) -> int:
         """Export *table* as CSV through the Snowflake cursor.
 
@@ -611,6 +612,8 @@ class SnowflakeSession:
         try:
             cur.execute(f"SELECT * FROM {self._qualified(table)}")  # noqa: S608
             columns = [d[0] for d in (cur.description or [])]
-            return write_rows_csv(out_path, columns, fetch_in_batches(cur, 10_000), header=header)
+            return write_rows_csv(
+                out_path, columns, fetch_in_batches(cur, 10_000), header=header, null_value=null_value
+            )
         finally:
             cur.close()

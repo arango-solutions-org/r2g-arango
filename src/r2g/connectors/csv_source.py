@@ -35,6 +35,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 import polars as pl
 
+from r2g.connectors.base import check_null_marker, marker_in_data
 from r2g.env_refs import shown
 from r2g.input.dump_reader import (
     DumpReader,
@@ -489,20 +490,24 @@ class CsvSession:
         out_path: Path,
         *,
         header: bool = True,
+        null_value: str | None = None,
     ) -> int:
+        if null_value is not None:
+            check_null_marker(null_value, self.delimiter)
         with masked_errors(self.connection_string, source_type="csv"), without_file_values():
-            return self._dump(table, out_path)
+            return self._dump(table, out_path, null_value)
 
-    def _dump(self, table: str, out_path: Path) -> int:
+    def _dump(self, table: str, out_path: Path, null_value: str | None = None) -> int:
         src = self._resolve(table)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.null_values:
+        if not self.null_values and null_value is None:
             shutil.copyfile(src, out_path)
             return self._reader(table).row_count()
-        # A dump is read back with no null markers, so write each one as an
-        # unquoted empty field: the NULL every other source's dump writes, and
-        # what Polars reads as null. Every column is read as text, so the other
+        # A dump is read back with no null markers, or with the one the caller
+        # names (``null_value``), so write each one as that, or as an unquoted
+        # empty field: the NULL every other source's dump writes, and what
+        # Polars reads as null. Every column is read as text, so the other
         # values (leading zeros, trailing decimal zeros, quoting) are kept. The
         # file is scanned and sunk, never held whole, as the byte copy above
         # never was, so a file larger than memory can still be dumped.
@@ -511,14 +516,23 @@ class CsvSession:
             separator=self.delimiter,
             has_header=self.has_header,
             infer_schema_length=0,
-            null_values=list(self.null_values),
+            null_values=list(self.null_values) or None,
         )
+        if null_value is not None:
+            held = lazy.select(pl.any_horizontal((pl.all() == null_value).any()))
+            if held.collect().item():
+                raise marker_in_data(out_path, null_value)
         # Written from Polars's names, a header's doubled quote would be
         # doubled again (#216).
         renames = header_renames(src, self.delimiter, self.has_header)
         if renames:
             lazy = lazy.rename(renames)
-        lazy.sink_csv(str(out_path), separator=self.delimiter, include_header=self.has_header)
+        lazy.sink_csv(
+            str(out_path),
+            separator=self.delimiter,
+            include_header=self.has_header,
+            null_value=null_value,
+        )
         return int(lazy.select(pl.len()).collect().item())
 
     def close(self) -> None:
