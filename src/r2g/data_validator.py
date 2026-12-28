@@ -68,10 +68,11 @@ def _build_pk_set(
     dump_path: Path,
     table: Table,
     key_separator: str,
+    null_value: str | None = None,
 ) -> set[str]:
     """Read a dump file and build a set of composite PK values."""
     pk_columns = table.primary_key
-    reader = DumpReader(str(dump_path), table=table)
+    reader = DumpReader(str(dump_path), table=table, null_marker=null_value)
     pk_set: set[str] = set()
     for row in reader.read_rows():
         parts = [str(row.get(col, "")) for col in pk_columns]
@@ -85,12 +86,14 @@ def validate_data(
     dumps_dir: str | Path,
     file_pattern: str = "*.csv",
     max_issues_per_fk: int = 100,
+    null_value: str | None = None,
 ) -> ValidationReport:
     """Check referential integrity of dump data.
 
     For each FK in the schema, checks that every FK value in the source
     table's dump file corresponds to an existing PK value in the target
-    table's dump file. Returns a report of orphaned references.
+    table's dump file. Returns a report of orphaned references. ``null_value``
+    is the ``--null-value`` the dumps were written with, if any.
     """
     report = ValidationReport()
     dump_dir = Path(dumps_dir)
@@ -109,7 +112,7 @@ def validate_data(
         if not table.primary_key:
             continue
         if table_name not in pk_cache:
-            pk_cache[table_name] = _build_pk_set(dump_by_table[table_name], table, key_sep)
+            pk_cache[table_name] = _build_pk_set(dump_by_table[table_name], table, key_sep, null_value)
             report.pk_sets_built += 1
 
     for table_name, table in schema.tables.items():
@@ -119,7 +122,7 @@ def validate_data(
             continue
 
         report.tables_checked += 1
-        reader = DumpReader(str(dump_by_table[table_name]), table=table)
+        reader = DumpReader(str(dump_by_table[table_name]), table=table, null_marker=null_value)
 
         issue_counts: dict[str, int] = {}
 
@@ -132,7 +135,7 @@ def validate_data(
                         target_table = schema.tables[target]
                         if target_table.primary_key:
                             pk_cache[target] = _build_pk_set(
-                                dump_by_table[target], target_table, key_sep
+                                dump_by_table[target], target_table, key_sep, null_value
                             )
                             report.pk_sets_built += 1
                     else:

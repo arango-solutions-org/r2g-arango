@@ -37,6 +37,7 @@ What stays **local to r2g** (and why):
 from __future__ import annotations
 
 import csv
+import re
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -129,20 +130,87 @@ def fetch_in_batches(cur: Any, size: int) -> Iterator[Any]:
         yield from rows
 
 
-def write_rows_csv(out_path: Path, columns: list[str], rows: Iterable[Any], *, header: bool = True) -> int:
+def check_null_marker(marker: str, delimiter: str = ",") -> str:
+    """``marker`` if a CSV dump can write it for NULL and a reader can find it again.
+
+    A reader compares it with the whole field, so it must be written as it stands:
+    printable ASCII, with nothing CSV would quote or an editor would trim. An empty
+    marker is the default dump, where NULL and an empty string can look alike.
+    """
+    if (
+        not marker
+        or marker != marker.strip()
+        or not (marker.isascii() and marker.isprintable())
+        or '"' in marker
+        or "," in marker
+        or delimiter in marker
+    ):
+        raise ValueError(
+            f"{marker!r} cannot stand for NULL in a CSV dump: use printable ASCII text with "
+            "no comma, double quote or surrounding space, such as __NULL__"
+        )
+    return marker
+
+
+def marker_in_data(out_path: Path, marker: str) -> ValueError:
+    """The refusal of a table that holds ``marker`` as text; removes the dump it was found in.
+
+    The import tool compares fields after unquoting, so that text would load as null.
+    """
+    out_path.unlink(missing_ok=True)
+    return ValueError(
+        f"table {out_path.stem} holds the text {marker!r} itself, which would load as NULL; "
+        "no file was written for it. Choose another null marker for the whole dump."
+    )
+
+
+def refuse_marker_in_copy(out_path: Path, marker: str) -> None:
+    """Refuse a PostgreSQL ``COPY ... CSV`` file in which a value equals ``marker``.
+
+    ``COPY`` writes NULL as the bare marker and quotes a value that equals it. A quote
+    inside a quoted field is always doubled, so ``"marker"`` between separators or line
+    ends can only be such a value, on any line of a field that spans several.
+    """
+    quoted = b'"' + marker.encode("ascii") + b'"'
+    field = re.compile(rb"(?:^|,)" + re.escape(quoted) + rb"(?:,|\r?\n?$)")
+    with out_path.open("rb") as f:
+        found = any(quoted in line and field.search(line) for line in f)
+    if found:
+        raise marker_in_data(out_path, marker)
+
+
+def csv_fields(row: Iterable[Any], null: str, out_path: Path) -> list[Any]:
+    """``row`` with NULL as ``null``; a value whose text is a non-empty ``null`` is refused."""
+    values = list(row)
+    if null and any(v is not None and str(v) == null for v in values):
+        raise marker_in_data(out_path, null)
+    return [null if v is None else v for v in values]
+
+
+def write_rows_csv(
+    out_path: Path,
+    columns: list[str],
+    rows: Iterable[Any],
+    *,
+    header: bool = True,
+    null_value: str | None = None,
+) -> int:
     """Write ``rows`` to ``out_path`` as CSV and return how many were written.
 
-    NULL becomes an empty field and lines end in ``\\n``; the parent directory is created.
+    NULL becomes an empty field, or ``null_value`` where one is given; a value whose
+    text is ``null_value`` is then refused. Lines end in ``\\n``; the parent directory
+    is created.
     """
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    null = "" if null_value is None else check_null_marker(null_value)
     total = 0
     with out_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
         if header:
             writer.writerow(columns)
         for row in rows:
-            writer.writerow(["" if v is None else v for v in row])
+            writer.writerow(csv_fields(row, null, out_path))
             total += 1
     return total
 

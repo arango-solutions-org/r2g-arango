@@ -26,6 +26,34 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   d.expired >= 9e18 LIMIT 1 RETURN 1) == 0 RETURN p._key`, which also lists rows that really are deleted.
   Then, with capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
   (`UPDATE <table> SET id = id WHERE id IN (…)`).
+
+## [0.26.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, check for incomplete versions.** Earlier releases could drop an unchanged
+  large value from the version an UPDATE wrote. The entry under *Fixed* has the query that finds the
+  affected rows and how to repair them.
+- **Install arangox 0.1.5 before you generate scripts with `--loader arangox` again.** New scripts stop on
+  an older one.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Added
+
+- **CSV-direct loads nullable text columns exactly with arangox.** `dump-tables` and `source dump`
+  take `--null-value TEXT` and write NULL as that text; `generate-csv-import --loader arangox` takes
+  the same option and loads it as `null`. Text such as `true` or `789` then stays text, and NULL stays
+  apart from an empty string. A table that holds the text itself is refused, since that value would
+  load as NULL. `validate-data`, `transform-all`, `transform-nodes` and `transform-edges` take the
+  option to read such a dump. Without it nothing changes.
+
+### Changed
+
+- **Scripts written with `--loader arangox` need arangox 0.1.5 or later** (it was 0.1.4), and stop
+  before touching any data on an older one.
+
+### Fixed
+
 - **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
   large value (roughly 2 kB and up) out of an UPDATE unless the table has `REPLICA IDENTITY FULL`. Each
   UPDATE then wrote a version without that field, and nothing was logged. The new version now takes the
@@ -2577,7 +2605,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0
