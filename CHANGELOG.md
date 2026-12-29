@@ -16,6 +16,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **With `--temporal`, a deleted row stayed in the graph if a bulk load had written it (PRD P5.1).** Such a
+  row had no version, so a delete changed nothing. If the row had changed first, its versions expired but
+  the loaded document stayed. A new relationship to such a row led to a document that does not exist. The
+  loaded document now becomes the row's first version, valid from when it was loaded, when a change first
+  writes the row, deletes it or refers to it. Its relationships move to the row's proxies. **To upgrade:**
+  r2g cannot tell which rows were deleted before the upgrade. In each collection, compare the keys of the
+  documents that have no `_proxy` field with the source, and remove the documents whose rows are gone.
 - **A generated import script reported success when a collection could not be created (PRD P1.9).**
   `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
   that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,

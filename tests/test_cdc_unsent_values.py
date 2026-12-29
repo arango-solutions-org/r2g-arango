@@ -188,11 +188,13 @@ class TestTemporalMode:
         docs = {(c, d["_key"]): d for c, ds in stored.items() for d in ds}
 
         def live_version(query, bind):
+            if "LET live" not in query:  # whether a bulk load wrote the row
+                return []
             # What the query asks for, not the whole document: returning that hid the defect.
             live = [{"_key": d["_key"], "_version": d["_version"]} for d in stored.get("Doc", [])
                     if d.get("_proxy") == bind.get("pk")]
             return [{"live": live[0], "next": live[0]["_version"] + 1} if live
-                    else {"live": None, "next": 0}] if "LET live" in query else []
+                    else {"live": None, "next": 0}]
 
         writer = MagicMock(spec=ArangoWriter, db=MagicMock())
         writer.execute_aql.side_effect = live_version
@@ -215,18 +217,11 @@ class TestTemporalMode:
             {"Doc": [_version("1", 0, body="other"), _version("9", 3, body="long")]}, moved_from="9")
         assert (new["_key"], new["body"], missing) == ("1-1", "long", [])
 
-    @pytest.mark.parametrize("moved_from", [None, "9"])
-    def test_or_from_the_document_a_bulk_load_wrote(self, moved_from):
-        new, missing = self._new_version(
-            {"Doc": [{"_key": moved_from or "1", "body": "long"}]}, moved_from=moved_from)
-        assert (new["_key"], new["body"], missing) == ("1-0", "long", [])
-
     @pytest.mark.parametrize("stored", [
         {"Doc": [_version("1", 0)]},
         {},
-        {"Doc": [{"_key": "1", "body": "old"}], "DocProxyOut": [{"_key": "1"}]},
         {"Doc": [{**_version("x", 0, body="other"), "_key": "1"}]},
-    ], ids=["version-lacks-it", "nothing-stored", "versioned-since-the-load", "another-rows-version"])
+    ], ids=["version-lacks-it", "nothing-stored", "another-rows-version"])
     def test_what_is_not_known_is_reported_not_guessed(self, stored):
         new, missing = self._new_version(stored)
         assert "body" not in new and missing == [["body"]]

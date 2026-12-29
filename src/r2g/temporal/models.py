@@ -15,7 +15,8 @@ mapped collection ``C``:
 Keys
 ----
 - Proxy ``_key`` == the base document key derived from the source primary key.
-- Entity ``_key`` == ``{proxyKey}-{version}`` (version is a 0-based integer).
+- Entity ``_key`` == ``{proxyKey}-{version}`` (version is a 0-based integer), except that
+  a document a bulk load wrote keeps its key when it becomes its row's first version.
 - With a smart field set (P5.8), keys are prefixed ``{shard}:{key}`` and
   ``{shard}:{key}-{version}``, which does not make a SmartGraph. A version's prefix is
   its own value of the field. A proxy's is the value its row had when it was first written,

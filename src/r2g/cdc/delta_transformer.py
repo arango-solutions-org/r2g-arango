@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from r2g.cdc.models import (
     ArangoDelta,
@@ -536,10 +536,20 @@ class DeltaTransformer:
 
     def _from_name(self, edge_def: EdgeDefinition) -> str:
         """The collection of the documents the edge leaves."""
+        return self._end_name(edge_def, "from")
+
+    def _end_name(self, edge_def: EdgeDefinition, end: Literal["from", "to"]) -> str:
         from r2g.config import edge_end_mapping
 
-        cm = edge_end_mapping(self.config, edge_def, "from")
-        return cm.target_collection if cm is not None else edge_def.from_collection
+        cm = edge_end_mapping(self.config, edge_def, end)
+        if cm is not None:
+            return cm.target_collection
+        return edge_def.from_collection if end == "from" else edge_def.to_collection
+
+    def relationships(self) -> list[tuple[str, str, str]]:
+        """Each relationship's edge collection, and the collections its edges lead from and to."""
+        return [(self._edge_collection(e), self._end_name(e, "from"), self._end_name(e, "to"))
+                for e in self.config.edges]
 
     def _emit_other_edge_deletes(
         self, deltas: list[ArangoDelta], table_name: str, row: dict[str, Any],

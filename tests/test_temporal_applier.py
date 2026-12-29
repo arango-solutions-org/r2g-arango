@@ -19,6 +19,11 @@ def writer():
     return w
 
 
+def _never_written(query, bind=None):
+    """What the queries find of a row that has no version, and that no bulk load wrote."""
+    return [{"live": None, "next": 0}] if "LET live" in query else []
+
+
 def _imports_by_collection(writer):
     """Map collection -> list of imported docs across all import_batch calls."""
     out: dict[str, list] = {}
@@ -163,7 +168,7 @@ class TestApplyUpdate:
         assert binds["ttl"] == 2100.0
 
     def test_update_without_current_inserts_v0(self, writer):
-        writer.execute_aql.return_value = [{"live": None, "next": 0}]
+        writer.execute_aql.side_effect = _never_written
         applier = TemporalApplier(writer)
         applier.apply_update("Person", {"_key": "7", "name": "x"}, now=5.0)
         imports = _imports_by_collection(writer)
@@ -196,7 +201,7 @@ class TestApplyDelete:
         assert entity_update["ttl"] == 3010.0
 
     def test_delete_no_current_is_noop(self, writer):
-        writer.execute_aql.return_value = [{"live": None, "next": 0}]
+        writer.execute_aql.side_effect = _never_written
         applier = TemporalApplier(writer)
         applier.apply_delete("Person", "999", now=1.0)
         # only the find query ran; no UPDATE

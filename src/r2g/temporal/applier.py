@@ -14,6 +14,9 @@ pattern, applied through an :class:`~r2g.connectors.arango_writer.ArangoWriter`:
 
 A replayed INSERT of a row that has a live version changes nothing.
 
+A row that a bulk load wrote gets its first version from that document, when a change first
+writes it, deletes it or refers to it (:meth:`TemporalApplier._adopt_loaded`).
+
 Every table's version edges share one collection, so an edge's key is made from both of its
 ends. Earlier releases left the table out of it, and only the first table to have a row 1 got
 edges for that row; the first write to a collection adds the ones that are missing.
@@ -22,7 +25,7 @@ edges for that row; the first write to a collection adds the ones that are missi
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from itertools import islice
 from typing import Any, cast
 
@@ -54,8 +57,15 @@ class TemporalApplier:
         self,
         writer: ArangoWriter,
         config: TemporalConfig | None = None,
+        relationships: Iterable[tuple[str, str, str]] = (),
     ) -> None:
+        """*relationships* are the mapping's, each as the names of its edge collection and of
+        the collections its edges lead from and to."""
         self.writer = writer
+        self._ends = {
+            (end, collection, edges) for edges, start, to in relationships
+            for end, collection in (("_from", start), ("_to", to))
+        }
         self.config = config or TemporalConfig()
         self.naming = TemporalNaming(self.config)
         self._ensured: set[str] = set()
@@ -196,6 +206,10 @@ class TemporalApplier:
         if base_key is None:
             logger.warning("temporal_insert_no_key", collection=entity_collection)
             return
+        if self._adopt_loaded(entity_collection, base_key, now):
+            # Not a replay for certain, so the row may differ from what was loaded.
+            self.apply_update(entity_collection, document, now)
+            return
         number = 0
         proxy_key, new = self._write_proxies(entity_collection, base_key, document)
         if not new:
@@ -225,17 +239,17 @@ class TemporalApplier:
         if base_key is None:
             logger.warning("temporal_update_no_key", collection=entity_collection)
             return
+        self._adopt_loaded(entity_collection, base_key, now)
         proxy_key, known = self._proxy_key(entity_collection, base_key, document)
         current, number = self._versions(entity_collection, proxy_key)
         if keep_fields:
-            had, had_proxy = current, proxy_key
+            had = current
             if moved_from is not None:
+                self._adopt_loaded(entity_collection, moved_from, now)
                 had_proxy = self._proxy_key(entity_collection, moved_from, document)[0]
                 had, _ = self._versions(entity_collection, had_proxy)
             document = {
-                **self._unsent_values(
-                    entity_collection, moved_from or base_key, had_proxy, document,
-                    keep_fields, had),
+                **self._unsent_values(entity_collection, document, keep_fields, had),
                 **document,
             }
         if current is None or (self.config.smart_field and not known):
@@ -255,6 +269,7 @@ class TemporalApplier:
     ) -> None:
         now = now if now is not None else now_ts()
         self.ensure_temporal_collections(entity_collection)
+        self._adopt_loaded(entity_collection, base_key, now)
         proxy_key = self._proxy_key(entity_collection, base_key, document)[0]
         current, _ = self._versions(entity_collection, proxy_key)
         if current is None:
@@ -264,8 +279,9 @@ class TemporalApplier:
         self._expire_version(entity_collection, current["_key"], now)
 
     def has_current(self, entity_collection: str, base_key: str) -> bool:
-        """Whether the entity with this key has a live version."""
+        """Whether the entity with this key has a live version, or was loaded and gets one."""
         self.ensure_temporal_collections(entity_collection)
+        self._adopt_loaded(entity_collection, base_key, now_ts())
         proxy_key = self._proxy_key(entity_collection, base_key, None)[0]
         return self._versions(entity_collection, proxy_key)[0] is not None
 
@@ -311,22 +327,81 @@ class TemporalApplier:
         return self.naming.proxy_key(base_key, document), False
 
     def _referenced_proxy(self, entity_collection: str, base_key: str) -> str:
-        """The key of the proxies of a row that an edge names. A row not written yet gets
-        its ``ProxyIn`` now, since the edge has to say its key."""
+        """The key of the proxies of a row that an edge names. With a smart field, a row not
+        written yet gets its ``ProxyIn`` now, since the edge has to say its key."""
+        self.ensure_temporal_collections(entity_collection)
+        self._adopt_loaded(entity_collection, base_key, now_ts())
         if not self.config.smart_field:
             return base_key
-        proxy_in = self.naming.proxy_in(entity_collection)
-        self._ensure_row_index(proxy_in)
         proxy_key, known = self._proxy_key(entity_collection, base_key, None)
         if not known:
-            self.writer.ensure_collection(entity_collection, edge=False)
-            loaded = self.writer.get_document(entity_collection, base_key) or {}
-            if FIELD_PROXY in loaded:  # another row's version, whose key looks the same
-                loaded = {}
-            proxy = self._proxy(base_key, loaded)
-            proxy_key = proxy["_key"]
-            self._put(proxy_in, [proxy], "update")
+            self._put(self.naming.proxy_in(entity_collection), [self._proxy(base_key, {})],
+                      "update")
         return proxy_key
+
+    def _adopt_loaded(self, entity_collection: str, base_key: str, now: float) -> bool:
+        """Make the document that a bulk load wrote for the row, if it has one, a version of
+        it, valid from when it was loaded. Returns True if that is now its live version.
+
+        The document keeps its key. Its relationships move to the row's proxies, because
+        the document is removed some time after it expires.
+        """
+        written_at = "DATE_TIMESTAMP(DECODE_REV({}._rev).date) / 1000"
+        found = self.writer.execute_aql(
+            f"FOR d IN @@coll FILTER d._key == @row AND d.{FIELD_PROXY} == null "
+            f"RETURN {{ document: d, at: {written_at.format('d')} }}",
+            {"@coll": entity_collection, "row": base_key},
+        )
+        if not found:
+            return False
+        loaded, loaded_at = found[0]["document"], min(found[0]["at"], now)
+        proxy_key, known = self._proxy_key(entity_collection, base_key, loaded)
+        proxy_out = self.naming.proxy_out(entity_collection)
+        (row,) = self.writer.execute_aql(
+            f"LET versions = (FOR e IN @@coll OPTIONS {{ indexHint: '{self._VERSION_INDEX_NAME}' }}"
+            f" FILTER e.{FIELD_PROXY} == @pk RETURN KEEP(e, '{FIELD_VERSION}', '{FIELD_CREATED}', "
+            f"'{FIELD_EXPIRED}')) "
+            f"RETURN {{ first: MIN(versions[*].{FIELD_VERSION}), "
+            f"last: MAX(versions[*].{FIELD_VERSION}), start: MIN(versions[*].{FIELD_CREATED}), "
+            f"end: MAX(versions[*].{FIELD_EXPIRED}), versioned_at: "
+            f"FIRST(FOR p IN @@out FILTER p._key == @pk RETURN {written_at.format('p')}) }}",
+            {"@coll": entity_collection, "@out": proxy_out, "pk": proxy_key},
+        )
+        version = {"_key": loaded["_key"], FIELD_PROXY: proxy_key}
+        versioned_at = row["versioned_at"]
+        live = versioned_at is None or loaded_at >= max(versioned_at, row["end"] or 0)
+        if live:  # not versioned before, or loaded again after its last version expired
+            version |= {FIELD_VERSION: 0 if row["last"] is None else row["last"] + 1,
+                        FIELD_CREATED: loaded_at, FIELD_EXPIRED: NEVER_EXPIRES}
+        else:  # an earlier r2g wrote the row's first version and left this beside it
+            until = versioned_at if row["start"] is None else row["start"]
+            version |= {FIELD_VERSION: 0 if row["first"] is None else row["first"] - 1,
+                        FIELD_CREATED: min(loaded_at, until), FIELD_EXPIRED: until,
+                        FIELD_TTL: until + self.config.ttl_retain_seconds}
+        proxy = {**self._proxy(base_key, loaded), "_key": proxy_key}
+        self._put(self.naming.proxy_in(entity_collection), [proxy],
+                  "update" if self.config.smart_field and not known else "ignore")
+        self._move_relationships(entity_collection, loaded["_id"], proxy_key)
+        self._put(self.naming.has_version, self._links(entity_collection, version), "replace")
+        # These two last: until the document is a version the next change does all of it again,
+        # and a ProxyOut says that the document is out of date.
+        self._put(proxy_out, [proxy], "ignore")
+        self._put(entity_collection, [version], "update")
+        return live
+
+    def _move_relationships(self, entity_collection: str, document_id: str, proxy_key: str) -> None:
+        """Attach the edges that a bulk load attached to a document to its row's proxies."""
+        proxies = {"_from": self.naming.proxy_out, "_to": self.naming.proxy_in}
+        for end, collection, edges in sorted(self._ends):
+            if collection != entity_collection:
+                continue
+            self.writer.ensure_collection(edges, edge=True)
+            query = (f"FOR e IN @@edges FILTER e.{end} == @document LIMIT {self._LINK_BATCH} "
+                     f"UPDATE e WITH {{ {end}: @proxy }} IN @@edges RETURN 1")
+            binds = {"@edges": edges, "document": document_id,
+                     "proxy": f"{proxies[end](entity_collection)}/{proxy_key}"}
+            while len(self.writer.execute_aql(query, binds)) == self._LINK_BATCH:
+                pass
 
     def _proxy(self, base_key: str, document: dict[str, Any]) -> dict[str, Any]:
         proxy = {"_key": self.naming.proxy_key(base_key, document)}
@@ -446,20 +521,14 @@ class TemporalApplier:
         return found["live"], int(found["next"])
 
     def _unsent_values(
-        self, entity_collection: str, base_key: str, proxy_key: str,
-        document: dict[str, Any], fields: Sequence[str], version: dict[str, Any] | None,
+        self, entity_collection: str, document: dict[str, Any], fields: Sequence[str],
+        version: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        """*fields* as the row under *base_key* has them, less any it does not have.
-        *version* is its live version, if it has one."""
-        proxy_out = self.naming.proxy_out(entity_collection)  # an edge may have made the other
+        """*fields* as *version*, the row's live one if it has one, has them, less any it
+        does not have."""
         stored: dict[str, Any] = {}
         if version is not None:
             stored = self.writer.get_document(entity_collection, version["_key"]) or {}
-        elif self.writer.get_document(proxy_out, proxy_key) is None:
-            # Never versioned, so its values are still the ones a bulk load wrote.
-            stored = self.writer.get_document(entity_collection, base_key) or {}
-            if FIELD_PROXY in stored:  # another row's version, whose key looks the same
-                stored = {}
         values = {f: stored[f] for f in fields if f in stored}
         missing = [f for f in fields if f not in values]
         if missing:
