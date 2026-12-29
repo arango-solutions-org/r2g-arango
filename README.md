@@ -972,7 +972,7 @@ Limits of `last_write_wins`:
 - A change without a position (a Kafka message with no `lsn`) is applied, and r2g logs `cdc_change_without_position` once.
 - Positions compare only within one PostgreSQL cluster. After you move the source to a new cluster, reload the tables: its positions can start lower, and its changes would be skipped as old.
 
-An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept. There, a row that a bulk load wrote has no version until it changes, so a DELETE that comes first changes nothing and its document stays.
+An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept. There, the document that a bulk load wrote for a row becomes the row's first version when a change first writes it, deletes it or refers to it. Until then, point-in-time queries do not return it.
 
 Set `REPLICA IDENTITY FULL` on source tables, so that PostgreSQL sends the old row with each UPDATE and DELETE:
 
@@ -988,7 +988,7 @@ Without it, PostgreSQL sends at most the old primary key, and r2g does not know 
 
 Identical rows of a table without a primary key share one document, so an UPDATE or DELETE of one of them removes it for all.
 
-Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result. In temporal mode each new version takes the value from the version before it, or from the document a bulk load wrote. If neither has it, r2g logs `cdc_document_incomplete`; an UPDATE of that row after you set `REPLICA IDENTITY FULL` supplies it.
+Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result. In temporal mode each new version takes the value from the version before it. If that does not have it, r2g logs `cdc_document_incomplete`; an UPDATE of that row after you set `REPLICA IDENTITY FULL` supplies it.
 
 ### Snowflake CDC (streams)
 

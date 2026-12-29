@@ -129,7 +129,8 @@ class CDCHandler:
                 )
             from r2g.temporal.applier import TemporalApplier
 
-            self._temporal_applier = TemporalApplier(writer, temporal_config)
+            self._temporal_applier = TemporalApplier(
+                writer, temporal_config, self.transformer.relationships())
 
     def _apply_delta(self, delta: ArangoDelta, lsn: str | None = None) -> bool:
         """Apply a single delta with conflict resolution. Returns True on success."""
