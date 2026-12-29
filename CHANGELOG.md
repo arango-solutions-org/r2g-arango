@@ -7,6 +7,52 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A generated import script reported success when a collection could not be created (PRD P1.9).**
+  `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
+  that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,
+  such as `2020_sales`) or the user cannot write to the database. The script now stops and shows
+  ArangoDB's message, and so does loading a package. Scripts for arangox already stopped. **To
+  upgrade:** generate your scripts again, and look for empty or missing collections in what the old ones
+  loaded.
+
+## [0.27.1] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal` with `--smart-field`, repair the graph.** Earlier releases kept deleted rows
+  current and gave every relationship ends that do not exist. The entry under *Fixed* has the steps.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **`--temporal --smart-field` ignored deletes, and its relationships led nowhere (PRD P5.8).** The keys
+  of a row's documents start with its value of that field, and neither a delete nor a foreign key says
+  it. So deleted rows stayed current, every relationship pointed to a document that does not exist, and
+  a row whose value changed was current twice. A value that is not legal in a key, such as one with a
+  space, was refused. r2g now stores each row's own key in its `ProxyIn` document (`_row`) and finds the
+  document by that. When a row's value changes, it keeps its history and relationships. A graph written
+  with this option by an earlier release needs repair. With capture running, write every row again
+  (`UPDATE <table> SET id = id`), referenced tables first. Current versions created before that are left
+  over from the defects above: list them with `FOR d IN <collection> FILTER d.expired >= 9e18 AND
+  d.created < <when you started> RETURN d`, and set their `expired` to the current time.
+- **`--temporal` lost a version whose key another row had (PRD P5.1).** Version 0 of row 1 has the key
+  `1-0`. If a bulk load had written a row whose own key is `1-0`, the version was not written, and
+  nothing was logged. It now takes the next number that is free.
+
+## [0.27.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, expect the first write to each collection to take longer.** r2g builds an
+  index on it and adds version links that earlier releases left out. In a test, adding the links took
+  about 5 seconds for 100,000 versions.
+- **If you use `--temporal`, check for rows that were deleted and came back.** Earlier releases could
+  leave them absent, and upgrading does not bring them back. The entry under *Fixed* has the query that
+  lists them and how to repair them.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Added
 
 - **`cdc-start` reads the tables you choose (PRD P6.23, #214).** `--include-tables` and
@@ -26,13 +72,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A generated import script reported success when a collection could not be created (PRD P1.9).**
-  `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
-  that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,
-  such as `2020_sales`) or the user cannot write to the database. The script now stops and shows
-  ArangoDB's message, and so does loading a package. Scripts for arangox already stopped. **To
-  upgrade:** generate your scripts again, and look for empty or missing collections in what the old ones
-  loaded.
 - **`--temporal` left out version links when two tables had a row with the same key (PRD P5.3).** All
   tables' links share the `hasVersion` collection, and their keys did not name the table. If two tables
   both had a row 1, the second one's links were dropped and nothing was logged. The version history query
@@ -2630,7 +2669,9 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...HEAD
+[0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
+[0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
