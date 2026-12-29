@@ -17,7 +17,7 @@ Keys
 - Proxy ``_key`` == the base document key derived from the source primary key.
 - Entity ``_key`` == ``{proxyKey}-{version}`` (version is a 0-based integer).
 - With a smart field set (P5.8), keys are prefixed ``{shard}:{key}`` and
-  ``{shard}:{key}-{version}`` for SmartGraph shard-key compatibility. A version's prefix is
+  ``{shard}:{key}-{version}``, which does not make a SmartGraph. A version's prefix is
   its own value of the field. A proxy's is the value its row had when it was first written,
   and does not change with it, so the row keeps its history and relationships. A delete and
   a foreign key do not say the value, so ``ProxyIn`` holds the row's own key (``_row``) and
@@ -64,7 +64,7 @@ class TemporalConfig(BaseModel):
         ttl_retain_seconds: How long historical versions are retained before
             TTL garbage collection (P5.5). Default 30 days.
         has_version_collection: Name of the shared version edge collection.
-        smart_field: Optional shard-key attribute for SmartGraph isolation
+        smart_field: Optional column, such as a tenant, that starts every key
             (P5.8). When set, the value is read from each entity document and
             prefixed onto proxy/entity keys.
         exclude_collections: Collections treated as static reference data;

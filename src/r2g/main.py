@@ -2365,6 +2365,28 @@ def _table_filter(option: str, value: str | None) -> set[str] | None:
 
 
 #: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
+def _conflict_policy(value: str, *, temporal: bool) -> Any:
+    """The policy ``--conflict-policy`` names, if ``--temporal`` can apply it."""
+    from r2g.cdc.conflict import ConflictPolicy
+
+    try:
+        policy = ConflictPolicy(value)
+    except ValueError:
+        console.print(
+            f"[red]Invalid conflict policy:[/red] '{value}'. "
+            "Choose from: source_wins, last_write_wins, log_and_skip, fail"
+        )
+        raise typer.Exit(code=1)
+    if temporal and policy == ConflictPolicy.LAST_WRITE_WINS:
+        console.print(
+            "[red]--conflict-policy last_write_wins cannot be used with --temporal:[/red] "
+            "temporal mode writes versions in the order changes arrive and does not compare "
+            "their positions. Use source_wins (the default)."
+        )
+        raise typer.Exit(code=1)
+    return policy
+
+
 _NOT_FOR_DELTA = frozenset({
     "namespace", "stream_schema", "stream_prefix", "create_streams",
     "slot_name", "plugin", "create_slot", "changes",
@@ -2435,7 +2457,7 @@ def cdc_start(
     ),
     smart_field: str = typer.Option(
         "", "--smart-field",
-        help="Shard-key attribute for SmartGraph key prefixes (temporal mode, P5.8)",
+        help="Column, such as a tenant, whose value starts every key (temporal mode, P5.8)",
     ),
     govern: bool = typer.Option(
         False, "--govern/--no-govern",
@@ -2529,7 +2551,7 @@ def cdc_start(
 
     Conflict policies:
       source_wins     - PG is truth; upsert on duplicate, insert on missing (default)
-      last_write_wins - compare LSN; reject stale writes
+      last_write_wins - compare LSN; reject stale writes (not with --temporal)
       log_and_skip    - log conflicts, skip writes
       fail            - raise on any conflict
 
@@ -2546,14 +2568,7 @@ def cdc_start(
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
 
-    try:
-        policy = ConflictPolicy(conflict_policy)
-    except ValueError:
-        console.print(
-            f"[red]Invalid conflict policy:[/red] '{conflict_policy}'. "
-            f"Choose from: source_wins, last_write_wins, log_and_skip, fail"
-        )
-        raise typer.Exit(code=1)
+    policy = _conflict_policy(conflict_policy, temporal=temporal)
 
     if source_name and pg_conn and (
         # By name: Typer may bundle its own click, whose enum is a different class.
@@ -2857,7 +2872,7 @@ def kafka_start(
     ),
     smart_field: str = typer.Option(
         "", "--smart-field",
-        help="Shard-key attribute for SmartGraph key prefixes (temporal mode, P5.8)",
+        help="Column, such as a tenant, whose value starts every key (temporal mode, P5.8)",
     ),
     govern: bool = typer.Option(
         False, "--govern/--no-govern",
@@ -2885,19 +2900,11 @@ def kafka_start(
 
     Press Ctrl+C to stop gracefully.
     """
-    from r2g.cdc.conflict import ConflictPolicy
     from r2g.cdc.handler import CDCHandler
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
 
-    try:
-        policy = ConflictPolicy(conflict_policy)
-    except ValueError:
-        console.print(
-            f"[red]Invalid conflict policy:[/red] '{conflict_policy}'. "
-            "Choose from: source_wins, last_write_wins, log_and_skip, fail"
-        )
-        raise typer.Exit(code=1)
+    policy = _conflict_policy(conflict_policy, temporal=temporal)
 
     temporal_config = (
         TemporalConfig(ttl_retain_seconds=ttl_seconds, smart_field=smart_field or None)
