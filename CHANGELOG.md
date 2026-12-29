@@ -7,6 +7,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A generated import script reported success when a collection could not be created (PRD P1.9).**
+  `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
+  that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,
+  such as `2020_sales`) or the user cannot write to the database. The script now stops and shows
+  ArangoDB's message, and so does loading a package. Scripts for arangox already stopped. **To
+  upgrade:** generate your scripts again, and look for empty or missing collections in what the old ones
+  loaded.
+
 ## [0.27.1] — 2026-12-28
 
 ### Upgrading

@@ -62,6 +62,14 @@ def _check_loader(loader: str) -> None:
 #: through this wrapper, which fails the script when the count is not zero.
 #: A missing summary also fails: the wrapper fails closed, never open.
 #:
+#: The summary does not count an import that never started. When the collection
+#: cannot be created or opened (a name ArangoDB refuses, a user without write
+#: access), arangoimport logs an ``ERROR``, sends no rows, prints zeros in the
+#: summary and exits 0 (measured on 3.12.12). A rejected row is logged as a
+#: ``WARNING``, so any ``ERROR`` line fails the script. No row can forge one:
+#: arangoimport's own lines start with the time, and a row's text comes after a
+#: brace or a quote.
+#:
 #: One kind of rejection is the correct outcome: a CSV-direct edge whose
 #: foreign key is NULL. ``_to`` is built from the FK column plus
 #: ``--to-collection-prefix``, so a NULL arrives as the bare prefix
@@ -119,6 +127,15 @@ run_import() {
     exit 1
   fi
   printf '%s\n' "$output"
+  # A collection that cannot be created or opened: no rows are sent, and the
+  # summary shows no errors.
+  local failure
+  failure="$(printf '%s\n' "$output" | grep -m1 -E '^[0-9][^{"]* (ERROR|FATAL) [[{]' || true)"
+  if [ -n "$failure" ]; then
+    printf '%s\n' "$failure" >&2
+    echo "FAILED: $label (arangoimport stopped at the error above, but exits 0)" >&2
+    exit 1
+  fi
   local errors logged null_fk
   errors="$(printf '%s\n' "$output" | sed -n 's|^warnings/errors: *\([0-9][0-9]*\).*|\1|p' | tail -1)"
   if [ -z "$errors" ]; then
