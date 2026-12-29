@@ -922,7 +922,7 @@ have asked for exactly this "describe my domain, suggest the graph" capability.
   `suggest-ontology` API the server's key goes only to the provider's own address:
   a request that names a `base_url` passes its own key (a keyless local server is
   sent none), and a `$VAR` key may name only those two variables
-  (`src/r2g/ui/server.py:2308`, October 2026). **Opt-in,
+  (`src/r2g/ui/server.py:2308` (`_suggestion_key`), October 2026). **Opt-in,
   classification-filtered value sampling:** `build_schema_digest` now accepts a
   `table → column → values` sample map and renders a few bounded, injection-
   neutralized example values per column — but **only** for columns below
