@@ -7,6 +7,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`cdc-start` and `kafka-start` refuse `--temporal` with `--conflict-policy last_write_wins` (PRD Phase 5).**
+  Temporal mode writes versions in the order changes arrive and does not compare their positions, so the
+  policy had no effect: a change that arrived late became the current version, with no warning. **To
+  upgrade:** if you use both, drop `--conflict-policy last_write_wins`. What r2g writes stays the same.
+
 ### Fixed
 
 - **A generated import script reported success when a collection could not be created (PRD P1.9).**

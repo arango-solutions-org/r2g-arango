@@ -1138,6 +1138,43 @@ class TestUncheckedWritersClearFingerprints:
         clear.assert_not_called()
 
 
+class TestLastWriteWinsWithTemporal:
+    """Temporal mode compares no positions, so the policy did nothing there, silently."""
+
+    COMMANDS = [
+        ["cdc-start", "--pg-conn", "postgresql://u:p@h/db"],
+        ["kafka-start", "--topics", "cdc.users"],
+    ]
+
+    def _run(self, command, schema_file, config_file, *options):
+        # log: a structlog proxy first used inside CliRunner keeps its closed stream.
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.cdc.pg_listener.PGReplicationListener"), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), patch("r2g.main.log"):
+            result = runner.invoke(app, [*command, schema_file, config_file, *options])
+        return result, writer_cls, handler_cls
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: c[0])
+    def test_it_is_refused_before_arangodb_is_touched(self, schema_file, config_file, command):
+        result, writer_cls, _ = self._run(
+            command, schema_file, config_file, "--temporal", "--conflict-policy", "last_write_wins")
+        assert result.exit_code == 1
+        assert "last_write_wins cannot be used with --temporal" in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: c[0])
+    @pytest.mark.parametrize("options", [
+        ["--conflict-policy", "last_write_wins"],
+        ["--temporal"],
+        ["--temporal", "--conflict-policy", "fail"],
+    ], ids=" ".join)
+    def test_either_alone_is_accepted(self, schema_file, config_file, command, options):
+        result, _, handler_cls = self._run(command, schema_file, config_file, *options)
+        assert "cannot be used with --temporal" not in plain_output(result)
+        handler_cls.assert_called_once()
+
+
 class TestKafkaStart:
     def test_invalid_conflict_policy_exits_1(self, schema_file, config_file):
         with patch("r2g.cdc.kafka_consumer.KafkaConsumer"):

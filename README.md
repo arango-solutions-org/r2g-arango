@@ -966,12 +966,13 @@ A conflict summary table is printed at the end of each CDC session showing count
 
 Limits of `last_write_wins`:
 
+- It is refused with `--temporal`, which writes versions in the order changes arrive and does not compare their positions.
 - A deleted document leaves no position behind, so an INSERT or UPDATE that arrives late creates it again. A late change to a row whose document is still there does not bring back an edge that a newer change removed.
 - A document that a bulk load wrote has no position, so it accepts the next change.
 - A change without a position (a Kafka message with no `lsn`) is applied, and r2g logs `cdc_change_without_position` once.
 - Positions compare only within one PostgreSQL cluster. After you move the source to a new cluster, reload the tables: its positions can start lower, and its changes would be skipped as old.
 
-An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept.
+An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept. There, a row that a bulk load wrote has no version until it changes, so a DELETE that comes first changes nothing and its document stays.
 
 Set `REPLICA IDENTITY FULL` on source tables, so that PostgreSQL sends the old row with each UPDATE and DELETE:
 
