@@ -7,6 +7,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.1] — 2026-12-29
+
+### Upgrading
+
+- **If you ran 0.28.0 with `--temporal` on a graph that a bulk load wrote, look for missing rows.** A
+  failed write could take a row out of the current graph. The entry under *Fixed* says how to find such
+  rows and bring them back.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Fixed
 
 - **With `--temporal`, a row could disappear from the current graph after a failed write (PRD P5.1).**
@@ -2705,7 +2714,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...HEAD
+[0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
