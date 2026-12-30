@@ -1096,7 +1096,7 @@ class TestCompositeForeignKeyWithANull:
                               ["customer_id", "referrer_id"], ["customer_id", "referrer_id"])
         gen.schema.tables["orders"].primary_key = key
         if refused is None:
-            assert "run_import orders_to_items strict " in gen.render_script()
+            assert "run_import orders_to_items " in gen.render_script()
         else:
             with pytest.raises(CsvDirectUnsupportedError, match=f"nullable: {refused}[.]"):
                 gen.render_script()
@@ -1111,6 +1111,14 @@ class TestCompositeForeignKeyWithANull:
         script = self._generator(ecommerce_config, ecommerce_schema,
                                  ["referrer_id"], ["referrer_id"]).render_script()
         assert "run_import orders_to_items null-fk-ok " in script
+
+    def test_a_single_key_column_listed_as_nullable_keeps_its_tolerance(
+        self, ecommerce_config, ecommerce_schema,
+    ):
+        """Its row without a value is skipped and counted, as before; it does not stop the script."""
+        gen = self._generator(ecommerce_config, ecommerce_schema, ["referrer_id"], ["referrer_id"])
+        gen.schema.tables["orders"].primary_key = ["order_id", "referrer_id"]
+        assert "run_import orders_to_items null-fk-ok " in gen.render_script()
 
     def test_both_kinds_of_problem_are_named(self, ecommerce_config, ecommerce_schema):
         ecommerce_config.collections["customers"].exclude_fields = ["email"]

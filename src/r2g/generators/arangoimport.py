@@ -1408,17 +1408,12 @@ class CsvImportGenerator:
 
         Decides the guard policy for that edge import: only a nullable FK can
         legitimately produce rejected (bare-prefix) edges. A composite FK with
-        one is refused, see :meth:`_refuse_unfaithful_mapping`. A primary-key
-        column is not one: a CSV folder lists every column as nullable, and a key
-        overlay that names some as the key does not change that.
+        one is refused, see :meth:`_refuse_unfaithful_mapping`.
         """
         table = self.schema.tables.get(table_name)
         if table is None:
             return []
-        return [
-            col.name for col in table.columns
-            if col.is_nullable and col.name in fk_cols and col.name not in table.primary_key
-        ]
+        return [col.name for col in table.columns if col.is_nullable and col.name in fk_cols]
 
     def _merge_expression(self, columns: list[str] | tuple[str, ...]) -> str:
         """``--merge-attributes`` value joining ``columns`` with the mapping's separator.
@@ -1736,7 +1731,13 @@ class CsvImportGenerator:
         dangling: list[str] = []
         for edge in self.config.edges:
             table_name = _source_table_for_ref(self.config, edge.from_collection)
-            nullable = self._nullable_fk_columns(table_name, edge.from_fields)
+            table = self.schema.tables.get(table_name)
+            # A CSV folder lists every column as nullable, also those a key overlay names.
+            key_columns = table.primary_key if table else []
+            nullable = [
+                c for c in self._nullable_fk_columns(table_name, edge.from_fields)
+                if c not in key_columns
+            ]
             if len(edge.from_fields) > 1 and nullable:
                 dangling.append(
                     f"{edge.edge_collection}: {table_name} ({', '.join(edge.from_fields)}), "
