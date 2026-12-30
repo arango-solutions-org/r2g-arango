@@ -471,7 +471,8 @@ It also refuses a table with a boolean column. arangoimport stores every boolean
 And it refuses a relationship whose foreign key has several columns if any of them is
 nullable, with either loader. A row with a NULL in one of them has no parent, but both
 loaders would give it an edge to a document that does not exist. The JSONL path leaves
-that edge out.
+that edge out. Primary-key columns do not count as nullable. For a folder of CSV files,
+every other column does, so use the JSONL path if such a foreign key has one.
 
 ```bash
 r2g generate-csv-import \

@@ -1408,12 +1408,17 @@ class CsvImportGenerator:
 
         Decides the guard policy for that edge import: only a nullable FK can
         legitimately produce rejected (bare-prefix) edges. A composite FK with
-        one is refused, see :meth:`_refuse_unfaithful_mapping`.
+        one is refused, see :meth:`_refuse_unfaithful_mapping`. A primary-key
+        column is not one: a CSV folder lists every column as nullable, and a key
+        overlay that names some as the key does not change that.
         """
         table = self.schema.tables.get(table_name)
         if table is None:
             return []
-        return [col.name for col in table.columns if col.is_nullable and col.name in fk_cols]
+        return [
+            col.name for col in table.columns
+            if col.is_nullable and col.name in fk_cols and col.name not in table.primary_key
+        ]
 
     def _merge_expression(self, columns: list[str] | tuple[str, ...]) -> str:
         """``--merge-attributes`` value joining ``columns`` with the mapping's separator.

@@ -1085,6 +1085,22 @@ class TestCompositeForeignKeyWithANull:
         with pytest.raises(CsvDirectUnsupportedError, match="orders_to_items: orders "):
             gen.render_script()
 
+    @pytest.mark.parametrize("key, refused", [
+        (["customer_id", "referrer_id"], None), (["customer_id"], "referrer_id"),
+    ])
+    def test_a_primary_key_column_is_not_nullable(
+        self, ecommerce_config, ecommerce_schema, key, refused,
+    ):
+        """A CSV folder lists every column as nullable, also those a key overlay names."""
+        gen = self._generator(ecommerce_config, ecommerce_schema,
+                              ["customer_id", "referrer_id"], ["customer_id", "referrer_id"])
+        gen.schema.tables["orders"].primary_key = key
+        if refused is None:
+            assert "run_import orders_to_items strict " in gen.render_script()
+        else:
+            with pytest.raises(CsvDirectUnsupportedError, match=f"nullable: {refused}[.]"):
+                gen.render_script()
+
     def test_a_not_null_composite_key_still_loads_strictly(self, ecommerce_config, ecommerce_schema):
         script = self._generator(ecommerce_config, ecommerce_schema,
                                  ["customer_id", "referrer_id"], []).render_script()
