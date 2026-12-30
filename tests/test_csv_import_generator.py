@@ -1037,6 +1037,99 @@ def test_a_separator_with_a_bracket_is_refused(ecommerce_config, ecommerce_schem
         gen._build_doc_command("order_items", "order_items")
 
 
+class TestCompositeForeignKeyWithANull:
+    """``_to`` merged from a composite key with a NULL part is ``parents/x_``: no such
+    document, yet a legal id. Measured on 3.12.12 with arangoimport and arangox 0.1.5,
+    with and without ``--null-value``: 4 edges created from 4 rows of which 3 had a
+    NULL, no error, exit 0. Every other load path leaves such a row out."""
+
+    def _generator(self, config, schema, columns, nullable, **kwargs) -> CsvImportGenerator:
+        schema = schema.model_copy(deep=True)
+        for col in schema.tables["orders"].columns:
+            if col.name in columns:
+                col.is_nullable = col.name in nullable
+        config = config.model_copy(update={"edges": [EdgeDefinition(
+            edge_collection="orders_to_items", from_collection="orders",
+            to_collection="order_items", from_fields=list(columns),
+            to_fields=["order_id", "product_id"],
+        )]})
+        return CsvImportGenerator(config, schema, database="graphdb", **kwargs)
+
+    @pytest.mark.parametrize("nullable", [["customer_id", "referrer_id"], ["referrer_id"]])
+    @pytest.mark.parametrize("options", [
+        {}, {"loader": "arangox"}, {"loader": "arangox", "null_value": "__NULL__"},
+    ])
+    def test_a_nullable_column_is_refused_by_name(
+        self, ecommerce_config, ecommerce_schema, nullable, options,
+    ):
+        gen = self._generator(ecommerce_config, ecommerce_schema,
+                              ["customer_id", "referrer_id"], nullable, **options)
+        for render in (gen.build_plan, gen.render_script):
+            with pytest.raises(CsvDirectUnsupportedError) as err:
+                render()
+            message = str(err.value)
+            assert (
+                "orders_to_items: orders (customer_id, referrer_id), "
+                f"nullable: {', '.join(nullable)}. Use JSONL mode instead"
+            ) in message
+            assert "as they stand in the CSV" not in message
+
+    def test_a_renamed_source_collection_is_resolved_to_its_table(
+        self, ecommerce_config, ecommerce_schema,
+    ):
+        """An edge may name its source by target collection, which is no table."""
+        ecommerce_config.collections["orders"].target_collection = "Purchase"
+        gen = self._generator(ecommerce_config, ecommerce_schema,
+                              ["customer_id", "referrer_id"], ["referrer_id"])
+        gen.config.edges[0].from_collection = "Purchase"
+        with pytest.raises(CsvDirectUnsupportedError, match="orders_to_items: orders "):
+            gen.render_script()
+
+    @pytest.mark.parametrize("key, refused", [
+        (["customer_id", "referrer_id"], None), (["customer_id"], "referrer_id"),
+    ])
+    def test_a_primary_key_column_is_not_nullable(
+        self, ecommerce_config, ecommerce_schema, key, refused,
+    ):
+        """A CSV folder lists every column as nullable, also those a key overlay names."""
+        gen = self._generator(ecommerce_config, ecommerce_schema,
+                              ["customer_id", "referrer_id"], ["customer_id", "referrer_id"])
+        gen.schema.tables["orders"].primary_key = key
+        if refused is None:
+            assert "run_import orders_to_items " in gen.render_script()
+        else:
+            with pytest.raises(CsvDirectUnsupportedError, match=f"nullable: {refused}[.]"):
+                gen.render_script()
+
+    def test_a_not_null_composite_key_still_loads_strictly(self, ecommerce_config, ecommerce_schema):
+        script = self._generator(ecommerce_config, ecommerce_schema,
+                                 ["customer_id", "referrer_id"], []).render_script()
+        assert "run_import orders_to_items strict " in script
+
+    def test_a_nullable_single_column_key_still_loads(self, ecommerce_config, ecommerce_schema):
+        """Its NULL leaves the bare prefix, which the server rejects and the guard counts."""
+        script = self._generator(ecommerce_config, ecommerce_schema,
+                                 ["referrer_id"], ["referrer_id"]).render_script()
+        assert "run_import orders_to_items null-fk-ok " in script
+
+    def test_a_single_key_column_listed_as_nullable_keeps_its_tolerance(
+        self, ecommerce_config, ecommerce_schema,
+    ):
+        """Its row without a value is skipped and counted, as before; it does not stop the script."""
+        gen = self._generator(ecommerce_config, ecommerce_schema, ["referrer_id"], ["referrer_id"])
+        gen.schema.tables["orders"].primary_key = ["order_id", "referrer_id"]
+        assert "run_import orders_to_items null-fk-ok " in gen.render_script()
+
+    def test_both_kinds_of_problem_are_named(self, ecommerce_config, ecommerce_schema):
+        ecommerce_config.collections["customers"].exclude_fields = ["email"]
+        gen = self._generator(ecommerce_config, ecommerce_schema,
+                              ["customer_id", "referrer_id"], ["referrer_id"])
+        with pytest.raises(CsvDirectUnsupportedError) as err:
+            gen.render_script()
+        assert "customers: excluded fields (email)" in str(err.value)
+        assert "orders_to_items: orders (customer_id, referrer_id)" in str(err.value)
+
+
 def _with_booleans(schema: Schema) -> Schema:
     """``schema`` plus a NOT NULL and a nullable boolean column on customers."""
     data = schema.model_copy(deep=True)

@@ -7,6 +7,19 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **CSV-direct added edges to documents that do not exist (PRD P1.7).** In a relationship whose foreign
+  key has several columns, a row with a NULL in any of them got an edge to an id such as `parents/x_`,
+  and the script reported success. This happened with arangoimport and with arangox, with or without
+  `--null-value`. `generate-csv-import` and Studio's CSV-direct preview now refuse such a relationship
+  when one of its columns is nullable, and name it; use JSONL mode (`transform-all`, then
+  `generate-import`), which leaves those edges out, as `stream` and change capture do. Primary-key columns
+  do not count as nullable, but in a folder of CSV files every other column does. Load packages use
+  JSONL mode and were not affected. CSV-direct scripts made earlier still add the edges. After such a load,
+  `FOR e IN <edge collection> FILTER DOCUMENT(e._to) == null RETURN e` finds them, along with any other
+  edge whose target is missing.
+
 ## [0.29.0] — 2026-12-30
 
 ### Upgrading
