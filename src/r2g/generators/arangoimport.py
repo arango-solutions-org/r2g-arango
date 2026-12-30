@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1402,18 +1403,17 @@ class CsvImportGenerator:
             + ". Use JSONL mode where those values must stay exact text.",
         )
 
-    def _fk_is_nullable(self, table_name: str, fk_cols: tuple[str, ...]) -> bool:
-        """Whether a NULL is legal in any of an edge's FK columns.
+    def _nullable_fk_columns(self, table_name: str, fk_cols: Sequence[str]) -> list[str]:
+        """The columns of an edge's FK in which a NULL is legal.
 
         Decides the guard policy for that edge import: only a nullable FK can
-        legitimately produce rejected (bare-prefix) edges.
+        legitimately produce rejected (bare-prefix) edges. A composite FK with
+        one is refused, see :meth:`_refuse_unfaithful_mapping`.
         """
         table = self.schema.tables.get(table_name)
         if table is None:
-            return False
-        return any(
-            col.is_nullable for col in table.columns if col.name in fk_cols
-        )
+            return []
+        return [col.name for col in table.columns if col.is_nullable and col.name in fk_cols]
 
     def _merge_expression(self, columns: list[str] | tuple[str, ...]) -> str:
         """``--merge-attributes`` value joining ``columns`` with the mapping's separator.
@@ -1678,6 +1678,11 @@ class CsvImportGenerator:
         excluded column would load in clear, and a computed field would be
         missing. A selected identity (``key_fields``) would be keyed by the primary
         key instead, and rows a soft delete leaves out (P6.20) would load.
+        A composite foreign key with a nullable column is refused for the edges
+        it would add: ``--merge-attributes`` writes a NULL part as nothing, so
+        ``_to`` becomes ``parents/x_``, which names no document and which the
+        server accepts, with either loader. (A single-column NULL leaves the bare
+        prefix, which it rejects.) Neither loader can leave such a row out.
         Renames via ``field_mappings`` are reproduced with
         ``--translate``, and an identity expression that leaves a column as it
         is changes nothing, so neither is refused.
@@ -1723,11 +1728,29 @@ class CsvImportGenerator:
                 + ", ".join(sorted(self.config.type_overrides))
                 + ")"
             )
+        dangling: list[str] = []
+        for edge in self.config.edges:
+            table_name = _source_table_for_ref(self.config, edge.from_collection)
+            nullable = self._nullable_fk_columns(table_name, edge.from_fields)
+            if len(edge.from_fields) > 1 and nullable:
+                dangling.append(
+                    f"{edge.edge_collection}: {table_name} ({', '.join(edge.from_fields)}), "
+                    f"nullable: {', '.join(nullable)}"
+                )
+        reasons: list[str] = []
         if problems:
+            reasons.append(
+                "would load these columns as they stand in the CSV: " + " | ".join(problems)
+            )
+        if dangling:
+            reasons.append(
+                "would add an edge to a document that does not exist for each row with a "
+                "NULL in any column of these composite foreign keys: " + " | ".join(dangling)
+            )
+        if reasons:
             raise CsvDirectUnsupportedError(
-                "CSV-direct import cannot reproduce this mapping, and would load "
-                "these columns as they stand in the CSV: "
-                + " | ".join(problems)
+                "CSV-direct import cannot reproduce this mapping, and "
+                + "; and ".join(reasons)
                 + ". Use JSONL mode instead (transform-all, then generate-import)."
                 + (_BOOLEAN_REFUSAL_NOTE if any_boolean else "")
             )
@@ -1853,9 +1876,9 @@ class CsvImportGenerator:
                 _guarded(
                     spec.command,
                     spec.target_collection,
-                    null_fk_ok=self._fk_is_nullable(
+                    null_fk_ok=bool(self._nullable_fk_columns(
                         spec.source_table, spec.from_fields
-                    ),
+                    )),
                     loader=self.loader,
                 )
             )

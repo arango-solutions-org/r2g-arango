@@ -468,6 +468,11 @@ It also refuses a table with a boolean column. arangoimport stores every boolean
 `true`. Use the JSONL path, or `--loader arangox` (4b) for a dump that writes
 `true`/`false` or `1`/`0`.
 
+And it refuses a relationship whose foreign key has several columns if any of them is
+nullable, with either loader. A row with a NULL in one of them has no parent, but both
+loaders would give it an edge to a document that does not exist. The JSONL path leaves
+that edge out.
+
 ```bash
 r2g generate-csv-import \
   --schema schema.json \
