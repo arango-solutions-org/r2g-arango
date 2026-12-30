@@ -22,6 +22,25 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts or ends at them, then reload. Both are keyed differently now, so loading over them leaves
   second documents and stale edges; (4) export the R2RML mapping again.
 
+## [0.28.1] — 2026-12-29
+
+### Upgrading
+
+- **If you ran 0.28.0 with `--temporal` on a graph that a bulk load wrote, look for missing rows.** A
+  failed write could take a row out of the current graph. The entry under *Fixed* says how to find such
+  rows and bring them back.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **With `--temporal`, a row could disappear from the current graph after a failed write (PRD P5.1).**
+  0.28.0 turns the document that a bulk load wrote into the row's first version, in several writes. If the
+  last one failed, or the run was stopped just before it, the next change that referred to the row expired
+  it, although it was still in the source. The next run now finishes the job, and the row stays current.
+  **To upgrade:** if 0.28.0 logged `cdc_temporal_delta_failed` or was killed, look for rows of the source
+  that have no current version in the graph. Any update brings a row back, even one that changes nothing
+  (`UPDATE t SET id = id WHERE ...`).
+
 ## [0.28.0] — 2026-12-29
 
 ### Upgrading
@@ -2710,7 +2729,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...HEAD
+[0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
