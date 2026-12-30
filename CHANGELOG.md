@@ -9,6 +9,32 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CSV-direct added edges to documents that do not exist (PRD P1.7).** In a relationship whose foreign
+  key has several columns, a row with a NULL in any of them got an edge to an id such as `parents/x_`,
+  and the script reported success. This happened with arangoimport and with arangox, with or without
+  `--null-value`. `generate-csv-import` and Studio's CSV-direct preview now refuse such a relationship
+  when one of its columns is nullable, and name it; use JSONL mode (`transform-all`, then
+  `generate-import`), which leaves those edges out, as `stream` and change capture do. Load packages use
+  JSONL mode and were not affected. CSV-direct scripts made earlier still add the edges. After such a load,
+  `FOR e IN <edge collection> FILTER DOCUMENT(e._to) == null RETURN e` finds them, along with any other
+  edge whose target is missing.
+
+## [0.29.0] — 2026-12-30
+
+### Upgrading
+
+- **If r2g reads PostgreSQL through a login that has only `SELECT`, take a new schema and reload.**
+  r2g now sees primary keys it missed before, so those tables' documents and edges get different keys.
+  Loading over the old graph leaves second documents and stale edges. The entry under *Fixed* has the
+  steps.
+- **If you use `--temporal`, run `cdc-start` or `kafka-start` once before your next bulk load.** The first
+  start replaces an index, which can take a while on a large collection.
+- **If you loaded a table again to repair a `--temporal` graph, restart capture.** Rows that had changed
+  before that load kept their old values. The entry under *Fixed* says which rows need one more load.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
 - **With `--temporal`, loading a table again did not update rows that had changed before (PRD P5.1).** Their
   live versions kept the old values, and the next change to such a row filed the newly loaded document as
   history. `cdc-start` and `kafka-start` now make a new version of each such row when they start, if its
@@ -35,15 +61,6 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wins over an overlay's; (3) empty the affected tables' collections and every edge collection that
   starts or ends at them, then reload. Both are keyed differently now, so loading over them leaves
   second documents and stale edges; (4) export the R2RML mapping again.
-- **CSV-direct added edges to documents that do not exist (PRD P1.7).** In a relationship whose foreign
-  key has several columns, a row with a NULL in any of them got an edge to an id such as `parents/x_`,
-  and the script reported success. This happened with arangoimport and with arangox, with or without
-  `--null-value`. `generate-csv-import` and Studio's CSV-direct preview now refuse such a relationship
-  when one of its columns is nullable, and name it; use JSONL mode (`transform-all`, then
-  `generate-import`), which leaves those edges out, as `stream` and change capture do. Load packages use
-  JSONL mode and were not affected. CSV-direct scripts made earlier still add the edges. After such a load,
-  `FOR e IN <edge collection> FILTER DOCUMENT(e._to) == null RETURN e` finds them, along with any other
-  edge whose target is missing.
 
 ## [0.28.1] — 2026-12-29
 
@@ -2752,7 +2769,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
