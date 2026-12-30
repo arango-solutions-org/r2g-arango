@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-29
+
+### Upgrading
+
+- **If you use `--temporal` with `--conflict-policy last_write_wins`, drop that policy.** `cdc-start` and
+  `kafka-start` now refuse the two together. The policy never had an effect there.
+- **If you use `--temporal` on a graph that a bulk load wrote, look for deleted rows.** Earlier releases
+  left them in the graph, and upgrading does not remove them. The entry under *Fixed* says how to find
+  them.
+- **Generate your import scripts again.** The ones you have can report success without loading a table.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Changed
 
 - **`cdc-start` and `kafka-start` refuse `--temporal` with `--conflict-policy last_write_wins` (PRD Phase 5).**
@@ -2683,7 +2695,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
