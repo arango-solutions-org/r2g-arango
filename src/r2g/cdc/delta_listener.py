@@ -85,6 +85,7 @@ from r2g.cdc.polled_capture import (
     FreshnessRecorder,
     StreamWatermark,
     apply_rows_as_inserts,
+    captured_objects,
     collections_replaced_by_resync,
     plan_r2rml,
     sweep_owned,
@@ -302,7 +303,8 @@ class DeltaLakeListener:
     """Keeps an ArangoDB copy current from Delta tables (see module docstring).
 
     ``schema`` and ``mapping`` are the ones the copy was loaded with; one Delta table
-    is read per mapped table present in ``schema``, at ``<root>/<table>``. With
+    is read per mapped table present in ``schema``, less those ``include_tables`` and
+    ``exclude_tables`` leave out, at ``<root>/<table>``. With
     ``r2rml``, the run is checked against it here, before any table is read
     (:func:`~r2g.cdc.polled_capture.plan_r2rml`; a mismatch raises
     :class:`~r2g.mapping_provenance.MappingProvenanceError`).
@@ -323,6 +325,8 @@ class DeltaLakeListener:
         recorder: FreshnessRecorder | None = None,
         clock: Callable[[], datetime] | None = None,
         r2rml: R2RMLReference | None = None,
+        include_tables: Iterable[str] | None = None,
+        exclude_tables: Iterable[str] | None = None,
     ) -> None:
         if handler.temporal:
             raise DeltaCaptureError(
@@ -340,10 +344,10 @@ class DeltaLakeListener:
         self.recover = recover
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
-        self.objects = sorted({
-            cm.source_table for cm in mapping.collections.values()
-            if cm.source_table in schema.tables
-        })
+        #: What this run reads; the tables a filter leaves out are not opened (P6.23).
+        self.objects = captured_objects(
+            schema, mapping, include=include_tables, exclude=exclude_tables,
+        )
         collections_by_object = {
             obj: handler.transformer.collections_for_table(obj) for obj in self.objects
         }
@@ -354,7 +358,7 @@ class DeltaLakeListener:
         self.hashed: frozenset[str] = frozenset()
         if r2rml is not None:
             self.coverage, self.hashed, _ = plan_r2rml(
-                schema, mapping, r2rml, log_prefix=LOG_PREFIX,
+                schema, mapping, r2rml, log_prefix=LOG_PREFIX, objects=self.objects,
             )
         self.recorder = recorder or FreshnessRecorder(
             handler.writer.db, collections_by_object,

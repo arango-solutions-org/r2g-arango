@@ -1382,3 +1382,43 @@ class TestCdcStart:
         assert set(_copy(db, "Customer")) == {"1", "2", "3"}
         assert db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"] > stamp
         assert _state(db, root, "orders")[CURSOR_FIELD] == 0
+
+
+# ── a table filter (P6.23) ──────────────────────────────────────────────────
+
+
+def test_a_table_left_out_is_not_opened_written_or_recorded(root, schema, mapping):
+    shutil.rmtree(os.path.join(root, "orders"))  # opening it would fail
+    db = MemoryDB()
+    lst = _listener(root, schema, mapping, db, include_tables=["customers"])
+    lst.discover()
+    lst.poll_once()
+    assert set(_copy(db, "Customer")) == {"1", "2"}
+    assert set(db.docs) == {"Customer", STREAM_STATE_COLLECTION, FRESHNESS_COLLECTION}
+    assert set(db.docs[FRESHNESS_COLLECTION]) == {"Customer"}
+    assert set(db.docs[STREAM_STATE_COLLECTION]) == {
+        state_key(table_location(resolve_root(root), "customers"))}
+
+
+def test_excluding_a_table_is_the_same_as_including_the_rest(root, schema, mapping):
+    assert _listener(root, schema, mapping, exclude_tables=["orders"]).objects == ["customers"]
+
+
+def test_a_first_sync_grants_the_fingerprint_to_the_chosen_tables_only(
+    root, schema, mapping, tmp_path,
+):
+    from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+    from r2g.r2rml import mapping_to_r2rml
+
+    # The file maps customers only, so a run that also read orders is refused.
+    only = MappingConfig(collections={"customers": mapping.collections["customers"]})
+    path = tmp_path / "m.ttl"
+    path.write_text(mapping_to_r2rml(only, schema), encoding="utf-8")
+    ref = read_r2rml(path)
+    db = MemoryDB()
+    with pytest.raises(MappingProvenanceError, match="orders"):
+        _listener(root, schema, mapping, r2rml=ref)
+    lst = _listener(root, schema, mapping, db, r2rml=ref, include_tables=["customers"])
+    lst.poll_once()
+    assert {k: d["mapping_sha256"] for k, d in db.docs[FRESHNESS_COLLECTION].items()} == {
+        "Customer": ref.sha256}

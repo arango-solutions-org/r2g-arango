@@ -374,6 +374,7 @@ class MySQLSession:
         out_path: Path,
         *,
         header: bool = True,
+        null_value: str | None = None,
     ) -> int:
         """Export *table* as CSV via an unbuffered cursor.
 
@@ -385,7 +386,9 @@ class MySQLSession:
         with self.connection.cursor(pymysql.cursors.SSCursor) as cur:
             cur.execute(f"SELECT * FROM {self._qualified(table)}")  # noqa: S608
             columns = [d[0] for d in (cur.description or [])]
-            return write_rows_csv(out_path, columns, cur, header=header)
+            return write_rows_csv(
+                out_path, columns, cur, header=header, null_value=null_value
+            )
 
 
 __all__ = ["MySQLConnector", "MySQLSession"]

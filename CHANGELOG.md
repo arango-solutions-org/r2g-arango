@@ -22,6 +22,154 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts or ends at them, then reload. Both are keyed differently now, so loading over them leaves
   second documents and stale edges; (4) export the R2RML mapping again.
 
+## [0.28.0] — 2026-12-29
+
+### Upgrading
+
+- **If you use `--temporal` with `--conflict-policy last_write_wins`, drop that policy.** `cdc-start` and
+  `kafka-start` now refuse the two together. The policy never had an effect there.
+- **If you use `--temporal` on a graph that a bulk load wrote, look for deleted rows.** Earlier releases
+  left them in the graph, and upgrading does not remove them. The entry under *Fixed* says how to find
+  them.
+- **Generate your import scripts again.** The ones you have can report success without loading a table.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Changed
+
+- **`cdc-start` and `kafka-start` refuse `--temporal` with `--conflict-policy last_write_wins` (PRD Phase 5).**
+  Temporal mode writes versions in the order changes arrive and does not compare their positions, so the
+  policy had no effect: a change that arrived late became the current version, with no warning. **To
+  upgrade:** if you use both, drop `--conflict-policy last_write_wins`. What r2g writes stays the same.
+
+### Fixed
+
+- **With `--temporal`, a deleted row stayed in the graph if a bulk load had written it (PRD P5.1).** Such a
+  row had no version, so a delete changed nothing. If the row had changed first, its versions expired but
+  the loaded document stayed. A new relationship to such a row led to a document that does not exist. The
+  loaded document now becomes the row's first version, valid from when it was loaded, when a change first
+  writes the row, deletes it or refers to it. Its relationships move to the row's proxies. **To upgrade:**
+  r2g cannot tell which rows were deleted before the upgrade. In each collection, compare the keys of the
+  documents that have no `_proxy` field with the source, and remove the documents whose rows are gone.
+- **A generated import script reported success when a collection could not be created (PRD P1.9).**
+  `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
+  that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,
+  such as `2020_sales`) or the user cannot write to the database. The script now stops and shows
+  ArangoDB's message, and so does loading a package. Scripts for arangox already stopped. **To
+  upgrade:** generate your scripts again, and look for empty or missing collections in what the old ones
+  loaded.
+
+## [0.27.1] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal` with `--smart-field`, repair the graph.** Earlier releases kept deleted rows
+  current and gave every relationship ends that do not exist. The entry under *Fixed* has the steps.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **`--temporal --smart-field` ignored deletes, and its relationships led nowhere (PRD P5.8).** The keys
+  of a row's documents start with its value of that field, and neither a delete nor a foreign key says
+  it. So deleted rows stayed current, every relationship pointed to a document that does not exist, and
+  a row whose value changed was current twice. A value that is not legal in a key, such as one with a
+  space, was refused. r2g now stores each row's own key in its `ProxyIn` document (`_row`) and finds the
+  document by that. When a row's value changes, it keeps its history and relationships. A graph written
+  with this option by an earlier release needs repair. With capture running, write every row again
+  (`UPDATE <table> SET id = id`), referenced tables first. Current versions created before that are left
+  over from the defects above: list them with `FOR d IN <collection> FILTER d.expired >= 9e18 AND
+  d.created < <when you started> RETURN d`, and set their `expired` to the current time.
+- **`--temporal` lost a version whose key another row had (PRD P5.1).** Version 0 of row 1 has the key
+  `1-0`. If a bulk load had written a row whose own key is `1-0`, the version was not written, and
+  nothing was logged. It now takes the next number that is free.
+
+## [0.27.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, expect the first write to each collection to take longer.** r2g builds an
+  index on it and adds version links that earlier releases left out. In a test, adding the links took
+  about 5 seconds for 100,000 versions.
+- **If you use `--temporal`, check for rows that were deleted and came back.** Earlier releases could
+  leave them absent, and upgrading does not bring them back. The entry under *Fixed* has the query that
+  lists them and how to repair them.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Added
+
+- **`cdc-start` reads the tables you choose (PRD P6.23, #214).** `--include-tables` and
+  `--exclude-tables`, as on `r2g stream`, keep a copy that holds only some of the mapped tables current
+  from a Snowflake or Delta Lake source. Until now `cdc-start` read every mapped table and wrote the
+  others into the copy too. A name that is not a mapped table, a filter that leaves no table, and one that
+  leaves out a table writing into a collection the run also writes are refused before anything is written.
+  A PostgreSQL source refuses both options, since reading its slot uses up every table's changes.
+
+### Changed
+
+- **`--temporal` adds an index named `temporal_version` to each document collection (PRD P5.6).** It is
+  built the first time r2g writes to the collection after you upgrade, and that write waits for it; reads
+  and other writes go on. Each UPDATE and DELETE read every current version to find its row's, so they
+  slowed as the table grew. In a test with 100,000 rows an UPDATE took 88 ms, and now takes about 5 ms,
+  the same as with 1,000.
+
+### Fixed
+
+- **`--temporal` left out version links when two tables had a row with the same key (PRD P5.3).** All
+  tables' links share the `hasVersion` collection, and their keys did not name the table. If two tables
+  both had a row 1, the second one's links were dropped and nothing was logged. The version history query
+  then returned nothing for that row, and a traversal could not get from it to its relationships or back.
+  The rows themselves were stored correctly. Existing graphs are repaired: the first time r2g writes to a
+  collection after you upgrade, it adds the links that are missing, with their dates, and logs
+  `temporal_links_added`. That write waits for it, about 5 seconds for 100,000 versions in a test. A
+  collection that r2g does not write to again is not repaired. New links have a different kind of `_key`,
+  so find a link by its `_from` or `_to`.
+- **`--temporal` lost rows that were deleted and came back (PRD P5.1).** When a deleted row was inserted
+  again, or a primary key changed and later changed back, no version was written and nothing was logged.
+  The row stayed absent, whatever changed in it later, until its first version aged out (`--ttl-seconds`,
+  30 days by default). It now gets the next version number. Upgrading does not bring back rows already
+  lost; the next change to each one does. To find them, run
+  `FOR p IN <collection>ProxyIn FILTER LENGTH(FOR d IN <collection> FILTER d._proxy == p._key AND
+  d.expired >= 9e18 LIMIT 1 RETURN 1) == 0 RETURN p._key`, which also lists rows that really are deleted.
+  Then, with capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`).
+
+## [0.26.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, check for incomplete versions.** Earlier releases could drop an unchanged
+  large value from the version an UPDATE wrote. The entry under *Fixed* has the query that finds the
+  affected rows and how to repair them.
+- **Install arangox 0.1.5 before you generate scripts with `--loader arangox` again.** New scripts stop on
+  an older one.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Added
+
+- **CSV-direct loads nullable text columns exactly with arangox.** `dump-tables` and `source dump`
+  take `--null-value TEXT` and write NULL as that text; `generate-csv-import --loader arangox` takes
+  the same option and loads it as `null`. Text such as `true` or `789` then stays text, and NULL stays
+  apart from an empty string. A table that holds the text itself is refused, since that value would
+  load as NULL. `validate-data`, `transform-all`, `transform-nodes` and `transform-edges` take the
+  option to read such a dump. Without it nothing changes.
+
+### Changed
+
+- **Scripts written with `--loader arangox` need arangox 0.1.5 or later** (it was 0.1.4), and stop
+  before touching any data on an older one.
+
+### Fixed
+
+- **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
+  large value (roughly 2 kB and up) out of an UPDATE unless the table has `REPLICA IDENTITY FULL`. Each
+  UPDATE then wrote a version without that field, and nothing was logged. The new version now takes the
+  value from the one before it, also when the primary key changed, or from the document a bulk load
+  wrote. If neither has it, r2g logs `cdc_document_incomplete`. Upgrading does not repair versions
+  already written. To find the rows whose current version lacks a field, here `body`, run
+  `FOR d IN <collection> FILTER d.expired >= 9e18 AND !HAS(d, "body") RETURN d._proxy`. Then, with
+  capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`): each gets a complete new version. Older versions stay
+  incomplete.
+
 ## [0.25.0] — 2026-12-27
 
 ### Upgrading
@@ -2562,7 +2710,11 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
+[0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
+[0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
+[0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0

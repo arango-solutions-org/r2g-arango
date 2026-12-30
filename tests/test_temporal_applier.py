@@ -19,6 +19,11 @@ def writer():
     return w
 
 
+def _never_written(query, bind=None):
+    """What the queries find of a row that has no version, and that no bulk load wrote."""
+    return [{"live": None, "next": 0}] if "LET live" in query else []
+
+
 def _imports_by_collection(writer):
     """Map collection -> list of imported docs across all import_batch calls."""
     out: dict[str, list] = {}
@@ -91,12 +96,19 @@ class TestApplyInsert:
         # two version edges
         edges = imports["hasVersion"]
         assert len(edges) == 2
-        in_edge = next(e for e in edges if e["_key"] == "42-0-in")
-        out_edge = next(e for e in edges if e["_key"] == "42-0-out")
+        in_edge = next(e for e in edges if e["_to"] == "Person/42-0")
+        out_edge = next(e for e in edges if e["_from"] == "Person/42-0")
         assert in_edge["_from"] == "PersonProxyIn/42"
         assert in_edge["_to"] == "Person/42-0"
         assert out_edge["_from"] == "Person/42-0"
         assert out_edge["_to"] == "PersonProxyOut/42"
+
+    def test_two_tables_with_the_same_key_get_their_own_edges(self, writer):
+        """The edge keys left out the table, and an edge whose key is there is not written."""
+        applier = TemporalApplier(writer)
+        applier.apply_insert("Person", {"_key": "42"}, now=1.0)
+        applier.apply_insert("City", {"_key": "42"}, now=1.0)
+        assert len({e["_key"] for e in _imports_by_collection(writer)["hasVersion"]}) == 4
 
     def test_no_key_is_noop(self, writer):
         applier = TemporalApplier(writer)
@@ -122,16 +134,16 @@ class TestSmartField:
         ent = imports["Person"][0]
         assert ent["_key"] == "acme:42-0"
         assert ent["_proxy"] == "acme:42"
-        in_edge = next(e for e in imports["hasVersion"] if e["_key"].endswith("-in"))
+        in_edge = next(e for e in imports["hasVersion"] if e["_to"] == "Person/acme:42-0")
         assert in_edge["_from"] == "PersonProxyIn/acme:42"
 
 
 class TestApplyUpdate:
     def test_expires_current_and_writes_next_version(self, writer):
-        # find_current returns version 0; expiry queries return [].
+        # The row has version 0; expiry queries return [].
         def aql(query, bind=None):
-            if "SORT" in query and "RETURN {" in query:
-                return [{"_key": "42-0", "_version": 0}]
+            if "LET live" in query:
+                return [{"live": {"_key": "42-0", "_version": 0}, "next": 1}]
             return []
 
         writer.execute_aql.side_effect = aql
@@ -156,7 +168,7 @@ class TestApplyUpdate:
         assert binds["ttl"] == 2100.0
 
     def test_update_without_current_inserts_v0(self, writer):
-        writer.execute_aql.return_value = []  # no current version
+        writer.execute_aql.side_effect = _never_written
         applier = TemporalApplier(writer)
         applier.apply_update("Person", {"_key": "7", "name": "x"}, now=5.0)
         imports = _imports_by_collection(writer)
@@ -167,8 +179,8 @@ class TestApplyUpdate:
 class TestApplyDelete:
     def test_soft_delete_expires_current_only(self, writer):
         def aql(query, bind=None):
-            if "SORT" in query and "RETURN {" in query:
-                return [{"_key": "42-2", "_version": 2}]
+            if "LET live" in query:
+                return [{"live": {"_key": "42-2", "_version": 2}, "next": 3}]
             return []
 
         writer.execute_aql.side_effect = aql
@@ -189,7 +201,7 @@ class TestApplyDelete:
         assert entity_update["ttl"] == 3010.0
 
     def test_delete_no_current_is_noop(self, writer):
-        writer.execute_aql.return_value = []
+        writer.execute_aql.side_effect = _never_written
         applier = TemporalApplier(writer)
         applier.apply_delete("Person", "999", now=1.0)
         # only the find query ran; no UPDATE

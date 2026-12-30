@@ -80,6 +80,27 @@ def _not_system_database(value: str) -> str:
         raise typer.BadParameter(str(err)) from err
 
 
+def _null_marker(value: Optional[str]) -> Optional[str]:
+    """Every ``--null-value`` option's check."""
+    from r2g.connectors.base import check_null_marker
+
+    try:
+        return None if value is None else check_null_marker(value)
+    except ValueError as err:
+        raise typer.BadParameter(str(err)) from err
+
+
+_WRITE_NULL_AS: Any = typer.Option(
+    None, "--null-value", callback=_null_marker, metavar="TEXT",
+    help="Write NULL as this text, such as __NULL__, instead of an empty field. Whatever reads "
+    "the files needs the same value; arangoimport cannot. A table holding the text is refused.",
+)
+_READ_NULL_AS: Any = typer.Option(
+    None, "--null-value", callback=_null_marker, metavar="TEXT",
+    help="The --null-value the CSV files were dumped with, if any",
+)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         from r2g import __version__
@@ -134,6 +155,7 @@ def validate_data_cmd(
     dumps_dir: str = typer.Option(..., "--data-dir", help="Directory containing CSV dump files"),
     file_pattern: str = typer.Option("*.csv", "--file-pattern", help="Glob pattern for dump files"),
     max_issues: int = typer.Option(100, "--max-issues", help="Max issues to report per FK relationship"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Validate referential integrity of dump data before import.
 
@@ -147,7 +169,7 @@ def validate_data_cmd(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
-        report = validate_data(schema, mapping, dumps_dir, file_pattern, max_issues)
+        report = validate_data(schema, mapping, dumps_dir, file_pattern, max_issues, null_value)
 
         console.print(
             f"[dim]Scanned {report.rows_scanned:,} rows across "
@@ -291,6 +313,7 @@ def transform_edges(
     dump_file: str = typer.Option(..., "--input", "-i", help="Input dump file"),
     output_file: str = typer.Option(..., "--output", "-o", help="Output JSONL file (base name if multiple edges)"),
     limit: Optional[int] = typer.Option(None, help="Max rows to process"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform a table dump into ArangoDB edge documents (JSONL)."""
     try:
@@ -308,7 +331,7 @@ def transform_edges(
             )
 
         soft_deletes = SoftDeletes(mapping)
-        reader = DumpReader(dump_file, table=table_def)
+        reader = DumpReader(dump_file, table=table_def, null_marker=null_value)
         out_path = Path(output_file)
         transformers = [
             (
@@ -383,6 +406,7 @@ def transform_all(
     input_dir: str = typer.Option(..., "--input-dir", help="Directory of dump files (one per table)"),
     output_dir: str = typer.Option("./output", "--output-dir", help="Output directory for JSONL files"),
     file_pattern: str = typer.Option("*.csv", "--file-pattern", help="Glob pattern for input files"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform an entire dataset: node JSONL per table, then edge JSONL per edge definition."""
     summary: list[tuple[str, str, int]] = []
@@ -468,7 +492,7 @@ def transform_all(
                     key_separator=mapping.key_separator,
                     type_overrides=mapping.type_overrides,
                 )
-                reader = DumpReader(str(dump_path), table=table_def)
+                reader = DumpReader(str(dump_path), table=table_def, null_marker=null_value)
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
@@ -496,7 +520,7 @@ def transform_all(
                     from_name=edge_end_collection(mapping, edge, "from"),
                     to_name=edge_end_collection(mapping, edge, "to"),
                 )
-                reader = DumpReader(str(dump_path), table=table_def)
+                reader = DumpReader(str(dump_path), table=table_def, null_marker=null_value)
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
@@ -569,7 +593,7 @@ def generate_import(
         "arangoimport",
         "--loader",
         help="Tool the script calls: arangoimport (default) or arangox "
-        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.4 or later)",
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.5 or later)",
     ),
 ) -> None:
     """Generate an arangoimport shell script (and optional arangosh graph creation script)."""
@@ -635,7 +659,12 @@ def generate_csv_import(
         "arangoimport",
         "--loader",
         help="Tool the script calls: arangoimport (default) or arangox "
-        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.4 or later)",
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.5 or later)",
+    ),
+    null_value: Optional[str] = typer.Option(
+        None, "--null-value", callback=_null_marker, metavar="TEXT",
+        help="The --null-value the CSV files were dumped with. Loads nullable text columns "
+        "exactly; needs --loader arangox",
     ),
 ) -> None:
     """Generate an arangoimport script that imports PG CSV dumps directly.
@@ -659,6 +688,7 @@ def generate_csv_import(
             data_dir,
             on_duplicate,
             loader=loader,
+            null_value=null_value,
         )
         gen.generate_csv_script(output, overwrite_on_initial=True, graph_name=graph_name)
         console.print(f"[green]Wrote CSV import script:[/green] [bold]{output}[/bold]")
@@ -1128,6 +1158,7 @@ def transform_nodes(
         None, "--config", "-c", help="Mapping config YAML (enables type coercion)"
     ),
     limit: Optional[int] = typer.Option(None, help="Max rows to process"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform a table dump into ArangoDB node documents (JSONL)."""
     try:
@@ -1167,7 +1198,7 @@ def transform_nodes(
             key_separator=key_sep,
             type_overrides=type_ovr,
         )
-        reader = DumpReader(dump_file, table=table_def)
+        reader = DumpReader(dump_file, table=table_def, null_marker=null_value)
 
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
@@ -1914,6 +1945,7 @@ def dump_tables(
     output_dir: str = typer.Option("./dumps", "--output-dir", "-o", help="Directory to write CSV files"),
     schema_filter: Optional[str] = typer.Option("public", "--schema", help="PostgreSQL schema to dump"),
     tables: Optional[str] = typer.Option(None, "--tables", "-t", help="Comma-separated list of tables (default: all)"),
+    null_value: Optional[str] = _WRITE_NULL_AS,
 ) -> None:
     """Connect to PostgreSQL and dump each table to a CSV file.
 
@@ -1921,10 +1953,9 @@ def dump_tables(
     (or a subset if --tables is specified). Output files are named <table>.csv.
     """
     import psycopg
-    from psycopg import sql as pg_sql
 
-    from r2g.connectors.base import create_source_connector, table_output_file
-    from r2g.connectors.postgres import pg_connect
+    from r2g.connectors.base import create_source_connector, refuse_marker_in_copy, table_output_file
+    from r2g.connectors.postgres import copy_csv_sql, pg_connect
     from r2g.env_refs import expand_env_vars
 
     out = Path(output_dir)
@@ -1963,13 +1994,13 @@ def dump_tables(
         with conn:
             for tbl in table_names:
                 csv_path = table_output_file(out, tbl)
-                copy_sql = pg_sql.SQL("COPY {} TO STDOUT WITH CSV HEADER").format(
-                    pg_sql.Identifier(pg_schema_name, tbl)
-                )
+                copy_sql = copy_csv_sql(pg_schema_name, tbl, null_value=null_value)
                 with csv_path.open("wb") as f:
                     with conn.cursor().copy(copy_sql) as copy:
                         for chunk in copy:
                             f.write(chunk)
+                if null_value is not None:
+                    refuse_marker_in_copy(csv_path, null_value)
                 row_count = sum(1 for _ in csv_path.open("r")) - 1
                 console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({row_count} rows)")
 
@@ -2233,9 +2264,11 @@ def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
     poll_interval, batch_size, once, recover_streams=True, r2rml=None, changes=(),
+    include_tables=None, exclude_tables=None,
 ) -> None:
     """Drive the Snowflake stream listener for ``cdc-start --source``; the objects in
-    *changes* are read with a ``CHANGES`` query instead of a stream."""
+    *changes* are read with a ``CHANGES`` query instead of a stream, and the tables the
+    filters leave out are not read at all."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
 
     listener = SnowflakeStreamListener(
@@ -2244,6 +2277,7 @@ def _run_snowflake_cdc(
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
         r2rml=r2rml, changes_objects=changes,
+        include_tables=include_tables, exclude_tables=exclude_tables,
     )
     _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
@@ -2270,6 +2304,7 @@ def _run_snowflake_cdc(
 def _run_delta_cdc(
     root, handler, schema, mapping, *,
     poll_interval, batch_size, once, recover=True, r2rml=None,
+    include_tables=None, exclude_tables=None,
 ) -> None:
     """Drive the Delta Lake listener for ``cdc-start --source`` (PRD P6.19).
 
@@ -2284,6 +2319,7 @@ def _run_delta_cdc(
         root, handler, schema, mapping,
         poll_interval=poll_interval, batch_size=batch_size,
         recover=recover, r2rml=r2rml,
+        include_tables=include_tables, exclude_tables=exclude_tables,
     )
     try:
         # Discovery reads no rows and writes nothing, so a run it refuses leaves every
@@ -2313,7 +2349,44 @@ def _run_delta_cdc(
             )
 
 
+def _table_filter(option: str, value: str | None) -> set[str] | None:
+    """The table names of a comma-separated ``cdc-start`` filter; None when not given.
+
+    A filter that names no table (``--include-tables "$TABLES"`` with TABLES unset) is
+    refused: read as "every table", it would capture what it was meant to leave out.
+    """
+    if value is None:
+        return None
+    names = {name for part in value.split(",") if (name := part.strip())}
+    if not names:
+        console.print(f"[red]{option} names no table.[/red] Leave it out to read them all.")
+        raise typer.Exit(code=1)
+    return names
+
+
 #: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
+def _conflict_policy(value: str, *, temporal: bool) -> Any:
+    """The policy ``--conflict-policy`` names, if ``--temporal`` can apply it."""
+    from r2g.cdc.conflict import ConflictPolicy
+
+    try:
+        policy = ConflictPolicy(value)
+    except ValueError:
+        console.print(
+            f"[red]Invalid conflict policy:[/red] '{value}'. "
+            "Choose from: source_wins, last_write_wins, log_and_skip, fail"
+        )
+        raise typer.Exit(code=1)
+    if temporal and policy == ConflictPolicy.LAST_WRITE_WINS:
+        console.print(
+            "[red]--conflict-policy last_write_wins cannot be used with --temporal:[/red] "
+            "temporal mode writes versions in the order changes arrive and does not compare "
+            "their positions. Use source_wins (the default)."
+        )
+        raise typer.Exit(code=1)
+    return policy
+
+
 _NOT_FOR_DELTA = frozenset({
     "namespace", "stream_schema", "stream_prefix", "create_streams",
     "slot_name", "plugin", "create_slot", "changes",
@@ -2384,7 +2457,7 @@ def cdc_start(
     ),
     smart_field: str = typer.Option(
         "", "--smart-field",
-        help="Shard-key attribute for SmartGraph key prefixes (temporal mode, P5.8)",
+        help="Column, such as a tenant, whose value starts every key (temporal mode, P5.8)",
     ),
     govern: bool = typer.Option(
         False, "--govern/--no-govern",
@@ -2419,6 +2492,16 @@ def cdc_start(
         help="Snowflake: read this mapped object with a CHANGES query from a stored "
         "high-water mark instead of a stream, for a role that may not create streams; "
         "its change tracking must be on. Repeat for each object",
+    ),
+    include_tables: Optional[str] = typer.Option(
+        None, "--include-tables",
+        help="Snowflake and Delta Lake: comma-separated list of tables to read changes from "
+        "(default: every mapped table), for a copy that `r2g stream --include-tables` "
+        "loaded. Refused when a table left out also writes a collection this run writes",
+    ),
+    exclude_tables: Optional[str] = typer.Option(
+        None, "--exclude-tables",
+        help="Snowflake and Delta Lake: comma-separated list of tables to leave out",
     ),
     recover_streams: bool = typer.Option(
         True, "--recover-streams/--no-recover-streams",
@@ -2468,7 +2551,7 @@ def cdc_start(
 
     Conflict policies:
       source_wins     - PG is truth; upsert on duplicate, insert on missing (default)
-      last_write_wins - compare LSN; reject stale writes
+      last_write_wins - compare LSN; reject stale writes (not with --temporal)
       log_and_skip    - log conflicts, skip writes
       fail            - raise on any conflict
 
@@ -2485,14 +2568,7 @@ def cdc_start(
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
 
-    try:
-        policy = ConflictPolicy(conflict_policy)
-    except ValueError:
-        console.print(
-            f"[red]Invalid conflict policy:[/red] '{conflict_policy}'. "
-            f"Choose from: source_wins, last_write_wins, log_and_skip, fail"
-        )
-        raise typer.Exit(code=1)
+    policy = _conflict_policy(conflict_policy, temporal=temporal)
 
     if source_name and pg_conn and (
         # By name: Typer may bundle its own click, whose enum is a different class.
@@ -2541,6 +2617,15 @@ def cdc_start(
         console.print(
             "[red]--changes reads a Snowflake object with a CHANGES query;[/red] a "
             "PostgreSQL source is read through its replication slot."
+        )
+        raise typer.Exit(code=1)
+    included = _table_filter("--include-tables", include_tables)
+    excluded = _table_filter("--exclude-tables", exclude_tables)
+    if not polled and (included is not None or excluded is not None):
+        console.print(
+            "[red]--include-tables and --exclude-tables need a Snowflake or Delta Lake "
+            "--source:[/red] a PostgreSQL replication slot carries every table's changes "
+            "and reading it uses them up, so the changes of a table left out would be lost."
         )
         raise typer.Exit(code=1)
     if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
@@ -2595,8 +2680,14 @@ def cdc_start(
             threshold=sensitivity_threshold,
         )
 
+        # These checks are pure, so a refusal leaves ArangoDB untouched; the listener
+        # runs them again.
+        objects = None
+        if polled:
+            from r2g.cdc.polled_capture import captured_objects
+
+            objects = captured_objects(schema, mapping, include=included, exclude=excluded)
         if r2rml_ref is not None:
-            # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
             from r2g.cdc.delta_listener import LOG_PREFIX as DELTA_LOG_PREFIX
             from r2g.cdc.polled_capture import plan_r2rml
             from r2g.cdc.snowflake_streams import LOG_PREFIX as SNOWFLAKE_LOG_PREFIX
@@ -2604,6 +2695,7 @@ def cdc_start(
             plan_r2rml(
                 schema, mapping, r2rml_ref,
                 log_prefix=DELTA_LOG_PREFIX if is_delta else SNOWFLAKE_LOG_PREFIX,
+                objects=objects,
             )
 
         if not polled:
@@ -2652,6 +2744,7 @@ def cdc_start(
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
                 r2rml=r2rml_ref, changes=changes,
+                include_tables=included, exclude_tables=excluded,
             )
             _print_cdc_session(handler, policy)
             writer.close()
@@ -2661,6 +2754,7 @@ def cdc_start(
                 source_conn, handler, schema, mapping,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
                 recover=recover_streams, r2rml=r2rml_ref,
+                include_tables=included, exclude_tables=excluded,
             )
             _print_cdc_session(handler, policy)
             writer.close()
@@ -2778,7 +2872,7 @@ def kafka_start(
     ),
     smart_field: str = typer.Option(
         "", "--smart-field",
-        help="Shard-key attribute for SmartGraph key prefixes (temporal mode, P5.8)",
+        help="Column, such as a tenant, whose value starts every key (temporal mode, P5.8)",
     ),
     govern: bool = typer.Option(
         False, "--govern/--no-govern",
@@ -2806,19 +2900,11 @@ def kafka_start(
 
     Press Ctrl+C to stop gracefully.
     """
-    from r2g.cdc.conflict import ConflictPolicy
     from r2g.cdc.handler import CDCHandler
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
 
-    try:
-        policy = ConflictPolicy(conflict_policy)
-    except ValueError:
-        console.print(
-            f"[red]Invalid conflict policy:[/red] '{conflict_policy}'. "
-            "Choose from: source_wins, last_write_wins, log_and_skip, fail"
-        )
-        raise typer.Exit(code=1)
+    policy = _conflict_policy(conflict_policy, temporal=temporal)
 
     temporal_config = (
         TemporalConfig(ttl_retain_seconds=ttl_seconds, smart_field=smart_field or None)
@@ -3477,6 +3563,7 @@ def source_dump(
         "-t",
         help="Comma-separated list of tables (default: latest snapshot's tables)",
     ),
+    null_value: Optional[str] = _WRITE_NULL_AS,
 ) -> None:
     """Dump every table in a cataloged source to CSV files.
 
@@ -3534,6 +3621,8 @@ def source_dump(
         f"{source.source_type} source '{name}' → {output_dir}/[/green]"
     )
 
+    # Passed only when asked for: the shared session protocol does not name it.
+    marked: dict[str, Any] = {} if null_value is None else {"null_value": null_value}
     session = connector.open_session()
     failed: list[str] = []
     try:
@@ -3541,7 +3630,7 @@ def source_dump(
         for tbl in table_names:
             try:
                 csv_path = table_output_file(out, tbl)
-                rows = session.dump_table_to_csv(tbl, csv_path)
+                rows = session.dump_table_to_csv(tbl, csv_path, **marked)
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
                 console.print(f"  [red]{tbl}[/red] → failed: {err}")

@@ -80,20 +80,69 @@ def test_every_marker_the_code_cites_is_defined() -> None:
     assert not missing
 
 
-def test_every_citation_names_lines_that_exist() -> None:
-    """Whether the line still holds what the row says is /prd-sync's check."""
-    lengths: dict[str, int | None] = {}
-    wrong = []
-    for number, line in enumerate(LINES, 1):
-        for name, start, end in re.findall(r"`([\w./-]+\.\w+):(\d+)(?:-(\d+))?`", line):
-            if "/" not in name:
+#: A file, or a line of one with the text that line holds: ``src/a.py:12` (`name`)``.
+#: ``:12`` alone is a line of the file named last in the same row.
+REFERENCE = re.compile(
+    r"`(?P<file>[\w./-]+\.(?:\w+(?=:\d)|py|js|html|json|md|sh|toml|ya?ml))?"
+    r"(?::(?P<start>\d+)(?:-(?P<end>\d+))?)?`"
+    r"(?: \(`(?P<symbol>[^`]+)`)?"
+)
+
+
+def _stale(lines: list[str], root: Path) -> tuple[int, list[str]]:
+    """How many references ``lines`` hold, and what is wrong with each that is wrong."""
+    files: dict[str, list[str]] = {}
+    checked, wrong = 0, []
+    for number, line in enumerate(lines, 1):
+        named = ""
+        for ref in REFERENCE.finditer(line):
+            named = ref["file"] or named
+            if ref["start"] is None:
                 continue
-            path = ROOT / name
-            if name not in lengths:
-                lengths[name] = (
-                    len(path.read_text(encoding="utf-8").splitlines()) if path.is_file() else None
-                )
-            length = lengths[name]
-            if length is None or int(end or start) > length:
-                wrong.append(f"line {number}: {name}:{end or start}")
-    assert not wrong, "\n".join(wrong)
+            checked += 1
+            start, end, symbol = int(ref["start"]), int(ref["end"] or ref["start"]), ref["symbol"]
+            where = f"line {number}: {named or '(no file named before it)'}:{start}"
+            if named not in files:
+                path = root / named
+                files[named] = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+            text = files[named]
+            if not 1 <= start <= end <= len(text):
+                wrong.append(f"{where} does not exist")
+            elif symbol is None:
+                wrong.append(f"{where} does not say what is there; write `{named}:{start}` (`name`)")
+            elif not any(symbol in held for held in text[start - 1 : end]):
+                now = [n for n, held in enumerate(text, 1) if symbol in held]
+                nearest = sorted(now, key=lambda n: abs(n - start))[:3]
+                wrong.append(f"{where} does not hold `{symbol}`; the nearest lines that do: {nearest}")
+    return checked, wrong
+
+
+def test_every_reference_points_at_what_it_names() -> None:
+    """Code that moves takes the PRD's line numbers with it, in the same change.
+
+    Release 0.26.0 left 48 references behind, and the next change to the same files
+    moved some of them again, still wrong. A reference can pass by chance, where its
+    line holds the same text for another reason, so work out the new numbers from what
+    moved rather than from the lines listed here.
+    """
+    checked, wrong = _stale(LINES, ROOT)
+    assert checked > 600, f"only {checked} references found: has their form changed?"
+    assert not wrong, "docs/PRD.md:\n" + "\n".join(wrong)
+
+
+def test_the_reference_check_finds_each_kind_of_mistake(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("one\ntwo\nthree\n")
+    good = "| `a.py:2` (`two`), `:1-3` (`three`), see `a.py` | `a.py:3` (`three`) |"
+    assert _stale([good], tmp_path) == (3, [])
+    for row, message in [
+        ("`a.py:1` (`two`)", "does not hold `two`; the nearest lines that do: [2]"),
+        ("`a.py:2` (`two`), `:1` (`three`)", "a.py:1 does not hold `three`"),
+        ("`a.py:2`", "does not say what is there"),
+        ("`a.py:4` (`two`)", "a.py:4 does not exist"),
+        ("`a.py:3-2` (`two`)", "a.py:3 does not exist"),
+        ("`gone.py:1` (`one`)", "gone.py:1 does not exist"),
+        ("`gone.cfg:1` (`one`)", "gone.cfg:1 does not exist"),
+        ("`:1` (`one`)", "(no file named before it):1 does not exist"),
+    ]:
+        _, wrong = _stale([row], tmp_path)
+        assert len(wrong) == 1 and message in wrong[0], (row, wrong)

@@ -534,6 +534,81 @@ class TestCdcStartFromCatalogSource:
         assert "--changes reads a Snowflake object with a CHANGES query" in plain_output(result)
         writer_cls.assert_not_called()
 
+    @pytest.mark.parametrize(("source", "runner_name"), [
+        ("sf", "_run_snowflake_cdc"), ("dl", "_run_delta_cdc"),
+    ])
+    def test_table_filters_reach_the_listener(
+        self, schema_file, config_file, catalog, source, runner_name,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch(f"r2g.main.{runner_name}") as run:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", source, schema_file, config_file, "--once",
+                "--include-tables", "users, orders,", "--exclude-tables", "orders",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        assert run.call_args.kwargs["include_tables"] == {"users", "orders"}
+        assert run.call_args.kwargs["exclude_tables"] == {"orders"}
+
+    @pytest.mark.parametrize(("args", "said"), [
+        (["--include-tables", "user"], "--include-tables names 'user', which is not mapped"),
+        (["--exclude-tables", " , "], "--exclude-tables names no table"),
+        (["--include-tables", ""], "--include-tables names no table"),
+        (["--include-tables", "users", "--exclude-tables", "users"], "leave no table"),
+    ])
+    def test_a_table_filter_is_refused_before_arangodb_is_touched(
+        self, schema_file, config_file, catalog, args, said,
+    ):
+        # log: a structlog proxy first used inside CliRunner keeps its closed stream.
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.main.log"), patch("r2g.main._run_snowflake_cdc") as run_sf:
+            result = runner.invoke(app, ["cdc-start", "--source", "sf", schema_file, config_file, *args])
+        assert result.exit_code == 1
+        assert said in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+        run_sf.assert_not_called()
+
+    @pytest.mark.parametrize(("tables", "exit_code"), [([], 1), (["--include-tables", "users"], 0)])
+    def test_an_r2rml_need_only_cover_the_chosen_tables(
+        self, schema_file, config_file, catalog, tmp_path, tables, exit_code,
+    ):
+        from r2g.config import ConfigManager
+        from r2g.r2rml import mapping_to_r2rml
+
+        config = ConfigManager.load_config(config_file)
+        users = config.model_copy(update={
+            "collections": {k: c for k, c in config.collections.items() if c.source_table == "users"},
+            "edges": [],
+        })
+        path = tmp_path / "users.ttl"
+        path.write_text(mapping_to_r2rml(users, Schema.load_from_file(schema_file)), encoding="utf-8")
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.cdc.polled_capture.logger"), patch("r2g.main.log"), \
+             patch("r2g.main._run_snowflake_cdc") as run:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--r2rml", str(path), *tables,
+            ])
+        assert result.exit_code == exit_code, plain_output(result)
+        assert run.called == (exit_code == 0)
+
+    @pytest.mark.parametrize("option", ["--include-tables", "--exclude-tables"])
+    @pytest.mark.parametrize("conn", [
+        ["--pg-conn", "postgresql://u:p@h/db"], ["--source", "pg"],
+    ])
+    def test_a_table_filter_is_refused_with_postgresql(
+        self, schema_file, config_file, catalog, conn, option,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["cdc-start", *conn, schema_file, config_file, option, "users"])
+        assert result.exit_code == 1
+        assert "would be lost" in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+
     def test_snowflake_recovery_can_be_turned_off(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
@@ -691,7 +766,8 @@ class TestCdcStartFromCatalogSource:
         assert args[0] == "s3://bucket/lake"
         assert args[1] is handler_cls.return_value
         assert kwargs == {"poll_interval": 60.0, "batch_size": 250, "once": True,
-                          "recover": True, "r2rml": None}
+                          "recover": True, "r2rml": None,
+                          "include_tables": None, "exclude_tables": None}
         writer_cls.return_value.close.assert_called_once()
 
     def test_delta_skips_the_postgresql_replica_identity_check(
@@ -823,7 +899,8 @@ class TestCdcStartFromCatalogSource:
             )
         args, kwargs = listener_cls.call_args
         assert args[0] == "/lake" and args[1] is handler
-        assert kwargs == {"poll_interval": 60.0, "batch_size": 100, "recover": False, "r2rml": ref}
+        assert kwargs == {"poll_interval": 60.0, "batch_size": 100, "recover": False, "r2rml": ref,
+                          "include_tables": None, "exclude_tables": None}
         # Discovery reads no rows, so a run it refuses leaves the fingerprints alone.
         assert order == ["discover", "settle", "run once=True"]
 
@@ -1059,6 +1136,43 @@ class TestUncheckedWritersClearFingerprints:
         assert "No topics specified" in plain_output(result)
         assert "Kafka consumer failed" not in plain_output(result)
         clear.assert_not_called()
+
+
+class TestLastWriteWinsWithTemporal:
+    """Temporal mode compares no positions, so the policy did nothing there, silently."""
+
+    COMMANDS = [
+        ["cdc-start", "--pg-conn", "postgresql://u:p@h/db"],
+        ["kafka-start", "--topics", "cdc.users"],
+    ]
+
+    def _run(self, command, schema_file, config_file, *options):
+        # log: a structlog proxy first used inside CliRunner keeps its closed stream.
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.cdc.pg_listener.PGReplicationListener"), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), patch("r2g.main.log"):
+            result = runner.invoke(app, [*command, schema_file, config_file, *options])
+        return result, writer_cls, handler_cls
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: c[0])
+    def test_it_is_refused_before_arangodb_is_touched(self, schema_file, config_file, command):
+        result, writer_cls, _ = self._run(
+            command, schema_file, config_file, "--temporal", "--conflict-policy", "last_write_wins")
+        assert result.exit_code == 1
+        assert "last_write_wins cannot be used with --temporal" in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: c[0])
+    @pytest.mark.parametrize("options", [
+        ["--conflict-policy", "last_write_wins"],
+        ["--temporal"],
+        ["--temporal", "--conflict-policy", "fail"],
+    ], ids=" ".join)
+    def test_either_alone_is_accepted(self, schema_file, config_file, command, options):
+        result, _, handler_cls = self._run(command, schema_file, config_file, *options)
+        assert "cannot be used with --temporal" not in plain_output(result)
+        handler_cls.assert_called_once()
 
 
 class TestKafkaStart:

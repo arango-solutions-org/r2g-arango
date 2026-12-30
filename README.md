@@ -192,7 +192,7 @@ reports that export as malformed instead of merging the tables.
 - **Polars-powered file processing** -- CSV/TSV/GZ dump files processed via Polars for high throughput
 - **`arangoimport` script generation** -- produces executable bash scripts that load documents first, then edges, with configurable connection parameters
 - **Studio batch-script viewer** -- previews the current draft mapping as a secret-safe JSONL or CSV-direct `arangoimport` bundle, or as one focused vertex/edge command, with copy and client-side download; this is an alternative artifact, while Studio **Load** continues to stream directly over HTTP
-- **Opt-in arangox loader** -- `--loader arangox` on `generate-import` and `generate-csv-import` (and `loader` in Studio's preview) writes the same scripts for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs) v0.1.4 instead of `arangoimport`, with no ArangoDB client tools needed
+- **Opt-in arangox loader** -- `--loader arangox` on `generate-import` and `generate-csv-import` (and `loader` in Studio's preview) writes the same scripts for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs) v0.1.5 instead of `arangoimport`, with no ArangoDB client tools needed. With `--null-value` on the dump and the script, nullable text columns load exactly
 - **Named graph creation** -- generates arangosh JavaScript to create ArangoDB named graph definitions from edge mappings
 - **Structured logging** -- human-readable dev output or JSON for production via structlog
 - **CSV-direct import** -- generate `arangoimport --type csv` scripts that import PG CSV dumps directly with `--translate` for key remapping, `--datatype` for type coercion, and collection prefixes for edge `_from`/`_to` construction; no intermediate JSONL needed
@@ -202,7 +202,7 @@ reports that export as malformed instead of merging the tables.
 - **Progress bars and throughput** -- Rich progress bars during streaming with real-time row counts; elapsed time and rows/second throughput displayed on completion
 - **Retry with backoff** -- transient ArangoDB write failures (connection errors, server overload) are retried with exponential backoff
 - **Collection management** -- `--drop-collections` flag drops each target collection once, just before the first table that writes it is imported, for idempotent re-runs; a collection that tables outside the run also write is kept and its rows replaced
-- **Table filtering** -- `--include-tables` and `--exclude-tables` on the `stream` command for selective import of large schemas
+- **Table filtering** -- `--include-tables` and `--exclude-tables` on `stream` for selective import of large schemas, and on `cdc-start` (Snowflake and Delta Lake) to keep such a copy current
 - **Import error reporting** -- document-level errors from ArangoDB bulk imports are captured, logged, and displayed in the summary table instead of silently dropped
 - **Comprehensive type mapping** -- 50+ PostgreSQL types explicitly mapped to JSON types: integer variants, float variants, boolean, JSON/JSONB, UUID, timestamps, intervals, network types, geometric types, and text search types
 - **Schema diff** -- `diff-schema` command compares two schema snapshots and reports added/removed tables, column type changes, nullable changes, primary key changes, and foreign key changes; supports `--json` output for scripting
@@ -525,16 +525,16 @@ not on crates.io yet; build the release r2g's scripts are written against (they 
 without touching any data, on an older one):
 
 ```bash
-git clone --branch v0.1.4 https://github.com/arango-solutions-org/arangodb-data-tools-rs
+git clone --branch v0.1.5 https://github.com/arango-solutions-org/arangodb-data-tools-rs
 cd arangodb-data-tools-rs && cargo build --release -p arangodb-tools-cli
 # then put target/release/arangox on your PATH
 ```
 
 What differs from an `arangoimport` script:
 
-- **It needs arangox 0.1.4 or later**, and checks before it does anything. Like the
-  `arangoimport` script, it replaces what the target collections hold, and earlier
-  releases lose documents doing that while reporting success.
+- **It needs arangox 0.1.5 or later**, and checks before it does anything. Like the
+  `arangoimport` script, it replaces what the target collections hold, and releases
+  before 0.1.4 lose documents doing that while reporting success.
 - **A table with nothing to load stops the script if its collection still holds
   documents.** arangox empties a collection just before its first batch, so with no rows
   (or, for an edge, no foreign key set) the earlier load's documents would stay. Empty
@@ -549,6 +549,34 @@ What differs from an `arangoimport` script:
   the `arangoimport` script does.
 - **A row with the wrong number of fields fails the load**, rather than loading with
   attributes missing.
+
+#### Loading nullable text columns exactly
+
+A CSV dump normally writes NULL as an empty field. In a nullable text column no setting
+then loads everything as it is: `true` becomes a boolean and `789` a number, or every
+NULL becomes an empty string. `generate-csv-import` warns about those columns.
+
+To load them exactly with arangox, have the dump write NULL as text that is not in your
+data, and give the script the same text:
+
+```bash
+r2g dump-tables --conn "postgresql://user:pass@localhost/mydb" --output-dir ./dumps \
+  --null-value __NULL__
+r2g generate-csv-import --schema schema.json --config mapping.yaml --data-dir ./dumps \
+  --output import_csv.sh --database mydb --loader arangox --null-value __NULL__
+```
+
+- **Use the same text in both commands.** r2g cannot tell when they differ. A script
+  that names a marker the dump lacks loads each NULL in a text column as an empty string;
+  a dump whose marker the script does not name loads the marker as text.
+- **A table that holds the text itself is refused**, and no file is written for it. Pick
+  another marker and dump again.
+- `r2g source dump` takes the option too. `validate-data`, `transform-all`,
+  `transform-nodes` and `transform-edges` need it to read such a dump. `arangoimport` has
+  no equivalent, so `generate-csv-import` refuses the option without `--loader arangox`.
+- **Empty strings stay empty strings.** `stream`, change capture and the JSONL path store
+  blank text in a nullable column as `null`, so a table loaded this way and then kept
+  current by change capture can hold both.
 
 The Studio exposes the same renderer under **Actions → View arangoimport script
 bundle** and on target collection/edge context menus. The preview defaults to
@@ -694,7 +722,7 @@ r2g stream --dry-run \
 | `cdc-setup` | Create a PostgreSQL logical replication slot for CDC (`--slot`, `--plugin test_decoding\|wal2json`) |
 | `cdc-teardown` | Drop a logical replication slot |
 | `cdc-status` | Show replication slot metadata (active, LSN positions) |
-| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
+| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml`, `--include-tables` and `--exclude-tables` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
 | `kafka-start` | Start Kafka CDC consumer: consumes Debezium or flat JSON messages from Kafka topics, transforms via mapping config, applies deltas to ArangoDB (`--brokers`, `--topics`, `--group-id`, `--format`, `--offset-reset`, `--conflict-policy`, `--temporal`, `--govern`) |
 | `stream` | Stream data directly from a source to ArangoDB via HTTP API (no intermediate files): `--source` for a catalog source, or `--pg-conn`; supports `--dry-run`, `--pg-schema`, `--drop-collections`, `--workers`, `--include-tables`, `--exclude-tables`, `--skip-existing`, `--on-duplicate`, `--since`, and `--since-column` |
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
@@ -938,12 +966,13 @@ A conflict summary table is printed at the end of each CDC session showing count
 
 Limits of `last_write_wins`:
 
+- It is refused with `--temporal`, which writes versions in the order changes arrive and does not compare their positions.
 - A deleted document leaves no position behind, so an INSERT or UPDATE that arrives late creates it again. A late change to a row whose document is still there does not bring back an edge that a newer change removed.
 - A document that a bulk load wrote has no position, so it accepts the next change.
 - A change without a position (a Kafka message with no `lsn`) is applied, and r2g logs `cdc_change_without_position` once.
 - Positions compare only within one PostgreSQL cluster. After you move the source to a new cluster, reload the tables: its positions can start lower, and its changes would be skipped as old.
 
-An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept.
+An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept. There, the document that a bulk load wrote for a row becomes the row's first version when a change first writes it, deletes it or refers to it. Until then, point-in-time queries do not return it.
 
 Set `REPLICA IDENTITY FULL` on source tables, so that PostgreSQL sends the old row with each UPDATE and DELETE:
 
@@ -959,7 +988,7 @@ Without it, PostgreSQL sends at most the old primary key, and r2g does not know 
 
 Identical rows of a table without a primary key share one document, so an UPDATE or DELETE of one of them removes it for all.
 
-Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result.
+Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result. In temporal mode each new version takes the value from the version before it. If that does not have it, r2g logs `cdc_document_incomplete`; an UPDATE of that row after you set `REPLICA IDENTITY FULL` supplies it.
 
 ### Snowflake CDC (streams)
 
@@ -977,6 +1006,9 @@ r2g cdc-start --source crm schema.json mapping.yaml --database crm --once
 
 # Streams in their own schema, so the reading role needs no CREATE rights on the data
 r2g cdc-start --source crm schema.json mapping.yaml --database crm --stream-schema R2G_CDC
+
+# Only some of the mapped tables
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --include-tables ACCOUNT,CASES
 ```
 
 r2g creates any missing stream (`R2G_<object>`; change the prefix with `--stream-prefix`, or pass
@@ -1093,6 +1125,15 @@ is off and names that command. Snowflake keeps changes only within the object's 
 retention, and none from before it was recreated. A mark beyond either is recovered as an unreadable
 stream is, without a stream to recreate. The object is read as of the new mark (Time Travel `AT`), so
 the case above that a stream resync does not correct cannot happen here.
+
+**Only some tables (`--include-tables`, `--exclude-tables`).** For a copy that holds only some of the
+mapped tables, give the names you gave `r2g stream`. A table left out gets no stream, is not read, and
+the records of the collections only it writes stay as they are; `--r2rml` checks the chosen tables
+only. Before it touches ArangoDB, r2g refuses a name that is not a mapped table (names match exactly),
+a filter that names or leaves no table, and a filter that leaves out a table writing into a collection
+the run also writes (always so in the LPG layout): that collection would be stamped current without the
+missing table's changes. The options work the same for Delta Lake. A PostgreSQL source refuses them,
+because reading its replication slot uses up every table's changes.
 
 ### Delta Lake CDC (change data feed)
 

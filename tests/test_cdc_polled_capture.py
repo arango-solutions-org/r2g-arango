@@ -23,6 +23,7 @@ from r2g.cdc.polled_capture import (
     FreshnessRecorder,
     StreamWatermark,
     apply_rows_as_inserts,
+    captured_objects,
     collections_replaced_by_resync,
     iso_utc,
     plan_r2rml,
@@ -462,6 +463,75 @@ class TestCollectionsReplacedByResync:
             "a2": CollectionMapping(source_table="a", target_collection="AlsoA"),
         })
         assert self._whole(mapping, "a") == {"A", "AlsoA"}
+
+
+class TestCapturedObjects:
+    """The tables a run reads, with ``--include-tables`` / ``--exclude-tables`` (P6.23)."""
+
+    @pytest.fixture
+    def estate(self) -> tuple[Schema, MappingConfig]:
+        """ACCOUNT and CASES (with an edge to ACCOUNT) apart; LEADS and CONTACTS in one
+        collection; GONE mapped but not in the schema."""
+        tables = ("ACCOUNT", "CASES", "LEADS", "CONTACTS")
+        schema = Schema(tables={n: _table(n) for n in tables})
+        targets = {"ACCOUNT": "Account", "CASES": "Case", "LEADS": "Person",
+                   "CONTACTS": "Person", "GONE": "Gone"}
+        mapping = MappingConfig(
+            collections={n: CollectionMapping(source_table=n, target_collection=c)
+                         for n, c in targets.items()},
+            edges=[EdgeDefinition(edge_collection="caseOf", from_collection="CASES",
+                                  to_collection="ACCOUNT", from_field="NAME", to_field="ID")],
+        )
+        return schema, mapping
+
+    @pytest.mark.parametrize(("include", "exclude", "expected"), [
+        (None, None, ["ACCOUNT", "CASES", "CONTACTS", "LEADS"]),
+        (["CASES"], None, ["CASES"]),  # its edge collection is its own
+        (None, ["CASES"], ["ACCOUNT", "CONTACTS", "LEADS"]),
+        (["ACCOUNT", "CASES"], ["CASES"], ["ACCOUNT"]),  # excluded wins, as for stream
+        (["LEADS", "CONTACTS"], None, ["CONTACTS", "LEADS"]),  # every writer of Person
+        (None, [], ["ACCOUNT", "CASES", "CONTACTS", "LEADS"]),
+    ])
+    def test_the_filters_choose_among_the_mapped_tables(self, estate, include, exclude, expected):
+        assert captured_objects(*estate, include=include, exclude=exclude) == expected
+
+    @pytest.mark.parametrize("option", ["include", "exclude"])
+    @pytest.mark.parametrize("name", ["ORDERS", "account", "GONE"])
+    def test_a_name_the_run_would_not_read_anyway_is_refused(self, estate, option, name):
+        # A mistyped --exclude-tables would otherwise capture the table meant to be left out.
+        with pytest.raises(ChangeCaptureError, match=(
+            f"--{option}-tables names '{name}', which is not mapped from this schema; "
+            "the mapped tables are ACCOUNT, CASES, CONTACTS, LEADS"
+        )):
+            captured_objects(*estate, **{option: [name, "CASES"]})
+
+    @pytest.mark.parametrize("kw", [
+        {"include": []}, {"include": ["CASES"], "exclude": ["CASES"]},
+        {"exclude": ["ACCOUNT", "CASES", "CONTACTS", "LEADS"]},
+    ])
+    def test_filters_that_leave_nothing_are_refused(self, estate, kw):
+        with pytest.raises(ChangeCaptureError, match="leave no table"):
+            captured_objects(*estate, **kw)
+
+    @pytest.mark.parametrize("kw", [{"include": ["LEADS"]}, {"exclude": ["CONTACTS"]}])
+    def test_a_collection_a_left_out_table_also_writes_is_refused_by_name(self, estate, kw):
+        with pytest.raises(ChangeCaptureError, match=r"Person \(from CONTACTS\)"):
+            captured_objects(*estate, **kw)
+
+    def test_an_edge_collection_a_left_out_table_also_writes_is_refused(self, estate):
+        schema, mapping = estate
+        mapping.edges.append(EdgeDefinition(
+            edge_collection="caseOf", from_collection="ACCOUNT", to_collection="CASES",
+            from_field="NAME", to_field="ID"))
+        with pytest.raises(ChangeCaptureError, match=r"caseOf \(from ACCOUNT\)"):
+            captured_objects(schema, mapping, include=["CASES"])
+
+    def test_under_lpg_any_table_left_out_is_refused(self, estate):
+        schema, mapping = estate
+        lpg = mapping.model_copy(update={"graph_layout": "lpg"})
+        with pytest.raises(ChangeCaptureError, match=r"\(from CASES\)"):
+            captured_objects(schema, lpg, exclude=["CASES"])
+        assert len(captured_objects(schema, lpg)) == 4
 
 
 class TestPlanR2rmlLogPrefix:

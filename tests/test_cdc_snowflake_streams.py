@@ -1921,6 +1921,53 @@ class TestChanges:
         assert conn.snapshots and conn.changes_reads == []
 
 
+class TestTableFilter:
+    """``--include-tables`` / ``--exclude-tables`` (P6.23, r2g-arango#214)."""
+
+    def test_only_the_chosen_table_is_looked_up_streamed_read_and_recorded(
+        self, schema, mapping, writer,
+    ):
+        conn = _tables_conn()
+        conn.streams = {}
+        conn.stream_rows = {
+            "R2G_ACCOUNT": [_row("INSERT", False, "a", ID=1, NAME="Ann", NOTES="")],
+            "R2G_CASES": [_row("INSERT", False, "c", ID=7, ACCOUNT_ID=1, STATUS="open")],
+        }
+        # Records of collections the run does not write, one with a fingerprint.
+        other = {"_key": "Case", "ingested_at": "old", "mapping_sha256": "ab" * 32}
+        db = FakeDB({FRESHNESS_COLLECTION: {"Case": dict(other)}})
+        lst = _listener(schema, mapping, writer, conn, db=db, include_tables=["ACCOUNT"])
+        lst.setup()
+        lst.poll_once()
+        assert list(conn.streams) == ["R2G_ACCOUNT"]
+        assert {c.args[0] for c in writer.insert_document.call_args_list} == {"Account"}
+        assert {c.args[0] for c in writer.ensure_collection.call_args_list} == {"Account"}
+        assert list(db.docs[STREAM_STATE_COLLECTION]) == ["R2G_ACCOUNT"]
+        assert db.docs[FRESHNESS_COLLECTION]["Case"] == other
+        assert set(db.docs[FRESHNESS_COLLECTION]) == {"Account", "Case"}
+
+    def test_an_r2rml_is_checked_for_the_chosen_tables_only(
+        self, schema, mapping, writer, tmp_path,
+    ):
+        # The copy `r2g stream --include-tables ACCOUNT --r2rml` left keeps its hash.
+        from r2g.r2rml import mapping_to_r2rml
+
+        ref = TestMappingProvenance._reference(tmp_path, mapping_to_r2rml(mapping, schema))
+        db = FakeDB(TestMappingProvenance._stamps(ref.sha256, names=("Account",)))
+        lst = _listener(schema, mapping, writer, _tables_conn(), db=db, r2rml=ref,
+                        exclude_tables=["CASES"])
+        assert lst.hashed == {"Account"} == set(lst.coverage.covered)
+        lst.poll_once()
+        assert db.docs[FRESHNESS_COLLECTION]["Account"]["mapping_sha256"] == ref.sha256
+        assert set(db.docs[FRESHNESS_COLLECTION]) == {"Account"}
+
+    def test_changes_cannot_name_a_table_the_filter_left_out(self, schema, mapping, writer):
+        with pytest.raises(SnowflakeStreamError, match="left out by a table filter; the "
+                           "objects this run reads are ACCOUNT"):
+            _listener(schema, mapping, writer, _tables_conn(), include_tables=["ACCOUNT"],
+                      changes_objects=["CASES"])
+
+
 class TestStreamPrivileges:
     def test_a_role_that_may_not_create_a_stream_is_told_about_changes(
         self, schema, mapping, writer,

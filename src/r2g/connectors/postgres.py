@@ -30,9 +30,24 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row, tuple_row
 
+from r2g.connectors.base import check_null_marker, refuse_marker_in_copy
 from r2g.env_refs import ENV_REFS_ENV, may_read
 from r2g.security import connection_error, same_type_error, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
+
+
+def copy_csv_sql(
+    schema_name: str, table: str, *, header: bool = True, null_value: str | None = None
+) -> sql.Composed:
+    """``COPY ... TO STDOUT`` as CSV, writing NULL as ``null_value`` or an empty field.
+
+    With a ``null_value``, follow it with
+    :func:`r2g.connectors.base.refuse_marker_in_copy` on the file it wrote.
+    """
+    options: sql.Composable = sql.SQL("CSV HEADER" if header else "CSV")
+    if null_value is not None:
+        options = sql.SQL("{} NULL {}").format(options, sql.Literal(check_null_marker(null_value)))
+    return sql.SQL("COPY {} TO STDOUT WITH {}").format(sql.Identifier(schema_name, table), options)
 
 
 def _fk_dedupe_key(fk: ForeignKey) -> tuple:
@@ -453,17 +468,16 @@ class PostgresSession:
         out_path: Path,
         *,
         header: bool = True,
+        null_value: str | None = None,
     ) -> int:
         """Export *table* via ``COPY TO STDOUT WITH CSV``.
 
         Uses the server-side fast path rather than Python-level row
         fetching. Returns the number of data rows written (i.e.
-        excluding the header).
+        excluding the header). NULL is written as ``null_value`` where one is
+        given, and a table holding that text as a value is refused.
         """
-        header_clause = sql.SQL("CSV HEADER" if header else "CSV")
-        copy_sql = sql.SQL("COPY {} TO STDOUT WITH {}").format(
-            sql.Identifier(self.schema_name, table), header_clause
-        )
+        copy_sql = copy_csv_sql(self.schema_name, table, header=header, null_value=null_value)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         conn = self.connection
@@ -472,6 +486,8 @@ class PostgresSession:
                 with cur.copy(copy_sql) as copy:
                     for chunk in copy:
                         f.write(chunk)
+        if null_value is not None:
+            refuse_marker_in_copy(out_path, null_value)
         with out_path.open("rb") as f:
             total = sum(1 for _ in f)
         return max(0, total - (1 if header else 0))

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from r2g.config import _base_pg_type_name, edge_end_collection, pg_type_to_json_type
-from r2g.connectors.base import table_output_file
+from r2g.connectors.base import check_null_marker, table_output_file
 from r2g.log import get_logger
 from r2g.pg_values import key_differs_from_text
 from r2g.security import one_line, redact_connection_string, require_database, without_userinfo
@@ -40,7 +40,7 @@ LOADERS: tuple[str, ...] = ("arangoimport", "arangox")
 
 #: The arangox release these scripts are written and tested against, and the
 #: oldest one they accept; see ``ARANGOX_VERSION_CHECK``.
-ARANGOX_VERSION = "v0.1.4"
+ARANGOX_VERSION = "v0.1.5"
 
 
 def _check_loader(loader: str) -> None:
@@ -61,6 +61,14 @@ def _check_loader(loader: str) -> None:
 #: The summary arangoimport prints is the reliable signal, so each import runs
 #: through this wrapper, which fails the script when the count is not zero.
 #: A missing summary also fails: the wrapper fails closed, never open.
+#:
+#: The summary does not count an import that never started. When the collection
+#: cannot be created or opened (a name ArangoDB refuses, a user without write
+#: access), arangoimport logs an ``ERROR``, sends no rows, prints zeros in the
+#: summary and exits 0 (measured on 3.12.12). A rejected row is logged as a
+#: ``WARNING``, so any ``ERROR`` line fails the script. No row can forge one:
+#: arangoimport's own lines start with the time, and a row's text comes after a
+#: brace or a quote.
 #:
 #: One kind of rejection is the correct outcome: a CSV-direct edge whose
 #: foreign key is NULL. ``_to`` is built from the FK column plus
@@ -119,6 +127,15 @@ run_import() {
     exit 1
   fi
   printf '%s\n' "$output"
+  # A collection that cannot be created or opened: no rows are sent, and the
+  # summary shows no errors.
+  local failure
+  failure="$(printf '%s\n' "$output" | grep -m1 -E '^[0-9][^{"]* (ERROR|FATAL) [[{]' || true)"
+  if [ -n "$failure" ]; then
+    printf '%s\n' "$failure" >&2
+    echo "FAILED: $label (arangoimport stopped at the error above, but exits 0)" >&2
+    exit 1
+  fi
   local errors logged null_fk
   errors="$(printf '%s\n' "$output" | sed -n 's|^warnings/errors: *\([0-9][0-9]*\).*|\1|p' | tail -1)"
   if [ -z "$errors" ]; then
@@ -152,11 +169,12 @@ run_import() {
 #:
 #: arangox before 0.1.4 sent ``--overwrite`` with every batch, so a collection
 #: larger than one batch kept only its last while the import reported every
-#: document created and exited 0. The script passes ``--overwrite``, so it stops
-#: on such a release, and on one whose version it cannot read, before it
-#: deletes anything.
+#: document created and exited 0; 0.1.5 added ``--null-value``. The script stops
+#: on a release older than the one it is tested against, and on one whose version
+#: it cannot read, before it deletes anything.
 ARANGOX_VERSION_CHECK = r'''
-# arangox before @MIN@ loses documents when given --overwrite and reports success.
+# Written for arangox @MIN@. A release before 0.1.4 loses documents when given
+# --overwrite and reports success.
 require_arangox() {
   local have major=0 minor=0 patch=0
   have="$(arangox --version 2>/dev/null | sed -n 's|^arangox \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*|\1|p' || true)"
@@ -1200,12 +1218,22 @@ class CsvImportGenerator:
         data_dir: str = "./dumps",
         on_duplicate: str = "replace",
         loader: str = "arangoimport",
+        null_value: str | None = None,
     ) -> None:
         if on_duplicate not in _VALID_ON_DUPLICATE:
             raise ValueError(
                 f"on_duplicate must be one of {sorted(_VALID_ON_DUPLICATE)}, got {on_duplicate!r}"
             )
         _check_loader(loader)
+        if null_value is not None:
+            if loader != "arangox":
+                raise ValueError(
+                    "--null-value needs --loader arangox: arangoimport has no such option, and "
+                    "would load the marker as text"
+                )
+            check_null_marker(null_value)
+        #: The text the CSV files hold for NULL, or None where NULL is an empty field.
+        self.null_value = null_value
         self.loader = loader
         self.config = config
         self.schema = schema
@@ -1275,6 +1303,11 @@ class CsvImportGenerator:
         load. (arangoimport's ``boolean`` stores every value except ``false``
         and ``0`` as ``true``, PostgreSQL's ``f`` included, and exits 0.)
         Text is the same under both: typed ``string``, a NULL becomes ``""``.
+
+        **With a ``null_value``** (arangox 0.1.5 or later) the files hold that
+        text for NULL, and arangox stores it as ``null`` before it looks at any
+        type. A nullable text column is then typed ``string`` too, so its text
+        stays exact and NULL stays apart from an empty string.
         """
         if table_name not in self.schema.tables:
             return []
@@ -1288,6 +1321,7 @@ class CsvImportGenerator:
             if arango_dt and (
                 not col.is_nullable
                 or (self.loader == "arangox" and arango_dt != "string")
+                or self.null_value is not None
             ):
                 flags.extend(["--datatype", self._arg(f"{col.name}={arango_dt}")])
         return flags
@@ -1301,8 +1335,10 @@ class CsvImportGenerator:
         :meth:`_datatype_flags`. Primary-key columns are excluded, since they
         become ``_key`` and are always typed ``string``. So are types whose
         values can never look like one of those (dates, UUIDs and the like;
-        see ``_NEVER_CONVERTED_TYPES``).
+        see ``_NEVER_CONVERTED_TYPES``). With a ``null_value`` there are none.
         """
+        if self.null_value is not None:
+            return ()
         found: list[str] = []
         for mapping in self.config.collections.values():
             if mapping.collection_type != "document":
@@ -1355,7 +1391,8 @@ class CsvImportGenerator:
                 "these nullable text columns (789 is stored as a number, true as "
                 "a boolean; a leading zero, as in 00789, keeps a value text): "
                 + ", ".join(columns)
-                + ". Use JSONL mode where those values must stay exact text.",
+                + ". Where those values must stay exact text, use JSONL mode, or dump the "
+                "tables with --null-value and give generate-csv-import the same one.",
             )
         return (
             "arangoimport converts number-, boolean- and null-looking values in "
@@ -1408,7 +1445,7 @@ class CsvImportGenerator:
     def _command_head(self, file_path: str, collection: str, *, edge: bool) -> list[str]:
         """The loader's command up to the CSV shaping options, which both spell alike."""
         if self.loader == "arangox":
-            return _arangox_import_head(
+            head = _arangox_import_head(
                 connection=_arangox_connection_flags(),
                 input_path=file_path,
                 input_format="csv",
@@ -1417,6 +1454,10 @@ class CsvImportGenerator:
                 create_collection=True,
                 on_duplicate=self.on_duplicate,
             )
+            if self.null_value is not None:
+                # One word, so a marker that starts with "-" is not read as an option.
+                head.append(self._arg(f"--null-value={self.null_value}"))
+            return head
         return [
             "arangoimport",
             *self._server_flags_for_script(),
@@ -1779,6 +1820,12 @@ class CsvImportGenerator:
             ),
             "",
         ]
+        if self.null_value is not None:
+            lines.append(_shell_comment(
+                f"The CSV files must hold {self.null_value} for NULL: dump them with "
+                f"--null-value={self.null_value}. In a dump made without it, a NULL in a "
+                "text column loads as an empty string."
+            ))
         for warning in self.text_conversion_warnings():
             lines.append(_shell_comment(f"WARNING: {warning}"))
         lines.append("")

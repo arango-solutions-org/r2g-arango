@@ -130,6 +130,7 @@ from r2g.cdc.polled_capture import (
     ResyncRows,
     StreamWatermark,
     apply_rows_as_inserts,
+    captured_objects,
     iso_utc,
     plan_r2rml,
     sweep_owned,
@@ -398,7 +399,8 @@ class SnowflakeStreamListener:
     """Keeps an ArangoDB copy current from Snowflake standard streams.
 
     ``schema`` and ``mapping`` are the ones the copy was loaded with; one
-    stream is read per mapped object present in ``schema``. Streams live in
+    stream is read per mapped object present in ``schema``, less those
+    ``include_tables`` and ``exclude_tables`` leave out. Streams live in
     ``stream_schema`` (default: the source schema), which is also where the
     session's temporary offset sink is created, so the role needs
     ``CREATE STREAM`` there and ``SELECT`` on the source objects.
@@ -421,6 +423,8 @@ class SnowflakeStreamListener:
         recover_streams: bool = True,
         r2rml: R2RMLReference | None = None,
         changes_objects: Iterable[str] = (),
+        include_tables: Iterable[str] | None = None,
+        exclude_tables: Iterable[str] | None = None,
     ) -> None:
         try:
             params = _parse_snowflake_url(connection_string)
@@ -446,20 +450,22 @@ class SnowflakeStreamListener:
         #: Streams whose resync is unfinished; loaded from ArangoDB on first poll.
         self._pending: set[str] | None = None
 
-        self.objects = sorted({
-            cm.source_table
-            for cm in mapping.collections.values()
-            if cm.source_table in schema.tables
-        })
+        #: What this run reads; the tables a filter leaves out get no stream (P6.23).
+        self.objects = captured_objects(
+            schema, mapping, include=include_tables, exclude=exclude_tables,
+        )
         #: Objects read with a ``CHANGES`` query instead of a stream (``--changes``):
         #: only those named, never chosen by r2g (decided 2026-12-19).
         self.changes_objects = frozenset(changes_objects)
         unknown = sorted(self.changes_objects - set(self.objects))
         if unknown:
+            filtered = include_tables is not None or exclude_tables is not None
             raise SnowflakeStreamError(
                 f"--changes names {', '.join(unknown)}, which "
-                f"{'is' if len(unknown) == 1 else 'are'} not mapped from this schema; "
-                f"the mapped objects are {', '.join(self.objects) or 'none'}."
+                f"{'is' if len(unknown) == 1 else 'are'} not mapped from this schema"
+                f"{' or left out by a table filter' if filtered else ''}; "
+                f"the {'objects this run reads' if filtered else 'mapped objects'} are "
+                f"{', '.join(self.objects) or 'none'}."
             )
         collections_by_object = {
             obj: handler.transformer.collections_for_table(obj) for obj in self.objects
@@ -476,7 +482,7 @@ class SnowflakeStreamListener:
                     "documents and proxy edges are not the rows the R2RML describes"
                 )
             self.coverage, self.hashed, _ = plan_r2rml(
-                schema, mapping, r2rml, log_prefix=LOG_PREFIX,
+                schema, mapping, r2rml, log_prefix=LOG_PREFIX, objects=self.objects,
             )
         self.recorder = recorder or FreshnessRecorder(
             handler.writer.db, collections_by_object,

@@ -75,12 +75,13 @@
 
   // A bare command lacks what the bundle's preamble supplies: the exported
   // password it reads as @ARANGO_PASSWORD@, and the run_import check that
-  // stops on rows arangoimport drops while still exiting 0.
+  // stops when arangoimport drops rows, or loads none, while still exiting 0.
   const BARE_COMMAND_NOTE = [
     '# Bare arangoimport command(s), without the full bundle\'s safeguards:',
     '#  - export ARANGO_PASSWORD first; the command reads it as @ARANGO_PASSWORD@',
-    '#  - arangoimport exits 0 even when it drops rows; check its',
-    '#    "warnings/errors:" line, or run the full bundle, which checks it',
+    '#  - arangoimport exits 0 even when it drops rows or cannot create the',
+    '#    collection; check its output for ERROR and its "warnings/errors:"',
+    '#    line, or run the full bundle, which checks both',
     '',
   ].join('\n');
 

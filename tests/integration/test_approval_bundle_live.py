@@ -1,4 +1,5 @@
-"""An approved package loaded into a real ArangoDB by the real ``arangoimport`` (P6.14).
+"""An approved package loaded into a real ArangoDB by the real ``arangoimport`` (P6.14), and
+a generated script whose collection cannot be created (P1.9).
 
 Snowflake is emulated in process. ``arangoimport`` comes from the PATH, or else from the
 ArangoDB image through Docker.
@@ -9,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -18,7 +20,9 @@ from r2g import bundle_runtime as rt
 from r2g.approval_bundle import BundleError, build_bundle, open_bundle
 from r2g.connectors.arango_writer import ArangoWriter
 from r2g.connectors.snowflake import SnowflakeConnector
+from r2g.generators.arangoimport import ArangoImportGenerator
 from r2g.streaming.pipeline import StreamingPipeline
+from r2g.types import CollectionMapping, MappingConfig
 
 from .conftest import ARANGO_ENDPOINT, ARANGO_PASSWORD, ARANGO_USER, requires_arango
 
@@ -146,3 +150,32 @@ def test_a_target_that_does_not_fit_is_refused_before_loading(extracted):
     with pytest.raises(BundleError, match="another definition"):
         _load(bundle, runtime)
     assert not db.has_collection("OrderLine")
+
+
+@pytest.mark.parametrize("rows", ['{"_key": "1"}\n', ""])
+def test_a_collection_that_cannot_be_created_stops_the_script(
+    tmp_path, arango_test_db, arangoimport, rows
+):
+    """ArangoDB refuses a name that starts with a digit. arangoimport logs that, sends no
+    rows, counts no errors and exits 0."""
+    database, db = arango_test_db
+    names = ["ok", "2020_sales", "later"]
+    script = tmp_path / "import.sh"
+    ArangoImportGenerator(
+        MappingConfig(collections={
+            n: CollectionMapping(source_table=n, target_collection=n) for n in names}),
+        database=database, data_dir=".",
+    ).generate_script(str(script))
+    for n in names:
+        (tmp_path / f"{n}.jsonl").write_text(rows)
+    run = subprocess.run(
+        ["bash", str(script)], cwd=tmp_path, capture_output=True, text=True,
+        env={
+            **os.environ, "ARANGO_ENDPOINT": ARANGO_ENDPOINT.replace("127.0.0.1", "localhost"),
+            "ARANGO_DB": database, "ARANGO_USER": ARANGO_USER, "ARANGO_PASSWORD": ARANGO_PASSWORD,
+        },
+    )
+    assert "unable to create collection '2020_sales'" in run.stderr
+    assert "FAILED: 2020_sales" in run.stderr
+    assert run.returncode == 1
+    assert db.has_collection("ok") and not db.has_collection("later")

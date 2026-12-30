@@ -516,6 +516,24 @@ _DISCARDED_ROW = (
 )
 
 
+# Verbatim from arangoimport 3.12.12, whose summary was then all zeros.
+_NOT_CREATED = (
+    "2026-12-28T21:34:45.553894Z [708-1] ERROR [09478] {general} unable to create collection "
+    "'2020_sales', got invalid response from server: HTTP 400: 'illegal name: collection name "
+    "invalid'"
+)
+_READ_ONLY_USER = (
+    "2026-12-28T21:34:45.582263Z [796-1] ERROR [09478] {general} unable to create collection "
+    "'have', got invalid response from server: HTTP 403: 'Failed to use database 't' with access "
+    "level 'write'. Request requires database authentication level 'rw' but it has only level "
+    "'ro'.'"
+)
+_NOT_FOUND = (
+    "2026-12-28T21:34:45.613413Z [863-1] ERROR [f2c4a] {general} unable to access collection "
+    "'missing', got invalid response from server: HTTP 404: 'collection or view not found'"
+)
+
+
 def _summary(created: int, errors: int) -> str:
     return (
         f"created:          {created}\n"
@@ -586,6 +604,26 @@ class TestGuardBehaviour:
         """Rejections that cannot be classified are not assumed harmless."""
         result = _run_guard(_summary(2, 1), policy="null-fk-ok")
         assert result.returncode == 1
+
+    @pytest.mark.parametrize("policy", ["strict", "null-fk-ok"])
+    @pytest.mark.parametrize("line", [_NOT_CREATED, _READ_ONLY_USER, _NOT_FOUND])
+    def test_a_collection_that_cannot_be_opened_stops_the_script(self, line, policy):
+        """No row is sent, so the summary has no errors to count."""
+        result = _run_guard(line + "\n" + _summary(0, 0), policy=policy)
+        assert result.returncode == 1
+        assert "SCRIPT CONTINUED" not in result.stdout
+        assert "FAILED: demo (arangoimport stopped at the error above" in result.stderr
+        assert line in result.stderr
+
+    def test_the_word_error_in_a_row_or_a_name_does_not_stop_the_script(self):
+        """Only arangoimport's own ERROR lines count: a rejected edge's key may hold the text."""
+        row = _REJECTED_NULL_FK.replace("orders/1001", "orders/1 ERROR [x]")
+        name = "collection:             9 ERROR [x]"
+        result = _run_guard(f"{name}\n{row}\n{_summary(2, 1)}", policy="null-fk-ok")
+        assert result.returncode == 0, result.stderr
+
+    def test_an_import_with_no_rows_still_passes(self):
+        assert _run_guard(_summary(0, 0)).returncode == 0
 
     def test_missing_summary_fails_closed(self):
         result = _run_guard("Starting CSV import...")
