@@ -306,6 +306,56 @@ def test_a_temporal_graph_of_loaded_rows(
     assert stats.deltas_failed == 0
 
 
+@pytest.mark.parametrize("smart_field", [None, "tenant"])
+@pytest.mark.parametrize("drop", [False, True], ids=["over", "drop-collections"])
+def test_a_temporal_graph_loaded_again_after_changes_were_missed(
+    source, writer, arango_test_db, drop, smart_field
+):
+    """The rows that had versions stayed as they were before the load."""
+    import psycopg
+
+    db = arango_test_db[1]
+    with psycopg.connect(source, autocommit=True) as conn:
+        conn.execute("""
+            CREATE TABLE a (id int PRIMARY KEY, tenant text, name text);
+            INSERT INTO a SELECT i, 'acme', 'loaded' FROM generate_series(1, 5) i;
+        """)
+        schema = PostgresConnector(source).get_schema()
+        config = ConfigManager.generate_default_config(schema)
+
+        def load(drop_collections: bool) -> None:
+            StreamingPipeline(arango_writer=writer, schema=schema, config=config,
+                              pg_conn_string=source, drop_collections=drop_collections).run()
+
+        def capture(*changes: str) -> int:
+            handler = CDCHandler(writer, schema, config, temporal=True,
+                                 temporal_config=TemporalConfig(smart_field=smart_field))
+            listener = PGReplicationListener(source, handler, slot_name=f"r2g_{uuid.uuid4().hex[:10]}")
+            listener.setup()
+            try:
+                adopted = handler.adopt_reloaded()
+                for change in changes:
+                    conn.execute(change)
+                handler.handle_events(listener.poll_once())
+            finally:
+                listener.teardown()
+            assert handler.stats.deltas_failed == 0
+            return adopted
+
+        load(True)
+        assert capture("UPDATE a SET name = 'captured' WHERE id IN (1, 2, 3)", "DELETE FROM a WHERE id = 4") == 0
+        conn.execute("UPDATE a SET name = 'missed' WHERE id IN (1, 5)")
+        conn.execute("INSERT INTO a VALUES (4, 'acme', 'missed')")
+        load(drop)
+        assert capture("UPDATE a SET name = 'next' WHERE id = 3") == 4
+
+    documents = list(db.collection("a").all())
+    live = {d.get("_proxy", d["_key"]).removeprefix("acme:"): d["name"] for d in documents
+            if d.get("expired", NEVER_EXPIRES) >= NEVER_EXPIRES}
+    assert live == {"1": "missed", "2": "captured", "3": "next", "4": "missed", "5": "missed"}
+    assert [d["_key"] for d in documents if "_proxy" not in d] == ["5"], "it never had a version"
+
+
 @pytest.mark.parametrize("identity", ["DEFAULT", "FULL"])
 @pytest.mark.parametrize("plugin", ["test_decoding", "wal2json"])
 def test_a_temporal_graph_with_a_smart_field(source, writer, arango_test_db, plugin, identity):

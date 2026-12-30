@@ -266,6 +266,24 @@ class TestCdcStart:
         assert "Temporal mode enabled" in out
         assert "ttl=60s" in out
 
+    @pytest.mark.parametrize("command", [
+        CDC_ARGS, ["kafka-start", "--topics", "cdc.users"]], ids=lambda c: c[0])
+    @pytest.mark.parametrize("temporal", [False, True])
+    def test_rows_loaded_again_are_brought_up_to_date_first(
+        self, schema_file, config_file, command, temporal
+    ):
+        calls = MagicMock()
+        calls.handler.adopt_reloaded.return_value = 3
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler", return_value=calls.handler), \
+             patch("r2g.cdc.pg_listener.PGReplicationListener", return_value=calls.capture), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer", return_value=calls.capture):
+            result = runner.invoke(
+                app, [*command, schema_file, config_file, *(["--temporal"] if temporal else [])])
+        order = [c[0] for c in calls.mock_calls if c[0] in ("handler.adopt_reloaded", "capture.run")]
+        assert order == ["handler.adopt_reloaded"] * temporal + ["capture.run"]
+        assert ("3 row(s) that were loaded again" in plain_output(result)) == temporal
+
     def test_writer_failure_exits_1(self, schema_file, config_file):
         with patch("r2g.main.log"), \
              patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
