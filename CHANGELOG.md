@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.2] — 2026-12-30
+
+### Upgrading
+
+- **If r2g reads PostgreSQL through a login that has only `SELECT`, take a new schema, then check your
+  keys.** r2g now sees primary keys that it missed, so the affected tables get different keys. They must
+  be emptied and loaded again. The entry under *Fixed* has the steps.
+- **If you use `--temporal`, start `cdc-start` or `kafka-start` once before you load tables again.** That
+  start replaces an index that can make ArangoDB refuse the load. After the load, restart capture, so
+  that r2g brings the reloaded rows up to date.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Fixed
 
 - **With `--temporal`, loading a table again did not update rows that had changed before (PRD P5.1).** Their
@@ -2743,7 +2755,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.2...HEAD
+[0.28.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...v0.28.2
 [0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
