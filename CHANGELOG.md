@@ -7,6 +7,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **With `--temporal`, a row could disappear from the current graph after a failed write (PRD P5.1).**
+  0.28.0 turns the document that a bulk load wrote into the row's first version, in several writes. If the
+  last one failed, or the run was stopped just before it, the next change that referred to the row expired
+  it, although it was still in the source. The next run now finishes the job, and the row stays current.
+  **To upgrade:** if 0.28.0 logged `cdc_temporal_delta_failed` or was killed, look for rows of the source
+  that have no current version in the graph. Any update brings a row back, even one that changes nothing
+  (`UPDATE t SET id = id WHERE ...`).
+
 ## [0.28.0] — 2026-12-29
 
 ### Upgrading

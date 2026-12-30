@@ -438,8 +438,8 @@ class TestARowThatABulkLoadWrote:
             "1_2": f"{ENTITY}/2", "2_3": three, "9_3": three}
         assert self._row(applier, "3") == [("loaded", 0, True)]
 
-    @pytest.mark.parametrize("fails_at", range(6))
-    def test_a_write_that_fails_part_way_is_done_again(self, applier, fails_at):
+    def _fails(self, applier, fails_at: int, write) -> bool:
+        """Whether *write* fails, when the import with this number does."""
         writer, real = applier.writer, applier.writer.import_batch
         calls = iter(range(100))
 
@@ -451,15 +451,43 @@ class TestARowThatABulkLoadWrote:
         applier.ensure_temporal_collections(ENTITY)
         with patch.object(writer, "import_batch", side_effect=send):
             try:
-                applier.apply_delete(ENTITY, "2")
+                write()
             except OSError:
-                assert fails_at < 4
-            else:
-                assert fails_at >= 4
+                return True
+        return False
+
+    @pytest.mark.parametrize("fails_at", range(6))
+    def test_a_write_that_fails_part_way_is_done_again(self, applier, fails_at):
+        writer = applier.writer
+        failed = self._fails(applier, fails_at, lambda: applier.apply_delete(ENTITY, "2"))
+        assert failed == (fails_at < 4)
         applier.apply_delete(ENTITY, "2")
         assert self._row(applier, "2") == [("loaded", 0, False)]
         assert writer.get_document(f"{ENTITY}ProxyOut", self._proxy(applier, "2"))
         assert self._edges(applier)["1_2"][1] == f"{ENTITY}ProxyIn/{self._proxy(applier, '2')}"
+
+    @pytest.mark.parametrize("fails_at", range(4))
+    def test_a_row_stays_live_when_a_write_fails_part_way(self, applier, fails_at):
+        """The next change took the row for one that an earlier r2g had versioned, and expired
+        it, if only the last write had failed."""
+        def refer():
+            applier.write_edge("knows", {"_key": "3_2", "_from": f"{ENTITY}/3", "_to": f"{ENTITY}/2"})
+
+        assert applier.has_current(ENTITY, "3")  # so that the writes are those for row 2
+        assert self._fails(applier, fails_at, refer)
+        refer()
+        assert self._row(applier, "2") == [("loaded", 0, True)]
+        assert self._edges(applier)["3_2"][1] == f"{ENTITY}ProxyIn/{self._proxy(applier, '2')}"
+
+    @pytest.mark.parametrize("fails_at", range(4))
+    def test_an_update_after_a_write_that_failed_leaves_no_gap(self, applier, fails_at):
+        """The document was expired at the time of the write that failed, not of the update."""
+        def update():
+            applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "new"})
+
+        assert self._fails(applier, fails_at, update)
+        update()
+        assert self._row(applier, "2") == [("new", 1, True), ("loaded", 0, False)]
 
     @pytest.mark.parametrize("batch", [1, 2, 5000])
     def test_all_its_relationships_move(self, applier, monkeypatch, batch):

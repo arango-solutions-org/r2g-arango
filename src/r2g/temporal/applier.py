@@ -364,12 +364,19 @@ class TemporalApplier:
             f"RETURN {{ first: MIN(versions[*].{FIELD_VERSION}), "
             f"last: MAX(versions[*].{FIELD_VERSION}), start: MIN(versions[*].{FIELD_CREATED}), "
             f"end: MAX(versions[*].{FIELD_EXPIRED}), versioned_at: "
-            f"FIRST(FOR p IN @@out FILTER p._key == @pk RETURN {written_at.format('p')}) }}",
-            {"@coll": entity_collection, "@out": proxy_out, "pk": proxy_key},
+            f"FIRST(FOR p IN @@out FILTER p._key == @pk RETURN {written_at.format('p')}), "
+            f"linked: FIRST(FOR l IN @@hv FILTER l._to == @document AND l.{FIELD_EXPIRED} >= @never "
+            "LIMIT 1 RETURN true) }",
+            {"@coll": entity_collection, "@out": proxy_out, "pk": proxy_key,
+             "@hv": self.naming.has_version, "document": loaded["_id"], "never": NEVER_EXPIRES},
         )
         version = {"_key": loaded["_key"], FIELD_PROXY: proxy_key}
         versioned_at = row["versioned_at"]
-        live = versioned_at is None or loaded_at >= max(versioned_at, row["end"] or 0)
+        # Its edges as a live version, but no version: a run that did this was cut short before
+        # its last write, so the ProxyOut is that run's, and not an earlier r2g's.
+        cut_short = row["linked"] and row["last"] is None
+        live = (versioned_at is None or cut_short
+                or loaded_at >= max(versioned_at, row["end"] or 0))
         if live:  # not versioned before, or loaded again after its last version expired
             version |= {FIELD_VERSION: 0 if row["last"] is None else row["last"] + 1,
                         FIELD_CREATED: loaded_at, FIELD_EXPIRED: NEVER_EXPIRES}
@@ -384,7 +391,7 @@ class TemporalApplier:
         self._move_relationships(entity_collection, loaded["_id"], proxy_key)
         self._put(self.naming.has_version, self._links(entity_collection, version), "replace")
         # These two last: until the document is a version the next change does all of it again,
-        # and a ProxyOut says that the document is out of date.
+        # and a ProxyOut without those edges says that the document is out of date.
         self._put(proxy_out, [proxy], "ignore")
         self._put(entity_collection, [version], "update")
         return live
