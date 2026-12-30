@@ -63,6 +63,7 @@ class TestTemporalIndexes:
         assert interval and interval[0]["type"] == "mdi"
         assert interval[0]["fields"] == ["created", "expired"]
         assert interval[0]["fieldValueTypes"] == "double"
+        assert interval[0]["sparse"] is True  # or it refuses what a bulk load writes
         assert ttl and ttl[0]["type"] == "ttl"
         assert ttl[0]["sparse"] is True
         assert ttl[0]["fields"] == ["ttlExpireAt"]
@@ -163,9 +164,8 @@ class TestApplyUpdate:
             c for c in writer.execute_aql.call_args_list if "UPDATE" in c.args[0]
         ]
         assert update_calls, "expected an expiry UPDATE query"
-        binds = update_calls[0].args[1]
-        assert binds["now"] == 2000.0
-        assert binds["ttl"] == 2100.0
+        binds = update_calls[-1].args[1]  # its edges first, then the version
+        assert binds["ended"] == {"42-0": 2000.0} and binds["retain"] == 100
 
     def test_update_without_current_inserts_v0(self, writer):
         writer.execute_aql.side_effect = _never_written
@@ -195,10 +195,8 @@ class TestApplyDelete:
             c for c in writer.execute_aql.call_args_list if "UPDATE" in c.args[0]
         ]
         assert update_calls
-        entity_update = update_calls[0].args[1]
-        assert entity_update["key"] == "42-2"
-        assert entity_update["now"] == 3000.0
-        assert entity_update["ttl"] == 3010.0
+        entity_update = update_calls[-1].args[1]  # its edges first, then the version
+        assert entity_update["ended"] == {"42-2": 3000.0} and entity_update["retain"] == 10
 
     def test_delete_no_current_is_noop(self, writer):
         writer.execute_aql.side_effect = _never_written

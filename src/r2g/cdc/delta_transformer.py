@@ -546,6 +546,10 @@ class DeltaTransformer:
             return cm.target_collection
         return edge_def.from_collection if end == "from" else edge_def.to_collection
 
+    def document_collections(self) -> set[str]:
+        """The collections that the mapping's tables are written to."""
+        return {self._node_collection(cm) for cm in self.config.collections.values()}
+
     def relationships(self) -> list[tuple[str, str, str]]:
         """Each relationship's edge collection, and the collections its edges lead from and to."""
         return [(self._edge_collection(e), self._end_name(e, "from"), self._end_name(e, "to"))

@@ -132,6 +132,15 @@ class CDCHandler:
             self._temporal_applier = TemporalApplier(
                 writer, temporal_config, self.transformer.relationships())
 
+    def adopt_reloaded(self) -> int:
+        """In temporal mode, make versions of the rows that were loaded again since the last run
+        (:meth:`~r2g.temporal.applier.TemporalApplier.adopt_reloaded`). Call it before the first
+        change. Returns how many there were."""
+        if self._temporal_applier is None:
+            return 0
+        return sum(self._temporal_applier.adopt_reloaded(name)
+                   for name in sorted(self.transformer.document_collections()))
+
     def _apply_delta(self, delta: ArangoDelta, lsn: str | None = None) -> bool:
         """Apply a single delta with conflict resolution. Returns True on success."""
         if self.temporal:

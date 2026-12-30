@@ -2736,6 +2736,9 @@ def cdc_start(
                 f"(versioned writes, ttl={ttl_seconds}s"
                 + (f", smart_field={smart_field}" if smart_field else "") + ")"
             )
+            reloaded = handler.adopt_reloaded()
+            if reloaded:
+                console.print(f"  Brought {reloaded} row(s) that were loaded again up to date")
         if is_snowflake:
             _run_snowflake_cdc(
                 source_conn, handler, schema, mapping,
@@ -2948,6 +2951,9 @@ def kafka_start(
                 f"(versioned writes, ttl={ttl_seconds}s"
                 + (f", smart_field={smart_field}" if smart_field else "") + ")"
             )
+            reloaded = handler.adopt_reloaded()
+            if reloaded:
+                console.print(f"  Brought {reloaded} row(s) that were loaded again up to date")
 
         topic_list = [t.strip() for t in topics.split(",") if t.strip()]
         if not topic_list:

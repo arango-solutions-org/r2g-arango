@@ -9,6 +9,20 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **With `--temporal`, loading a table again did not update rows that had changed before (PRD P5.1).** Their
+  live versions kept the old values, and the next change to such a row filed the newly loaded document as
+  history. `cdc-start` and `kafka-start` now make a new version of each such row when they start, if its
+  values differ. **To upgrade:** if you loaded a table again to repair a temporal graph, restart capture.
+  Rows that no change has touched since that load are then brought up to date; load the table once more
+  for the others.
+- **With `--temporal`, a bulk load failed if capture had started on the empty collection (PRD P5.6).**
+  ArangoDB answered `invalid arithmetic value`, because the index on the versions' dates refused
+  documents without dates. That index is now sparse. **To upgrade:** run `cdc-start` or `kafka-start`
+  once before you load. r2g then replaces the index, which can take a while on a large collection. If you
+  loaded the rows before capture started, r2g made an ordinary index instead, which still works; to get
+  the faster one, drop the index `temporal_interval`, and r2g creates it again at the next start.
+- **With `--temporal`, a failed write could leave a version's `hasVersion` edges live or missing (PRD
+  P5.3).** The next change to the row now completes them.
 - **A read-only PostgreSQL login sees primary keys.** r2g read them from `information_schema`, which
   hides a table's constraints from a login that has only `SELECT` on it. Such a table looked
   keyless, so its R2RML subject was usually built from every column, and R2RML gives a row with a `NULL` in

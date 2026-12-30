@@ -974,6 +974,8 @@ Limits of `last_write_wins`:
 
 An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept. There, the document that a bulk load wrote for a row becomes the row's first version when a change first writes it, deletes it or refers to it. Until then, point-in-time queries do not return it.
 
+If capture missed changes in temporal mode, load the tables again and restart `cdc-start` or `kafka-start`. When it starts, each row that already had versions gets a new one if the load brought other values. Rows deleted at the source in the meantime stay live, unless you load with `--drop-collections`, which also removes the history. Without it, the load still overwrites the values that a row had when it was first loaded.
+
 Set `REPLICA IDENTITY FULL` on source tables, so that PostgreSQL sends the old row with each UPDATE and DELETE:
 
 ```sql

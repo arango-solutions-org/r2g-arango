@@ -9,6 +9,7 @@ flagged as pending; it is skipped automatically when ArangoDB is unreachable.
 
 from __future__ import annotations
 
+import time
 from unittest.mock import patch
 
 import pytest
@@ -157,6 +158,29 @@ class TestTemporalEndToEnd:
         assert "temporal_ttl" in by_name
         assert by_name["temporal_ttl"]["type"] == "ttl"
         assert by_name["temporal_ttl"]["sparse"] is True
+
+    @pytest.mark.parametrize("earlier", [False, True], ids=["", "index-of-an-earlier-r2g"])
+    def test_a_bulk_load_after_capture_started(self, arango_test_db, earlier):
+        """The interval index refused the documents, which have no interval, so the load failed."""
+        db_name, db = arango_test_db
+        writer = self._writer(db_name)
+        applier = TemporalApplier(writer, TemporalConfig(ttl_retain_seconds=TTL_RETAIN))
+        if earlier:
+            for name, edge in ((ENTITY, False), ("hasVersion", True)):
+                db.create_collection(name, edge=edge)
+                db.collection(name).add_index({
+                    "type": "mdi", "fields": [FIELD_CREATED, FIELD_EXPIRED],
+                    "fieldValueTypes": "double", "name": "temporal_interval"})
+        applier.apply_insert(ENTITY, {"_key": "1", "name": "Ada"}, now=T_INSERT)
+        writer.import_batch(ENTITY, [{"_key": "2", "name": "loaded"}])
+        for name in (ENTITY, "hasVersion"):
+            (index,) = [i for i in db.collection(name).indexes() if i["name"] == "temporal_interval"]
+            assert (index["type"], index["sparse"]) == ("mdi", True)
+        # Point-in-time queries do not return it, and still use the index.
+        query, at = queries.snapshot_at(ENTITY), {"t": T_NOW}
+        assert [d["_key"] for d in writer.execute_aql(query, at)] == ["1-0"]
+        assert [i["name"] for n in db.aql.explain(query, bind_vars=at)["nodes"]
+                for i in n.get("indexes", [])] == ["temporal_interval"]
 
     def test_replayed_insert_does_not_create_phantom(self, arango_test_db):
         # last_write_wins / at-least-once: a duplicated INSERT must be a no-op.
@@ -506,7 +530,7 @@ class TestARowThatABulkLoadWrote:
         """It is the row's state before its first version, never the current one."""
         if aged_out and not deleted:
             pytest.skip("a live version does not age out")
-        with patch.object(TemporalApplier, "_adopt_loaded", return_value=False):
+        with patch.object(TemporalApplier, "_adopt_loaded", return_value=set()):
             applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "v0"})
             if deleted:
                 applier.apply_delete(ENTITY, "2")
@@ -533,6 +557,148 @@ class TestARowThatABulkLoadWrote:
         live = applier.writer.execute_aql(queries.current_version(ENTITY), {"never": NEVER_EXPIRES})
         assert [d["name"] for d in live] == ["new"]
         assert self._unversioned(applier) == ["1", "3"]
+
+    def _reload(self, applier, **names: str) -> None:
+        """Load rows 1 to 3 again over what is there, with these names, and their edges."""
+        applier.writer.import_batch(ENTITY, [
+            {"_key": k, "tenant": "acme", "name": names.get(f"row{k}", "loaded")} for k in "123"])
+        applier.writer.import_batch("knows", [
+            {"_key": f"{a}_{b}", "_from": f"{ENTITY}/{a}", "_to": f"{ENTITY}/{b}"} for a, b in ("12", "23")])
+
+    def _live(self, applier) -> dict[str, str]:
+        live = applier.writer.execute_aql(queries.current_version(ENTITY), {"never": NEVER_EXPIRES})
+        assert len({d["_proxy"] for d in live}) == len(live), "a row is live twice"
+        return {d["_proxy"].removeprefix("acme:"): d["name"] for d in live}
+
+    # The clock of the machine that captures may be ahead of ArangoDB's, or behind it.
+    @pytest.mark.parametrize("clock", [-1000, 0, 1000])
+    @pytest.mark.parametrize("batch", [1, 1000])
+    def test_a_table_loaded_again_is_up_to_date(self, applier, monkeypatch, clock, batch):
+        """A row that had changed kept its old values, and lost the new ones to its history as
+        soon as a change referred to it."""
+        monkeypatch.setattr(TemporalApplier, "_ADOPT_BATCH", batch)
+        now = applier.writer.execute_aql("RETURN DATE_NOW() / 1000")[0] + clock
+        for key in "12":
+            applier.apply_update(ENTITY, {"_key": key, "tenant": "acme", "name": "captured"}, now=now)
+        self._reload(applier, row1="missed", row2="captured", row3="missed")
+        again = self._applier(applier.writer, applier.config.smart_field)
+        assert again.adopt_reloaded(ENTITY) == 2
+        assert self._live(again) == {"1": "missed", "2": "captured"}
+        assert self._row(again, "1")[:2] == [("missed", 2, True), ("captured", 1, False)]
+        assert self._row(again, "2")[0] == ("captured", 1, True), "nothing had changed"
+        assert self._unversioned(again) == ["3"]
+        one, two = self._proxy(again, "1"), self._proxy(again, "2")
+        assert self._edges(again) == {
+            "1_2": (f"{ENTITY}ProxyOut/{one}", f"{ENTITY}ProxyIn/{two}"),
+            "2_3": (f"{ENTITY}ProxyOut/{two}", f"{ENTITY}/3")}
+        assert again.adopt_reloaded(ENTITY) == 0
+        again.apply_update(ENTITY, {"_key": "1", "tenant": "acme", "name": "next"}, now=now + 5000)
+        assert self._row(again, "1")[:2] == [("next", 3, True), ("missed", 2, False)]
+
+    @pytest.mark.parametrize("clock", [0, 1000])
+    @pytest.mark.parametrize("fails_at", range(4))
+    def test_so_it_is_when_a_write_fails_part_way(self, applier, clock, fails_at):
+        now = applier.writer.execute_aql("RETURN DATE_NOW() / 1000")[0] + clock
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "captured"}, now=now)
+        self._reload(applier, row2="missed")
+        failed = self._fails(applier, fails_at, lambda: applier.adopt_reloaded(ENTITY))
+        assert failed == (fails_at < (3 if applier.config.smart_field else 4))
+        assert applier.adopt_reloaded(ENTITY) == int(failed)
+        assert self._live(applier) == {"2": "missed"}
+        assert self._row(applier, "2")[:2] == [("missed", 2, True), ("captured", 1, False)]
+
+    @pytest.mark.parametrize("clock", [-1000, 0, 1000])
+    def test_a_table_loaded_into_new_collections_is_live(self, applier, monkeypatch, clock):
+        """With the capturing machine's clock behind ArangoDB's, its rows were taken for what an
+        earlier r2g had left."""
+        monkeypatch.setattr("r2g.temporal.applier.now_ts", lambda: time.time() + clock)
+        for key in "12":
+            applier.apply_update(ENTITY, {"_key": key, "tenant": "acme", "name": "captured"})
+        applier.apply_delete(ENTITY, "2")
+        applier.writer.db.collection(ENTITY).truncate()
+        self._reload(applier, row1="missed", row2="back")
+        assert applier.adopt_reloaded(ENTITY) == 2
+        assert self._live(applier) == {"1": "missed", "2": "back"}
+
+    @pytest.mark.parametrize("then", ["update", "delete"])
+    @pytest.mark.parametrize("fails_at", range(2))
+    def test_a_version_not_quite_expired_is_expired_again(self, applier, then, fails_at):
+        """Its hasVersion edges stayed live for good, if only the write to them had failed."""
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "first"})
+        real, calls = applier.writer.execute_aql, iter(range(100))
+
+        def query(aql, binds=None):
+            if "UPDATE" in aql and next(calls) == fails_at:
+                raise OSError("down")
+            return real(aql, binds)
+
+        def change():
+            if then == "delete":
+                applier.apply_delete(ENTITY, "2")
+            else:
+                applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "second"})
+
+        with patch.object(applier.writer, "execute_aql", side_effect=query), pytest.raises(OSError):
+            change()
+        change()
+        self._assert_links_match(applier)
+
+    def test_a_version_written_without_its_edges_gets_them(self, applier):
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "first"})
+        real = applier.writer.import_batch
+
+        def send(collection, *args, **kwargs):
+            if collection == "hasVersion":
+                raise OSError("down")
+            return real(collection, *args, **kwargs)
+
+        with patch.object(applier.writer, "import_batch", side_effect=send), pytest.raises(OSError):
+            applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "second"})
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "third"})
+        self._assert_links_match(applier)
+        assert [name for name, *_ in self._row(applier, "2")] == ["third", "second", "first", "loaded"]
+
+    def _assert_links_match(self, applier) -> None:
+        """Every version has both its edges, and they have its interval."""
+        db = applier.writer.db
+        links = _links(db)
+        versions = [d for d in db.collection(ENTITY).all() if "_proxy" in d]
+        assert len(links) == 2 * len(versions)
+        for d in versions:
+            interval = (d[FIELD_CREATED], d[FIELD_EXPIRED], d.get(FIELD_TTL))
+            assert links[f"{ENTITY}ProxyIn/{d['_proxy']}", d["_id"]] == interval
+            assert links[d["_id"], f"{ENTITY}ProxyOut/{d['_proxy']}"] == interval
+
+    def test_a_change_to_a_row_loaded_again_finds_it_too(self, applier):
+        """If the load ran while capture did."""
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "captured"})
+        self._reload(applier, row2="missed")
+        applier.write_edge("knows", {"_key": "9_2", "_from": f"{ENTITY}/9", "_to": f"{ENTITY}/2"})
+        assert self._live(applier) == {"2": "missed"}
+
+    def test_a_document_an_earlier_r2g_left_is_not_one_loaded_again(self, applier):
+        """Though something else has written to every document since."""
+        with patch.object(TemporalApplier, "_adopt_loaded", return_value=set()):
+            applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "captured"})
+        applier.writer.execute_aql(f"FOR d IN {ENTITY} UPDATE d WITH {{ embedding: [1] }} IN {ENTITY}")
+        assert applier.adopt_reloaded(ENTITY) == 1
+        assert self._live(applier) == {"2": "captured"}
+
+    def test_the_rows_of_a_collection_never_captured_are_left(self, applier):
+        assert applier.adopt_reloaded(ENTITY) == 0
+        assert self._unversioned(applier) == ["1", "2", "3"]
+        assert not applier.writer.db.has_collection(f"{ENTITY}ProxyIn")
+
+    def test_no_query_of_it_reads_a_whole_collection(self, applier):
+        applier.apply_update(ENTITY, {"_key": "2", "tenant": "acme", "name": "captured"})
+        self._reload(applier, row2="missed")
+        with patch.object(applier.writer, "execute_aql", wraps=applier.writer.execute_aql) as aql:
+            applier.adopt_reloaded(ENTITY)
+        for call in aql.call_args_list:
+            nodes = applier.writer.db.aql.explain(call.args[0], bind_vars=call.args[1])["nodes"]
+            assert "EnumerateCollectionNode" not in {n["type"] for n in nodes}, call.args[0]
+            # In a nested query ArangoDB 3.12.12 can lose rows with this kind of index.
+            assert "mdi" not in {i["type"] for n in nodes for i in n.get("indexes", [])}
 
     @pytest.mark.parametrize("key, moved_from", [("2", None), ("20", "2")])
     @pytest.mark.parametrize("out_of_date", [False, True])

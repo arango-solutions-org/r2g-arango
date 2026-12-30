@@ -15,7 +15,9 @@ pattern, applied through an :class:`~r2g.connectors.arango_writer.ArangoWriter`:
 A replayed INSERT of a row that has a live version changes nothing.
 
 A row that a bulk load wrote gets its first version from that document, when a change first
-writes it, deletes it or refers to it (:meth:`TemporalApplier._adopt_loaded`).
+writes it, deletes it or refers to it (:meth:`TemporalApplier._adopt_loaded`). One that is
+loaded again supersedes the version it has, then or when capture next starts
+(:meth:`TemporalApplier.adopt_reloaded`).
 
 Every table's version edges share one collection, so an edge's key is made from both of its
 ends. Earlier releases left the table out of it, and only the first table to have a row 1 got
@@ -93,13 +95,15 @@ class TemporalApplier:
     _VERSION_INDEX_NAME = "temporal_version"
     _ROW_INDEX_NAME = "temporal_row"
     _LINK_BATCH = 5000
+    _ADOPT_BATCH = 1000
 
     def ensure_temporal_indexes(self, entity_collection: str) -> None:
         """Add interval + TTL indexes on the entity and version collections.
 
         - Interval index (P5.6): a multi-dimensional ``mdi`` index on
           ``[created, expired]`` (falling back to ``zkd`` then ``persistent``)
-          to accelerate point-in-time and interval-intersection queries.
+          to accelerate point-in-time and interval-intersection queries. It is sparse, since
+          otherwise it refuses the documents a bulk load writes, which have neither field.
         - TTL index (P5.5): sparse on ``ttlExpireAt`` so only expired
           documents (which carry that field) are aged out; current versions
           are skipped.
@@ -128,15 +132,27 @@ class TemporalApplier:
 
     def _ensure_interval_index(self, collection: str) -> str | None:
         coll = self.writer.db.collection(collection)
+        try:
+            for index in cast("list[dict[str, Any]]", coll.indexes()):
+                if (index["name"] == self._INTERVAL_INDEX_NAME and index["type"] == "mdi"
+                        and not index["sparse"]):
+                    # From an earlier r2g. By its id, so not one another run made since.
+                    coll.delete_index(index["id"], ignore_missing=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("temporal_interval_index_not_replaced", collection=collection,
+                           error=str(exc))
         last_exc: Exception | None = None
         for idx_type in self._INTERVAL_INDEX_TYPES:
             payload: dict[str, Any] = {
                 "type": idx_type,
                 "fields": [FIELD_CREATED, FIELD_EXPIRED],
                 "name": self._INTERVAL_INDEX_NAME,
+                "inBackground": True,
             }
             if idx_type in ("mdi", "zkd"):
                 payload["fieldValueTypes"] = "double"
+            if idx_type == "mdi":  # ArangoDB 3.11 has only zkd, which cannot be sparse
+                payload["sparse"] = True
             try:
                 coll.add_index(payload)
                 logger.info("temporal_interval_index", collection=collection, type=idx_type)
@@ -206,7 +222,7 @@ class TemporalApplier:
         if base_key is None:
             logger.warning("temporal_insert_no_key", collection=entity_collection)
             return
-        if self._adopt_loaded(entity_collection, base_key, now):
+        if self._adopt_loaded(entity_collection, [base_key], now):
             # Not a replay for certain, so the row may differ from what was loaded.
             self.apply_update(entity_collection, document, now)
             return
@@ -239,13 +255,13 @@ class TemporalApplier:
         if base_key is None:
             logger.warning("temporal_update_no_key", collection=entity_collection)
             return
-        self._adopt_loaded(entity_collection, base_key, now)
+        self._adopt_loaded(entity_collection, [base_key], now)
         proxy_key, known = self._proxy_key(entity_collection, base_key, document)
         current, number = self._versions(entity_collection, proxy_key)
         if keep_fields:
             had = current
             if moved_from is not None:
-                self._adopt_loaded(entity_collection, moved_from, now)
+                self._adopt_loaded(entity_collection, [moved_from], now)
                 had_proxy = self._proxy_key(entity_collection, moved_from, document)[0]
                 had, _ = self._versions(entity_collection, had_proxy)
             document = {
@@ -269,7 +285,7 @@ class TemporalApplier:
     ) -> None:
         now = now if now is not None else now_ts()
         self.ensure_temporal_collections(entity_collection)
-        self._adopt_loaded(entity_collection, base_key, now)
+        self._adopt_loaded(entity_collection, [base_key], now)
         proxy_key = self._proxy_key(entity_collection, base_key, document)[0]
         current, _ = self._versions(entity_collection, proxy_key)
         if current is None:
@@ -281,9 +297,37 @@ class TemporalApplier:
     def has_current(self, entity_collection: str, base_key: str) -> bool:
         """Whether the entity with this key has a live version, or was loaded and gets one."""
         self.ensure_temporal_collections(entity_collection)
-        self._adopt_loaded(entity_collection, base_key, now_ts())
+        self._adopt_loaded(entity_collection, [base_key], now_ts())
         proxy_key = self._proxy_key(entity_collection, base_key, None)[0]
         return self._versions(entity_collection, proxy_key)[0] is not None
+
+    def adopt_reloaded(self, entity_collection: str) -> int:
+        """Make a version of each document that a bulk load wrote for a row that already has
+        versions. Returns how many there were.
+
+        The row's live version is otherwise out of date until a change writes the row, and a
+        table is loaded again because changes were missed. Rows never versioned are left.
+        """
+        if not self.writer.db.has_collection(self.naming.proxy_out(entity_collection)):
+            return 0
+        self.ensure_temporal_collections(entity_collection)
+        # Every proxy gets a result and they are streamed, as in _link_missing. All are read
+        # before the first write.
+        cursor = self.writer.db.aql.execute(
+            f"FOR p IN @@out LET row = NOT_NULL(p.{FIELD_ROW}, p._key) "
+            f"RETURN FIRST(FOR d IN @@coll FILTER d._key == row AND d.{FIELD_PROXY} == null "
+            "RETURN d._key)",
+            bind_vars={"@out": self.naming.proxy_out(entity_collection),
+                       "@coll": entity_collection},
+            batch_size=self._LINK_BATCH, stream=True, ttl=cast("Any", 600),
+        )
+        rows = [row for row in cast("Cursor", cursor) if row is not None]
+        for start in range(0, len(rows), self._ADOPT_BATCH):
+            self._adopt_loaded(
+                entity_collection, rows[start:start + self._ADOPT_BATCH], now_ts())
+        if rows:
+            logger.info("temporal_reloaded_rows", collection=entity_collection, rows=len(rows))
+        return len(rows)
 
     def write_edge(self, edge_collection: str, edge: dict[str, Any]) -> None:
         """Write a relationship between two rows as one between their proxies, so that it
@@ -330,7 +374,7 @@ class TemporalApplier:
         """The key of the proxies of a row that an edge names. With a smart field, a row not
         written yet gets its ``ProxyIn`` now, since the edge has to say its key."""
         self.ensure_temporal_collections(entity_collection)
-        self._adopt_loaded(entity_collection, base_key, now_ts())
+        self._adopt_loaded(entity_collection, [base_key], now_ts())
         if not self.config.smart_field:
             return base_key
         proxy_key, known = self._proxy_key(entity_collection, base_key, None)
@@ -339,74 +383,111 @@ class TemporalApplier:
                       "update")
         return proxy_key
 
-    def _adopt_loaded(self, entity_collection: str, base_key: str, now: float) -> bool:
-        """Make the document that a bulk load wrote for the row, if it has one, a version of
-        it, valid from when it was loaded. Returns True if that is now its live version.
+    def _adopt_loaded(
+        self, entity_collection: str, base_keys: Sequence[str], now: float
+    ) -> set[str]:
+        """Make the document that a bulk load wrote for each row, if it has one, a version of
+        it, valid from when it was loaded. Returns the rows whose live version that now is.
 
         The document keeps its key. Its relationships move to the row's proxies, because
         the document is removed some time after it expires.
         """
-        written_at = "DATE_TIMESTAMP(DECODE_REV({}._rev).date) / 1000"
-        found = self.writer.execute_aql(
-            f"FOR d IN @@coll FILTER d._key == @row AND d.{FIELD_PROXY} == null "
-            f"RETURN {{ document: d, at: {written_at.format('d')} }}",
-            {"@coll": entity_collection, "row": base_key},
-        )
-        if not found:
-            return False
-        loaded, loaded_at = found[0]["document"], min(found[0]["at"], now)
-        proxy_key, known = self._proxy_key(entity_collection, base_key, loaded)
+        documents = {d["_key"]: d for d in self.writer.execute_aql(
+            f"FOR d IN @@coll FILTER d._key IN @rows AND d.{FIELD_PROXY} == null RETURN d",
+            {"@coll": entity_collection, "rows": list(base_keys)},
+        )}
+        if not documents:
+            return set()
         proxy_out = self.naming.proxy_out(entity_collection)
-        (row,) = self.writer.execute_aql(
-            f"LET versions = (FOR e IN @@coll OPTIONS {{ indexHint: '{self._VERSION_INDEX_NAME}' }}"
-            f" FILTER e.{FIELD_PROXY} == @pk RETURN KEEP(e, '{FIELD_VERSION}', '{FIELD_CREATED}', "
-            f"'{FIELD_EXPIRED}')) "
-            f"RETURN {{ first: MIN(versions[*].{FIELD_VERSION}), "
-            f"last: MAX(versions[*].{FIELD_VERSION}), start: MIN(versions[*].{FIELD_CREATED}), "
-            f"end: MAX(versions[*].{FIELD_EXPIRED}), versioned_at: "
-            f"FIRST(FOR p IN @@out FILTER p._key == @pk RETURN {written_at.format('p')}), "
-            f"linked: FIRST(FOR l IN @@hv FILTER l._to == @document AND l.{FIELD_EXPIRED} >= @never "
-            "LIMIT 1 RETURN true) }",
-            {"@coll": entity_collection, "@out": proxy_out, "pk": proxy_key,
-             "@hv": self.naming.has_version, "document": loaded["_id"], "never": NEVER_EXPIRES},
+        known = self._known_proxies(entity_collection, list(documents))
+        proxies = {row: {**self._proxy(row, d), "_key": known.get(row)
+                         or self.naming.proxy_key(row, d)} for row, d in documents.items()}
+        # What was written last goes by the revisions, which are all ArangoDB's. A version's
+        # times are by the clock of the machine that captures.
+        order = "[DECODE_REV({0}._rev).date, DECODE_REV({0}._rev).count]"
+        states = self.writer.execute_aql(
+            f"FOR r IN @rows LET versions = (FOR e IN @@coll OPTIONS {{ indexHint: "
+            f"'{self._VERSION_INDEX_NAME}' }} FILTER e.{FIELD_PROXY} == r.proxy "
+            f"SORT e.{FIELD_VERSION} DESC RETURN e) "
+            f"LET live = FIRST(versions[* FILTER CURRENT.{FIELD_EXPIRED} >= @never]) "
+            "LET out = FIRST(FOR p IN @@out FILTER p._key == r.proxy RETURN p) "
+            f"RETURN {{ row: r.row, live, versioned: out != null, "
+            "loaded_at: DATE_TIMESTAMP(DECODE_REV(r._rev).date) / 1000, "
+            "versioned_at: out && DATE_TIMESTAMP(DECODE_REV(out._rev).date) / 1000, "
+            f"again: {order.format('r')} > "
+            f"MAX(PUSH(versions[* RETURN {order.format('CURRENT')}], out && {order.format('out')})), "
+            f"first: MIN(versions[*].{FIELD_VERSION}), last: MAX(versions[*].{FIELD_VERSION}), "
+            f"start: MIN(versions[*].{FIELD_CREATED}), "
+            f"last_end: MAX(versions[* FILTER CURRENT.{FIELD_EXPIRED} < @never].{FIELD_EXPIRED}), "
+            "linked: FIRST(FOR l IN @@hv FILTER l._to == r.id "
+            f"RETURN l.{FIELD_EXPIRED} >= @never) }}",
+            {"@coll": entity_collection, "@out": proxy_out, "@hv": self.naming.has_version,
+             "never": NEVER_EXPIRES,
+             "rows": [{"row": row, "id": d["_id"], "_rev": d["_rev"], "proxy": proxies[row]["_key"]}
+                      for row, d in documents.items()]},
         )
-        version = {"_key": loaded["_key"], FIELD_PROXY: proxy_key}
-        versioned_at = row["versioned_at"]
-        # Its edges as a live version, but no version: a run that did this was cut short before
-        # its last write, so the ProxyOut is that run's, and not an earlier r2g's.
-        cut_short = row["linked"] and row["last"] is None
-        live = (versioned_at is None or cut_short
-                or loaded_at >= max(versioned_at, row["end"] or 0))
-        if live:  # not versioned before, or loaded again after its last version expired
-            version |= {FIELD_VERSION: 0 if row["last"] is None else row["last"] + 1,
-                        FIELD_CREATED: loaded_at, FIELD_EXPIRED: NEVER_EXPIRES}
-        else:  # an earlier r2g wrote the row's first version and left this beside it
-            until = versioned_at if row["start"] is None else row["start"]
-            version |= {FIELD_VERSION: 0 if row["first"] is None else row["first"] - 1,
-                        FIELD_CREATED: min(loaded_at, until), FIELD_EXPIRED: until,
-                        FIELD_TTL: until + self.config.ttl_retain_seconds}
-        proxy = {**self._proxy(base_key, loaded), "_key": proxy_key}
-        self._put(self.naming.proxy_in(entity_collection), [proxy],
-                  "update" if self.config.smart_field and not known else "ignore")
-        self._move_relationships(entity_collection, loaded["_id"], proxy_key)
-        self._put(self.naming.has_version, self._links(entity_collection, version), "replace")
+        versions: dict[str, dict[str, Any]] = {}
+        superseded: dict[str, float] = {}
+        for state in states:
+            row, current = state["row"], state["live"]
+            loaded_at = min(state["loaded_at"], now)
+            version = {"_key": row, FIELD_PROXY: proxies[row]["_key"]}
+            if current is not None:  # loaded again, or left beside it by an earlier r2g
+                live = state["again"] and _values(documents[row]) != _values(current)
+            else:
+                # Linked as a live version, but not one: a run that did this was cut short
+                # before its last write, so the ProxyOut is that run's, and not an earlier r2g's.
+                live = not state["versioned"] or state["linked"] or state["again"]
+            if live:
+                version |= {FIELD_VERSION: 0 if state["last"] is None else state["last"] + 1,
+                            FIELD_CREATED: max(loaded_at, state["last_end"] or 0),
+                            FIELD_EXPIRED: NEVER_EXPIRES}
+                if current is not None:
+                    version[FIELD_CREATED] = max(version[FIELD_CREATED], current[FIELD_CREATED])
+                    superseded[current["_key"]] = version[FIELD_CREATED]
+            else:  # what the row was before its first version, or what its live one says
+                until = state["versioned_at"] if state["start"] is None else state["start"]
+                version |= {FIELD_VERSION: 0 if state["first"] is None else state["first"] - 1,
+                            FIELD_CREATED: min(loaded_at, until), FIELD_EXPIRED: until,
+                            FIELD_TTL: until + self.config.ttl_retain_seconds}
+            versions[row] = version
+        if unknown := [p for row, p in proxies.items() if row not in known]:
+            self._put(self.naming.proxy_in(entity_collection), unknown,
+                      "update" if self.config.smart_field else "ignore")
+        self._move_relationships(
+            entity_collection, {d["_id"]: proxies[row]["_key"] for row, d in documents.items()})
+        self._put(self.naming.has_version,
+                  [link for v in versions.values() for link in self._links(entity_collection, v)],
+                  "replace")
+        self._expire_versions(entity_collection, superseded)
         # These two last: until the document is a version the next change does all of it again,
         # and a ProxyOut without those edges says that the document is out of date.
-        self._put(proxy_out, [proxy], "ignore")
-        self._put(entity_collection, [version], "update")
-        return live
+        self._put(proxy_out, list(proxies.values()), "ignore")
+        self._put(entity_collection, list(versions.values()), "update")
+        return {row for row, v in versions.items() if v[FIELD_EXPIRED] == NEVER_EXPIRES}
 
-    def _move_relationships(self, entity_collection: str, document_id: str, proxy_key: str) -> None:
-        """Attach the edges that a bulk load attached to a document to its row's proxies."""
-        proxies = {"_from": self.naming.proxy_out, "_to": self.naming.proxy_in}
+    def _known_proxies(self, entity_collection: str, rows: list[str]) -> dict[str, str]:
+        """With a smart field, the key of the proxies of each row whose are found by it."""
+        if not self.config.smart_field:
+            return {}
+        return dict(self.writer.execute_aql(
+            f"FOR p IN @@proxies FILTER p.{FIELD_ROW} IN @rows RETURN [p.{FIELD_ROW}, p._key]",
+            {"@proxies": self.naming.proxy_in(entity_collection), "rows": rows},
+        ))
+
+    def _move_relationships(self, entity_collection: str, proxies: dict[str, str]) -> None:
+        """Attach the edges that a bulk load attached to documents to their rows' proxies.
+        *proxies* has the key of those by the document's id."""
+        sides = {"_from": self.naming.proxy_out, "_to": self.naming.proxy_in}
         for end, collection, edges in sorted(self._ends):
             if collection != entity_collection:
                 continue
             self.writer.ensure_collection(edges, edge=True)
-            query = (f"FOR e IN @@edges FILTER e.{end} == @document LIMIT {self._LINK_BATCH} "
-                     f"UPDATE e WITH {{ {end}: @proxy }} IN @@edges RETURN 1")
-            binds = {"@edges": edges, "document": document_id,
-                     "proxy": f"{proxies[end](entity_collection)}/{proxy_key}"}
+            query = (f"FOR e IN @@edges FILTER e.{end} IN @documents LIMIT {self._LINK_BATCH} "
+                     f"UPDATE e WITH {{ {end}: @proxies[e.{end}] }} IN @@edges RETURN 1")
+            binds = {"@edges": edges, "documents": list(proxies), "proxies": {
+                document: f"{sides[end](entity_collection)}/{key}"
+                for document, key in proxies.items()}}
             while len(self.writer.execute_aql(query, binds)) == self._LINK_BATCH:
                 pass
 
@@ -551,28 +632,35 @@ class TemporalApplier:
 
     def _expire_version(self, entity_collection: str, entity_key: str, now: float) -> None:
         """Close the interval on an entity version and its two version edges."""
-        ttl_at = now + self.config.ttl_retain_seconds
-        entity_query = (
-            "FOR e IN @@coll FILTER e._key == @key "
-            f"UPDATE e WITH {{ {FIELD_EXPIRED}: @now, {FIELD_TTL}: @ttl }} IN @@coll"
+        self._expire_versions(entity_collection, {entity_key: now})
+
+    def _expire_versions(self, entity_collection: str, ended: dict[str, float]) -> None:
+        """Close the interval on each live version, and on its two edges, when *ended* says."""
+        if not ended:
+            return
+        # The edges first: if the run is cut short in between, the version is still live, so the
+        # next change does both again. One that was cut short earlier may not have written them.
+        links = (
+            "LET ids = ATTRIBUTES(@ended) FOR l IN @@hv FILTER l._to IN ids OR l._from IN ids "
+            "LET at = NOT_NULL(@ended[l._to], @ended[l._from]) "
+            f"UPDATE l WITH {{ {FIELD_EXPIRED}: at, {FIELD_TTL}: at + @retain }} IN @@hv RETURN 1",
+            {"@hv": self.naming.has_version, "retain": self.config.ttl_retain_seconds,
+             "ended": {f"{entity_collection}/{key}": at for key, at in ended.items()}},
         )
+        if len(self.writer.execute_aql(*links)) < 2 * len(ended):
+            for key in ended:
+                self._link_missing(entity_collection, key)
+            self.writer.execute_aql(*links)
         self.writer.execute_aql(
-            entity_query,
-            {"@coll": entity_collection, "key": entity_key, "now": now, "ttl": ttl_at},
+            "FOR e IN @@coll FILTER e._key IN ATTRIBUTES(@ended) "
+            f"UPDATE e WITH {{ {FIELD_EXPIRED}: @ended[e._key], "
+            f"{FIELD_TTL}: @ended[e._key] + @retain }} IN @@coll",
+            {"@coll": entity_collection, "ended": ended,
+             "retain": self.config.ttl_retain_seconds},
         )
-        entity_id = f"{entity_collection}/{entity_key}"
-        edge_query = (
-            "FOR ed IN @@hv "
-            f"FILTER (ed._to == @eid OR ed._from == @eid) AND ed.{FIELD_EXPIRED} >= @never "
-            f"UPDATE ed WITH {{ {FIELD_EXPIRED}: @now, {FIELD_TTL}: @ttl }} IN @@hv"
-        )
-        self.writer.execute_aql(
-            edge_query,
-            {
-                "@hv": self.naming.has_version,
-                "eid": entity_id,
-                "never": NEVER_EXPIRES,
-                "now": now,
-                "ttl": ttl_at,
-            },
-        )
+
+
+def _values(document: dict[str, Any]) -> dict[str, Any]:
+    """What the source says of a row, of what its document or a version of it holds."""
+    ours = {"_id", "_key", "_rev", FIELD_PROXY, FIELD_VERSION, FIELD_CREATED, FIELD_EXPIRED, FIELD_TTL}
+    return {k: v for k, v in document.items() if k not in ours}
