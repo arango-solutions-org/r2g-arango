@@ -15,6 +15,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old setting in February 2027. Building r2g from source needs setuptools 77 or later, which pip fetches
   by itself.
 
+### Fixed
+
+- **A ClickHouse materialized view no longer adds a table named after a UUID (#283).** A view created
+  without `TO` keeps its rows in a hidden table such as `.inner_id.<uuid>`. r2g skips views, but read
+  that table as one of yours, so the mapping got a collection and a concept such as
+  `InnerIdF544e26d…`. Such tables are now left out, for window views too. If you load a view's rows
+  through its hidden table, create the view with `TO <table>` and load that table instead. A schema
+  file or mapping you already have keeps the hidden table until you make it again. The hidden
+  tables of a `TimeSeries` table are still read, because they are the only way to its rows.
+
 ## [0.29.1] — 2026-12-30
 
 ### Upgrading
