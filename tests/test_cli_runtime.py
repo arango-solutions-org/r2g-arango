@@ -6,6 +6,7 @@ These complement tests/test_cli.py, which covers the file-based commands.
 """
 from __future__ import annotations
 
+import sys
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -528,6 +529,28 @@ class TestCdcStartFromCatalogSource:
         assert kwargs["stream_schema"] == "R2G_CDC"
         assert kwargs["poll_interval"] == 60.0
         assert kwargs["recover_streams"] is True
+
+    @pytest.mark.parametrize(("source", "runner_name"), [
+        ("sf", "_run_snowflake_cdc"), ("dl", "_run_delta_cdc"),
+    ])
+    def test_only_a_postgresql_source_needs_psycopg(
+        self, schema_file, config_file, catalog, monkeypatch, source, runner_name,
+    ):
+        """psycopg comes with the ``postgres`` extra alone (r2g-arango#273)."""
+        monkeypatch.setitem(sys.modules, "psycopg", None)
+        for module in ("r2g.cdc.pg_listener", "r2g.connectors.postgres"):
+            monkeypatch.delitem(sys.modules, module, raising=False)
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch(f"r2g.main.{runner_name}") as run:
+            handler_cls.return_value.stats.as_dict.return_value = {}
+            handler_cls.return_value.resolver.log.summary.return_value = {"total_conflicts": 0}
+            result = runner.invoke(app, ["cdc-start", "--source", source, schema_file, config_file, "--once"])
+            assert result.exit_code == 0, result.exception
+            run.assert_called_once()
+            postgresql = runner.invoke(app, ["cdc-start", "--source", "pg", schema_file, config_file, "--once"])
+        assert postgresql.exit_code == 1
+        assert "psycopg" in plain_output(postgresql)
 
     def test_snowflake_reads_the_objects_named_with_changes(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \

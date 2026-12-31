@@ -2564,9 +2564,9 @@ def cdc_start(
     """
     from r2g.cdc.conflict import ConflictPolicy
     from r2g.cdc.handler import CDCHandler
-    from r2g.cdc.pg_listener import PGReplicationListener
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
+    # pg_listener is imported below, for PostgreSQL only: it needs psycopg, an extra (#273).
 
     policy = _conflict_policy(conflict_policy, temporal=temporal)
 
@@ -2701,7 +2701,7 @@ def cdc_start(
         if not polled:
             # A document keyed by a selected identity (#157) is found for a DELETE only
             # when the old row carries that identity, which takes REPLICA IDENTITY FULL.
-            from r2g.cdc.pg_listener import tables_without_full_replica_identity
+            from r2g.cdc.pg_listener import PGReplicationListener, tables_without_full_replica_identity
 
             keyed = [schema.tables[t] for t in sorted(selected_keys(mapping))
                      if t in schema.tables]
