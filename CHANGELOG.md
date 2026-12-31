@@ -15,6 +15,13 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old setting in February 2027. Building r2g from source needs setuptools 77 or later, which pip fetches
   by itself.
 
+### Fixed
+
+- **`cdc-start` needed `psycopg` for Snowflake and Delta Lake sources too (#273).** With only the
+  `snowflake` or `delta` extra installed, it stopped with `No module named 'psycopg'` before reading
+  anything. Now only a PostgreSQL source needs the `postgres` extra. If you installed `postgres` just to
+  get past this, you can leave it out.
+
 ## [0.29.2] — 2026-12-31
 
 ### Upgrading
