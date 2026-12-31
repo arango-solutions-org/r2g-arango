@@ -22,6 +22,8 @@ from r2g.types import (
     Table,
 )
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 runner = CliRunner()
 
 
@@ -413,6 +415,100 @@ class TestGenerateImport:
         assert result.exit_code == 0
         assert "graph creation" in result.output.lower()
 
+    def test_arangox_loader_puts_the_graph_step_in_the_script(
+        self, config_file, dumps_dir, tmp_path
+    ):
+        """arangox needs no ArangoDB client tools, so no arangosh file is left to run."""
+        output = tmp_path / "import.sh"
+        result = runner.invoke(app, [
+            "generate-import",
+            "--config", config_file,
+            "--data-dir", dumps_dir,
+            "--output", str(output),
+            "--graph-name", "test_graph",
+            "--loader", "arangox",
+        ])
+        assert result.exit_code == 0, result.output
+        script = output.read_text()
+        assert "arangox --output-format json import" in script.replace(" \\\n    ", " ")
+        assert "arangox graph create" in script.replace(" \\\n    ", " ")
+        assert not list(tmp_path.glob("*.js"))
+        assert "Warning" not in plain_output(result)
+
+    def test_unknown_loader_exits_1(self, config_file, dumps_dir, tmp_path, monkeypatch):
+        import structlog
+
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        output = tmp_path / "import.sh"
+        result = runner.invoke(app, [
+            "generate-import",
+            "--config", config_file,
+            "--data-dir", dumps_dir,
+            "--output", str(output),
+            "--loader", "arangoimportx",
+        ])
+        assert result.exit_code == 1
+        assert "loader must be one of" in " ".join(plain_output(result).split())
+        assert not output.exists()
+
+
+class TestFailureOutputHidesSecrets:
+    def test_a_failed_command_does_not_print_the_password(self, tmp_path, monkeypatch):
+        """The error path logs a traceback; its frame locals hold --password."""
+        import structlog
+
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        result = runner.invoke(app, [
+            "generate-import",
+            "--config", str(tmp_path / "missing.yaml"),
+            "--data-dir", str(tmp_path),
+            "--output", str(tmp_path / "import.sh"),
+            "--password", "sentinel-pw-91",
+        ])
+        assert result.exit_code == 1
+        assert "Traceback" in result.output  # the failure is still reported
+        assert "sentinel-pw-91" not in result.output
+
+    def test_a_mistyped_dsn_does_not_print_its_password(self, tmp_path, monkeypatch):
+        """libpq repeats a DSN it cannot parse; one slash short, it is not a URL to mask."""
+        pytest.importorskip("psycopg")
+        import structlog
+
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        result = runner.invoke(app, [
+            "dump-tables", "--conn", "postgres:/u:sentinel-pw-92@h/db",
+            "--output-dir", str(tmp_path),
+        ])
+        assert result.exit_code == 1
+        assert "Failed to dump tables" in result.output
+        assert "sentinel-pw-92" not in result.output
+
+    def test_the_cli_masks_target_and_catalog_endpoints(self, tmp_path, monkeypatch):
+        import structlog
+        from cryptography.fernet import Fernet
+
+        from r2g.security import SECRET_ENV
+
+        # Module loggers are cached on first use: not on the runner's stream, which closes.
+        monkeypatch.setattr("r2g.main.log", structlog.get_logger("test_cli"))
+        monkeypatch.setattr("r2g.catalog.logger", structlog.get_logger("test_cli"))
+        secret = "Sekr3tPa55w0rd"
+        monkeypatch.setenv(SECRET_ENV, Fernet.generate_key().decode("ascii"))
+        monkeypatch.setenv("R2G_CATALOG_DIR", str(tmp_path))
+        monkeypatch.setenv("COLUMNS", "200")
+        runner = CliRunner()
+        outputs = [
+            runner.invoke(app, ["target", "add", "--name", "t1", "--endpoint",
+                                f"http://root:{secret}@127.0.0.1:1", "--database", "db",
+                                "--username", "root", "--password", "pw"]).output,
+            runner.invoke(app, ["target", "list"]).output,
+            runner.invoke(app, ["catalog", "add", "--name", "om1", "--endpoint",
+                                f"https://alice:{secret}@om.invalid"]).output,
+            runner.invoke(app, ["catalog", "list"]).output,
+        ]
+        assert "t1" in outputs[1] and "om1" in outputs[3]
+        assert secret not in "".join(outputs)
+
 
 class TestGenerateCsvImport:
     def test_generate_csv_script(self, schema_file, config_file, dumps_dir, tmp_path):
@@ -441,6 +537,24 @@ class TestGenerateCsvImport:
         said = " ".join(plain_output(result).split())  # Rich wraps long lines
         assert "Warning: arangoimport converts" in said
         assert "users.email" in said
+
+    def test_arangox_loader(self, schema_file, config_file, dumps_dir, tmp_path):
+        output = tmp_path / "import_csv.sh"
+        result = runner.invoke(app, [
+            "generate-csv-import",
+            "--schema", schema_file,
+            "--config", config_file,
+            "--data-dir", dumps_dir,
+            "--output", str(output),
+            "--loader", "arangox",
+        ])
+        assert result.exit_code == 0, result.output
+        script = output.read_text()
+        assert "run_arangox " in script
+        assert "arangoimport --" not in script
+        said = " ".join(plain_output(result).split())
+        assert "Warning: arangox converts" in said
+        assert "truncates" not in said
 
     def test_refuses_a_masked_column_and_writes_no_script(
         self, schema_file, config_file, dumps_dir, tmp_path, monkeypatch

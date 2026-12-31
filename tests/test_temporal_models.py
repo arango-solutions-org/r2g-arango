@@ -59,3 +59,14 @@ class TestNamingKeys:
         naming = TemporalNaming(TemporalConfig(smart_field="tenant"))
         assert naming.proxy_key("42", {"_key": "42"}) == "42"
         assert naming.entity_key("42", 0, {"tenant": ""}) == "42-0"
+
+    def test_smart_field_values_that_are_not_legal_in_a_key(self):
+        """They went into it unchanged, and ArangoDB refused the document."""
+        naming = TemporalNaming(TemporalConfig(smart_field="tenant"))
+        assert naming.proxy_key("42", {"tenant": "acme corp/x"}) == "acme%20corp%2Fx:42"
+
+    def test_rows_that_could_be_mistaken_for_each_other(self):
+        naming = TemporalNaming(TemporalConfig(smart_field="tenant"))
+        rows = [("c", "a:b"), ("b:c", "a"), ("a:b:c", None)]
+        assert len({naming.proxy_key(key, {"tenant": tenant}) for key, tenant in rows}) == 3
+        assert TemporalNaming().proxy_key("a:b") == "a:b"

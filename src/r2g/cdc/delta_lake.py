@@ -55,8 +55,15 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol, Tuple, Type
 
 from r2g.log import get_logger
+from r2g.security import redact, redact_connection_string, secrets_in
 
 logger = get_logger(__name__)
+
+
+def shown_location(location: str) -> str:
+    """A table's location as errors, logs and the CLI show it: an object-store URL may
+    hold a key (``s3://KEY:SECRET@bucket``) or a signature (``?sig=``)."""
+    return redact_connection_string(location, source_type="delta")
 
 #: The table property that turns on the change data feed.
 CHANGE_FEED_PROPERTY = "delta.enableChangeDataFeed"
@@ -215,10 +222,14 @@ class DeltaRsReader:
             )
         except self._deltalake.exceptions.TableNotFoundError as err:
             at = "" if version is None else f" at version {version}"
-            raise DeltaTableMissing(f"no Delta table at {location}{at}: {err}") from err
+            raise DeltaTableMissing(
+                f"no Delta table at {shown_location(location)}{at}: {self._text(err, location)}"
+            ) from None
         except self._read_errors as err:
             at = "" if version is None else f" at version {version}"
-            raise DeltaReadError(f"{location}: cannot open the table{at}: {err}") from err
+            raise DeltaReadError(
+                f"{shown_location(location)}: cannot open the table{at}: {self._text(err, location)}"
+            ) from None
 
     # -- contract ------------------------------------------------------------
 
@@ -232,9 +243,13 @@ class DeltaRsReader:
             configuration = metadata.configuration
             table_id = str(metadata.id) if metadata.id else None
         except self._read_errors as err:
-            raise DeltaReadError(f"{location}: cannot describe the table: {err}") from err
+            raise DeltaReadError(
+                f"{shown_location(location)}: cannot describe the table: {self._text(err, location)}"
+            ) from None
         if not history or "timestamp" not in history[0]:
-            raise DeltaReadError(f"{location}: version {version} has no commit time in its history")
+            raise DeltaReadError(
+                f"{shown_location(location)}: version {version} has no commit time in its history"
+            )
         timestamp = datetime.fromtimestamp(int(history[0]["timestamp"]) / 1000, tz=timezone.utc)
         return DeltaTableInfo(
             version=version,
@@ -257,7 +272,9 @@ class DeltaRsReader:
                 if rows:
                     yield rows
         except self._read_errors as err:
-            raise DeltaReadError(f"{location}: reading version {version} failed: {err}") from err
+            raise DeltaReadError(
+                f"{shown_location(location)}: reading version {version} failed: {self._text(err, location)}"
+            ) from None
 
     def read_changes(
         self, location: str, start_version: int, end_version: int,
@@ -271,10 +288,12 @@ class DeltaRsReader:
         try:
             latest = int(table.version())
         except self._read_errors as err:
-            raise DeltaReadError(f"{location}: cannot read the latest version: {err}") from err
+            raise DeltaReadError(
+                f"{shown_location(location)}: cannot read the latest version: {self._text(err, location)}"
+            ) from None
         if end_version > latest:
             raise ChangeFeedUnavailable(
-                f"{location}: range {start_version}..{end_version} is past the latest "
+                f"{shown_location(location)}: range {start_version}..{end_version} is past the latest "
                 f"version {latest}"
             )
         size = max(1, batch_size)
@@ -291,13 +310,20 @@ class DeltaRsReader:
             if pending:
                 count += len(pending)
                 yield pending
-            logger.debug("delta_version_read", location=location, version=version, changes=count)
+            logger.debug("delta_version_read", location=shown_location(location), version=version, changes=count)
+
+    def _text(self, err: BaseException, location: str) -> str:
+        """*err*'s text; delta-rs may repeat the location, or a storage option, in it."""
+        options = [str(v) for v in (self._storage_options or {}).values() if len(str(v)) >= 8]
+        return redact(str(err), [*secrets_in(location, source_type="delta"), *options])
 
     def _failure(self, location: str, what: str, err: BaseException) -> DeltaReadError:
         """History that is gone means re-snapshot; anything else is an error."""
         if _history_gone(err):
-            return ChangeFeedUnavailable(f"{location}: {what}, its history is gone: {err}")
-        return DeltaReadError(f"{location}: {what}: {err}")
+            return ChangeFeedUnavailable(
+                f"{shown_location(location)}: {what}, its history is gone: {self._text(err, location)}"
+            )
+        return DeltaReadError(f"{shown_location(location)}: {what}: {self._text(err, location)}")
 
     def _load_version(self, table: Any, location: str, version: int) -> None:
         """Load ``version``; refused if the feed was off for it."""
@@ -305,10 +331,10 @@ class DeltaRsReader:
             table.load_as_version(version)
             configuration = table.metadata().configuration
         except self._read_errors as err:
-            raise self._failure(location, f"version {version} cannot be loaded", err) from err
+            raise self._failure(location, f"version {version} cannot be loaded", err) from None
         if not _feed_enabled(configuration):
             raise ChangeFeedUnavailable(
-                f"{location}: the change data feed was off at version {version} "
+                f"{shown_location(location)}: the change data feed was off at version {version} "
                 f"({CHANGE_FEED_PROPERTY} is not true), so the feed holds file contents, "
                 f"not row changes"
             )
@@ -320,13 +346,13 @@ class DeltaRsReader:
                 for row in batch.to_pylist():
                     if row.get("_change_type") != change_type:
                         raise DeltaReadError(
-                            f"{location}: version {version}: asked for {change_type} changes, "
+                            f"{shown_location(location)}: version {version}: asked for {change_type} changes, "
                             f"got {row.get('_change_type')!r}"
                         )
                     committed = row.get("_commit_timestamp")
                     if not isinstance(committed, datetime):
                         raise DeltaReadError(
-                            f"{location}: version {version} has a change with no commit time"
+                            f"{shown_location(location)}: version {version} has a change with no commit time"
                         )
                     yield DeltaChange(
                         row={k: v for k, v in row.items() if k not in _FEED_COLUMNS},
@@ -350,14 +376,14 @@ class DeltaRsReader:
             )
             batches = self._pa.RecordBatchReader.from_stream(stream)
         except self._read_errors as err:
-            raise self._failure(location, what, err) from err
+            raise self._failure(location, what, err) from None
         while True:
             try:
                 batch = batches.read_next_batch()
             except StopIteration:
                 return
             except self._read_errors as err:
-                raise self._failure(location, what, err) from err
+                raise self._failure(location, what, err) from None
             yield batch
 
     def close(self) -> None:

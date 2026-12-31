@@ -3,8 +3,11 @@
 The contract is arango-schema-analyzer #81: ``columns[].name`` is the physical column,
 ``property`` the *final* key in the sibling ``properties`` (after curated labels and
 collision resolution), and ``properties.<key>.field`` the stored attribute. Three names,
-three meanings; these tests keep them apart. A column carries ``property`` only when it
-feeds exactly one stored field and nothing else feeds that field.
+three meanings; these tests keep them apart. At most one column names a property: a field
+several columns feed (a concat) is named by none of them. A column names the one field it
+alone feeds, even when an expression also reads it into such a value, and names nothing
+when it alone feeds two fields (Arthur's review of #201). ``relation`` records the SQL
+schema only outside the default ``public``, as a snapshot does.
 """
 
 from __future__ import annotations
@@ -92,6 +95,36 @@ def test_relation_carries_a_non_default_sql_schema_and_a_view():
     table = _customers(schema_name="sales", is_view=True)
     doc = _doc(CollectionMapping(source_table="customers", target_collection="customers"), table)
     assert _spec(doc)["relation"] == {"kind": "view", "name": "customers", "schema": "sales"}
+
+
+def _reloaded(table: Table, tmp_path: Path) -> Table:
+    """``table`` after a snapshot save and reload, as ``export-csi --project`` reads it."""
+    path = tmp_path / "schema.json"
+    Schema(tables={table.name: table}).save_to_file(str(path))
+    return Schema.load_from_file(str(path)).tables[table.name]
+
+
+@pytest.mark.parametrize("schema_name", [None, "public"])
+def test_the_default_schema_exports_alike_live_and_after_a_snapshot_reload(tmp_path, schema_name):
+    """A snapshot records a schema only outside ``public`` (``Table`` serializer), and
+    ``qualified_name`` treats ``None`` and ``public`` alike; so does ``relation``. A live
+    Postgres capture sets ``public``: its export must equal the reloaded one."""
+    cm = CollectionMapping(source_table="customers", target_collection="customers",
+                           field_mappings={"customer_name": "buyer"})
+    live = _doc(cm, _customers(schema_name=schema_name), publisher_uri=PUBLISHER)
+    reloaded = _doc(cm, _reloaded(_customers(schema_name=schema_name), tmp_path),
+                    publisher_uri=PUBLISHER)
+    assert _spec(live)["relation"] == {"kind": "table", "name": "customers"}
+    assert _spec(live) == _spec(reloaded)   # relation, columns, properties and ids alike
+    assert _column(live, "customer_name")["property"] == "buyer"
+
+
+def test_a_non_default_schema_is_recorded_live_and_after_a_snapshot_reload(tmp_path):
+    cm = CollectionMapping(source_table="customers", target_collection="customers")
+    live = _doc(cm, _customers(schema_name="sales"))
+    reloaded = _doc(cm, _reloaded(_customers(schema_name="sales"), tmp_path))
+    assert _spec(live)["relation"] == {"kind": "table", "name": "customers", "schema": "sales"}
+    assert _spec(live) == _spec(reloaded)
 
 
 def test_without_a_schema_nothing_relational_is_claimed():
@@ -206,6 +239,22 @@ def test_a_single_source_expression_references_its_target():
     assert _column(doc, "email")["property"] == "contact"
 
 
+def test_an_excluded_column_an_expression_reads_is_listed_with_the_property_it_feeds():
+    """Mapping exclusion keeps ``ssn`` out of ``properties``, but the mapping still reads it
+    to compute ``ssnLast4``, so the relational source lists it (P12.18). This is mapping
+    metadata, not a consent withhold: dropping a column before export is r2g-arango#115."""
+    cm = CollectionMapping(
+        source_table="customers", target_collection="customers", exclude_fields=["ssn"],
+        field_expressions=[FieldExpression(target="ssnLast4", sources=["ssn"],
+                                           expression="RIGHT(@ssn, 4)")])
+    doc = _doc(cm, _customers(Column(name="ssn", data_type="char(11)", is_nullable=False)))
+    assert _column(doc, "ssn") == {"name": "ssn", "sqlType": "char(11)", "nullable": False,
+                                   "property": "ssnLast4"}
+    assert "ssn" not in _spec(doc)["properties"]
+    assert _spec(doc)["properties"]["ssnLast4"]["field"] == "ssnLast4"
+    assert _analyzer_issues(doc) == []
+
+
 def test_a_masked_column_still_references_its_own_property():
     """A pass-through mask keeps the column's own name, so the column still feeds one field."""
     cm = CollectionMapping(source_table="customers", target_collection="customers",
@@ -225,6 +274,49 @@ def test_a_multi_source_expression_lists_its_columns_without_a_property():
     assert "property" not in _column(doc, "email")
     assert "label" in _spec(doc)["properties"]
     assert _analyzer_issues(doc) == []
+
+
+def _split_name(*kept_extra: str, **cm_kwargs) -> dict:
+    """``customers(first, last)`` both stored as themselves, plus ``fullName`` from both."""
+    first = Column(name="first", data_type="text")
+    last = Column(name="last", data_type="text")
+    cm = CollectionMapping(
+        source_table="customers", target_collection="customers",
+        field_expressions=[FieldExpression(target="fullName", sources=["first", "last"],
+                                           expression="CONCAT(@first, ' ', @last)"),
+                           *cm_kwargs.pop("extra_expressions", [])],
+        **cm_kwargs)
+    return _doc(cm, _customers(first, last))
+
+
+def test_a_kept_column_also_read_by_a_multi_source_expression_keeps_its_own_property():
+    """ASA #81 limits each *property* to one column, not each column to one property:
+    ``first`` alone feeds ``first``, so it names it; only ``fullName``, fed by two
+    columns, goes unnamed (Arthur's review of #201)."""
+    doc = _split_name()
+    assert _column(doc, "first")["property"] == "first"
+    assert _column(doc, "last")["property"] == "last"
+    assert all(c.get("property") != "fullName" for c in _spec(doc)["columns"])
+    assert "fullName" in _spec(doc)["properties"]
+    assert _analyzer_issues(doc) == []
+
+
+def test_a_column_alone_feeding_two_fields_still_names_neither_beside_a_concat():
+    """Negative control for the rule above: ``first`` alone feeds ``first`` and
+    ``givenName``, two candidates, so it names neither; ``last`` is unaffected."""
+    doc = _split_name(extra_expressions=[
+        FieldExpression(target="givenName", sources=["first"], expression="@first")])
+    assert "property" not in _column(doc, "first")
+    assert _column(doc, "last")["property"] == "last"
+    assert _analyzer_issues(doc) == []
+
+
+def test_a_renamed_kept_column_read_by_a_concat_names_its_final_property():
+    """Positive control through a rename: ``first`` is stored as ``given``; the concat
+    does not hide that ``first`` alone feeds it."""
+    doc = _split_name(field_mappings={"first": "given"})
+    assert _column(doc, "first")["property"] == "given"
+    assert _spec(doc)["properties"]["given"]["field"] == "given"
 
 
 def test_a_column_feeding_two_fields_references_neither():
@@ -365,8 +457,9 @@ def test_relationships_carry_no_relational_source():
 # ── legacy documents ─────────────────────────────────────────────────
 
 
-def test_the_legacy_fixtures_still_validate():
-    """Documents written before the relational fields stay valid: the fields are optional."""
+def test_the_golden_exports_validate_and_every_reference_resolves():
+    """The golden exports carry the relational fields; they validate, and the released
+    contract finds each ``property`` naming a key of its ``properties``, none twice."""
     fixtures = Path(__file__).parent / "fixtures"
     for path in (fixtures / "csi_identity" / "legacy_no_publisher.json",
                  fixtures / "serialization_compat" / "reference.csi.json"):
@@ -374,6 +467,8 @@ def test_the_legacy_fixtures_still_validate():
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             validate_csi(doc)
+        assert any("columns" in spec for spec in doc["arangoPhysicalMapping"]["entities"].values())
+        assert _analyzer_issues(doc) == []
 
 
 # ── the real project export ──────────────────────────────────────────

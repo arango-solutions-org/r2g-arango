@@ -9,9 +9,9 @@ Two guardrails carry over from the rest of Phase 10:
 - **Structural detectors always run** (repeating groups, 1:1 splits); the
   functional-dependency / multi-valued detectors run only when a ``sampler`` is
   supplied.
-- **Classification gate:** columns at/above the redaction threshold are added to
-  the analyzer's ``no_sample_columns`` so a Restricted/PII column is never
-  value-sampled while computing grounding — mirroring the value-sampling gate.
+- **Classification gate:** columns classified ``confidential`` or above are added to
+  the analyzer's ``no_sample_columns``, so they are never value-sampled while
+  computing grounding — the same line as the value-sampling gate.
 """
 
 from __future__ import annotations
@@ -19,11 +19,11 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from r2g.classification import exceeds_threshold, tier_of
-from r2g.llm.prompt import DEFAULT_REDACTION_THRESHOLD
+from r2g.llm.prompt import DEFAULT_SAMPLING_THRESHOLD
 from r2g.types import Schema
 
 
-def _restricted_columns(schema: Schema, threshold: str) -> set[str]:
+def _unsampled_columns(schema: Schema, threshold: str) -> set[str]:
     """Qualified ``table.column`` names at/above ``threshold`` (never sampled)."""
     out: set[str] = set()
     for tname, table in schema.tables.items():
@@ -37,7 +37,7 @@ def build_grounding(
     schema: Schema,
     *,
     sampler: Optional[Any] = None,
-    redaction_threshold: str = DEFAULT_REDACTION_THRESHOLD,
+    redaction_threshold: str = DEFAULT_SAMPLING_THRESHOLD,
     min_confidence: float = 0.4,
     sample_limit: int = 10_000,
     max_items: int = 50,
@@ -58,7 +58,7 @@ def build_grounding(
         sample=bool(sampler),
         sample_limit=sample_limit,
         min_confidence=min_confidence,
-        no_sample_columns=frozenset(_restricted_columns(schema, redaction_threshold)),
+        no_sample_columns=frozenset(_unsampled_columns(schema, redaction_threshold)),
     )
     findings = analyze_denormalization(schema, options=opts, sampler=sampler)
     return summarize_findings_for_prompt(findings, max_items=max_items)

@@ -54,7 +54,7 @@ def _comment_lines(script: str) -> list[str]:
 
 def test_jsonl_script_names_stay_inside_comments(tmp_path):
     marker = tmp_path / "PWNED"
-    script = ArangoImportGenerator(_mapping(_hostile(marker)), data_dir="/nonexistent") \
+    script = ArangoImportGenerator(_mapping(_hostile(marker)), data_dir="/nonexistent", database="graphdb") \
         .render_script(graph_name="g")
     leaked = _comment_lines(script)
     assert leaked and all(ln.startswith("# ") for ln in leaked), leaked
@@ -64,7 +64,7 @@ def test_jsonl_script_names_stay_inside_comments(tmp_path):
 def test_running_the_jsonl_script_does_not_run_a_name(tmp_path):
     """End to end: the script runs (with stub tools) and the name's command does not."""
     marker = tmp_path / "PWNED"
-    script = ArangoImportGenerator(_mapping(_hostile(marker)), data_dir=str(tmp_path)) \
+    script = ArangoImportGenerator(_mapping(_hostile(marker)), data_dir=str(tmp_path), database="graphdb") \
         .render_script(graph_name="g")
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -85,5 +85,5 @@ def test_csv_script_column_names_stay_inside_comments():
         Column(name=bad, data_type="text", is_nullable=True)])})
     cfg = MappingConfig.model_validate(
         {"collections": {"t": {"source_table": "t", "target_collection": "t"}}, "edges": []})
-    leaked = _comment_lines(CsvImportGenerator(cfg, schema).render_script())
+    leaked = _comment_lines(CsvImportGenerator(cfg, schema, database="graphdb").render_script())
     assert leaked and all(ln.startswith("# ") for ln in leaked), leaked

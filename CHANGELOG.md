@@ -9,6 +9,763 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **CSI exports record each entity's relational source (r2g-arango#91, PRD P12.18).** Each entity mapping
+  in `arangoPhysicalMapping` (and `physicalMapping`) now carries `relation` (the table or view, and its SQL
+  schema when it is recorded and is not the default `public`, matching how snapshots record it, so a live
+  capture and its reload export alike) and `columns[]` (each kept or expression-read column with its SQL type and
+  nullability), following arangodb-schema-analyzer #81. A column's `property` names the final property it
+  alone feeds, so a reader can follow a renamed column to its property and, with a publisher, to its
+  `propertyIds` entry; a value several columns feed, such as a concat, is named by none. The fields are
+  additive and on by default: documents validate as before and mapping identities are unchanged, but a
+  consumer that compares CSI files byte for byte will see them.
+
+## [0.29.1] — 2026-12-30
+
+### Upgrading
+
+- **If you load with CSV-direct scripts and a foreign key has several columns, generate the scripts
+  again.** The ones you have can add edges to documents that do not exist. If r2g now refuses the mapping,
+  use JSONL mode. The entry under *Fixed* has a query that finds such edges in a graph you already loaded.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **CSV-direct added edges to documents that do not exist (PRD P1.7).** In a relationship whose foreign
+  key has several columns, a row with a NULL in any of them got an edge to an id such as `parents/x_`,
+  and the script reported success. This happened with arangoimport and with arangox, with or without
+  `--null-value`. `generate-csv-import` and Studio's CSV-direct preview now refuse such a relationship
+  when one of its columns is nullable, and name it; use JSONL mode (`transform-all`, then
+  `generate-import`), which leaves those edges out, as `stream` and change capture do. Primary-key columns
+  do not count as nullable, but in a folder of CSV files every other column does. Load packages use
+  JSONL mode and were not affected. CSV-direct scripts made earlier still add the edges. After such a load,
+  `FOR e IN <edge collection> FILTER DOCUMENT(e._to) == null RETURN e` finds them, along with any other
+  edge whose target is missing.
+
+## [0.29.0] — 2026-12-30
+
+### Upgrading
+
+- **If r2g reads PostgreSQL through a login that has only `SELECT`, take a new schema and reload.**
+  r2g now sees primary keys it missed before, so those tables' documents and edges get different keys.
+  Loading over the old graph leaves second documents and stale edges. The entry under *Fixed* has the
+  steps.
+- **If you use `--temporal`, run `cdc-start` or `kafka-start` once before your next bulk load.** The first
+  start replaces an index, which can take a while on a large collection.
+- **If you loaded a table again to repair a `--temporal` graph, restart capture.** Rows that had changed
+  before that load kept their old values. The entry under *Fixed* says which rows need one more load.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **With `--temporal`, loading a table again did not update rows that had changed before (PRD P5.1).** Their
+  live versions kept the old values, and the next change to such a row filed the newly loaded document as
+  history. `cdc-start` and `kafka-start` now make a new version of each such row when they start, if its
+  values differ. **To upgrade:** if you loaded a table again to repair a temporal graph, restart capture.
+  Rows that no change has touched since that load are then brought up to date; load the table once more
+  for the others.
+- **With `--temporal`, a bulk load failed if capture had started on the empty collection (PRD P5.6).**
+  ArangoDB answered `invalid arithmetic value`, because the index on the versions' dates refused
+  documents without dates. That index is now sparse. **To upgrade:** run `cdc-start` or `kafka-start`
+  once before you load. r2g then replaces the index, which can take a while on a large collection. If you
+  loaded the rows before capture started, r2g made an ordinary index instead, which still works; to get
+  the faster one, drop the index `temporal_interval`, and r2g creates it again at the next start.
+- **With `--temporal`, a failed write could leave a version's `hasVersion` edges live or missing (PRD
+  P5.3).** The next change to the row now completes them.
+- **A read-only PostgreSQL login sees primary keys.** r2g read them from `information_schema`, which
+  hides a table's constraints from a login that has only `SELECT` on it. Such a table looked
+  keyless, so its R2RML subject was usually built from every column, and R2RML gives a row with a `NULL` in
+  any of them no subject. Keys are now read from `pg_catalog`, as foreign keys already were, and a
+  composite key keeps its declared column order. A key with a column the login may not read is still
+  left out. **To upgrade** a graph
+  loaded through such a login: (1) take a new schema first (`r2g source snapshot` or
+  `r2g ingest-schema`), since loads and exports use the saved one; (2) if a key overlay or a
+  mapping's `key_fields` gave such a table its key, check it, because the table's own primary key now
+  wins over an overlay's; (3) empty the affected tables' collections and every edge collection that
+  starts or ends at them, then reload. Both are keyed differently now, so loading over them leaves
+  second documents and stale edges; (4) export the R2RML mapping again.
+
+## [0.28.1] — 2026-12-29
+
+### Upgrading
+
+- **If you ran 0.28.0 with `--temporal` on a graph that a bulk load wrote, look for missing rows.** A
+  failed write could take a row out of the current graph. The entry under *Fixed* says how to find such
+  rows and bring them back.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **With `--temporal`, a row could disappear from the current graph after a failed write (PRD P5.1).**
+  0.28.0 turns the document that a bulk load wrote into the row's first version, in several writes. If the
+  last one failed, or the run was stopped just before it, the next change that referred to the row expired
+  it, although it was still in the source. The next run now finishes the job, and the row stays current.
+  **To upgrade:** if 0.28.0 logged `cdc_temporal_delta_failed` or was killed, look for rows of the source
+  that have no current version in the graph. Any update brings a row back, even one that changes nothing
+  (`UPDATE t SET id = id WHERE ...`).
+
+## [0.28.0] — 2026-12-29
+
+### Upgrading
+
+- **If you use `--temporal` with `--conflict-policy last_write_wins`, drop that policy.** `cdc-start` and
+  `kafka-start` now refuse the two together. The policy never had an effect there.
+- **If you use `--temporal` on a graph that a bulk load wrote, look for deleted rows.** Earlier releases
+  left them in the graph, and upgrading does not remove them. The entry under *Fixed* says how to find
+  them.
+- **Generate your import scripts again.** The ones you have can report success without loading a table.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Changed
+
+- **`cdc-start` and `kafka-start` refuse `--temporal` with `--conflict-policy last_write_wins` (PRD Phase 5).**
+  Temporal mode writes versions in the order changes arrive and does not compare their positions, so the
+  policy had no effect: a change that arrived late became the current version, with no warning. **To
+  upgrade:** if you use both, drop `--conflict-policy last_write_wins`. What r2g writes stays the same.
+
+### Fixed
+
+- **With `--temporal`, a deleted row stayed in the graph if a bulk load had written it (PRD P5.1).** Such a
+  row had no version, so a delete changed nothing. If the row had changed first, its versions expired but
+  the loaded document stayed. A new relationship to such a row led to a document that does not exist. The
+  loaded document now becomes the row's first version, valid from when it was loaded, when a change first
+  writes the row, deletes it or refers to it. Its relationships move to the row's proxies. **To upgrade:**
+  r2g cannot tell which rows were deleted before the upgrade. In each collection, compare the keys of the
+  documents that have no `_proxy` field with the source, and remove the documents whose rows are gone.
+- **A generated import script reported success when a collection could not be created (PRD P1.9).**
+  `arangoimport` then loads no rows, yet counts no errors and exits 0, so the script went on without
+  that table. It happens when ArangoDB refuses the collection's name (one that starts with a digit,
+  such as `2020_sales`) or the user cannot write to the database. The script now stops and shows
+  ArangoDB's message, and so does loading a package. Scripts for arangox already stopped. **To
+  upgrade:** generate your scripts again, and look for empty or missing collections in what the old ones
+  loaded.
+
+## [0.27.1] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal` with `--smart-field`, repair the graph.** Earlier releases kept deleted rows
+  current and gave every relationship ends that do not exist. The entry under *Fixed* has the steps.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Fixed
+
+- **`--temporal --smart-field` ignored deletes, and its relationships led nowhere (PRD P5.8).** The keys
+  of a row's documents start with its value of that field, and neither a delete nor a foreign key says
+  it. So deleted rows stayed current, every relationship pointed to a document that does not exist, and
+  a row whose value changed was current twice. A value that is not legal in a key, such as one with a
+  space, was refused. r2g now stores each row's own key in its `ProxyIn` document (`_row`) and finds the
+  document by that. When a row's value changes, it keeps its history and relationships. A graph written
+  with this option by an earlier release needs repair. With capture running, write every row again
+  (`UPDATE <table> SET id = id`), referenced tables first. Current versions created before that are left
+  over from the defects above: list them with `FOR d IN <collection> FILTER d.expired >= 9e18 AND
+  d.created < <when you started> RETURN d`, and set their `expired` to the current time.
+- **`--temporal` lost a version whose key another row had (PRD P5.1).** Version 0 of row 1 has the key
+  `1-0`. If a bulk load had written a row whose own key is `1-0`, the version was not written, and
+  nothing was logged. It now takes the next number that is free.
+
+## [0.27.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, expect the first write to each collection to take longer.** r2g builds an
+  index on it and adds version links that earlier releases left out. In a test, adding the links took
+  about 5 seconds for 100,000 versions.
+- **If you use `--temporal`, check for rows that were deleted and came back.** Earlier releases could
+  leave them absent, and upgrading does not bring them back. The entry under *Fixed* has the query that
+  lists them and how to repair them.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Added
+
+- **`cdc-start` reads the tables you choose (PRD P6.23, #214).** `--include-tables` and
+  `--exclude-tables`, as on `r2g stream`, keep a copy that holds only some of the mapped tables current
+  from a Snowflake or Delta Lake source. Until now `cdc-start` read every mapped table and wrote the
+  others into the copy too. A name that is not a mapped table, a filter that leaves no table, and one that
+  leaves out a table writing into a collection the run also writes are refused before anything is written.
+  A PostgreSQL source refuses both options, since reading its slot uses up every table's changes.
+
+### Changed
+
+- **`--temporal` adds an index named `temporal_version` to each document collection (PRD P5.6).** It is
+  built the first time r2g writes to the collection after you upgrade, and that write waits for it; reads
+  and other writes go on. Each UPDATE and DELETE read every current version to find its row's, so they
+  slowed as the table grew. In a test with 100,000 rows an UPDATE took 88 ms, and now takes about 5 ms,
+  the same as with 1,000.
+
+### Fixed
+
+- **`--temporal` left out version links when two tables had a row with the same key (PRD P5.3).** All
+  tables' links share the `hasVersion` collection, and their keys did not name the table. If two tables
+  both had a row 1, the second one's links were dropped and nothing was logged. The version history query
+  then returned nothing for that row, and a traversal could not get from it to its relationships or back.
+  The rows themselves were stored correctly. Existing graphs are repaired: the first time r2g writes to a
+  collection after you upgrade, it adds the links that are missing, with their dates, and logs
+  `temporal_links_added`. That write waits for it, about 5 seconds for 100,000 versions in a test. A
+  collection that r2g does not write to again is not repaired. New links have a different kind of `_key`,
+  so find a link by its `_from` or `_to`.
+- **`--temporal` lost rows that were deleted and came back (PRD P5.1).** When a deleted row was inserted
+  again, or a primary key changed and later changed back, no version was written and nothing was logged.
+  The row stayed absent, whatever changed in it later, until its first version aged out (`--ttl-seconds`,
+  30 days by default). It now gets the next version number. Upgrading does not bring back rows already
+  lost; the next change to each one does. To find them, run
+  `FOR p IN <collection>ProxyIn FILTER LENGTH(FOR d IN <collection> FILTER d._proxy == p._key AND
+  d.expired >= 9e18 LIMIT 1 RETURN 1) == 0 RETURN p._key`, which also lists rows that really are deleted.
+  Then, with capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`).
+
+## [0.26.0] — 2026-12-28
+
+### Upgrading
+
+- **If you use `--temporal`, check for incomplete versions.** Earlier releases could drop an unchanged
+  large value from the version an UPDATE wrote. The entry under *Fixed* has the query that finds the
+  affected rows and how to repair them.
+- **Install arangox 0.1.5 before you generate scripts with `--loader arangox` again.** New scripts stop on
+  an older one.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
+### Added
+
+- **CSV-direct loads nullable text columns exactly with arangox.** `dump-tables` and `source dump`
+  take `--null-value TEXT` and write NULL as that text; `generate-csv-import --loader arangox` takes
+  the same option and loads it as `null`. Text such as `true` or `789` then stays text, and NULL stays
+  apart from an empty string. A table that holds the text itself is refused, since that value would
+  load as NULL. `validate-data`, `transform-all`, `transform-nodes` and `transform-edges` take the
+  option to read such a dump. Without it nothing changes.
+
+### Changed
+
+- **Scripts written with `--loader arangox` need arangox 0.1.5 or later** (it was 0.1.4), and stop
+  before touching any data on an older one.
+
+### Fixed
+
+- **`--temporal` lost large values that did not change (PRD P5.1).** PostgreSQL leaves an unchanged
+  large value (roughly 2 kB and up) out of an UPDATE unless the table has `REPLICA IDENTITY FULL`. Each
+  UPDATE then wrote a version without that field, and nothing was logged. The new version now takes the
+  value from the one before it, also when the primary key changed, or from the document a bulk load
+  wrote. If neither has it, r2g logs `cdc_document_incomplete`. Upgrading does not repair versions
+  already written. To find the rows whose current version lacks a field, here `body`, run
+  `FOR d IN <collection> FILTER d.expired >= 9e18 AND !HAS(d, "body") RETURN d._proxy`. Then, with
+  capture running, set `REPLICA IDENTITY FULL` on the table and update those rows
+  (`UPDATE <table> SET id = id WHERE id IN (…)`): each gets a complete new version. Older versions stay
+  incomplete.
+
+## [0.25.0] — 2026-12-27
+
+### Upgrading
+
+This release fixes security problems. After upgrading:
+
+- **Look at the entitlement report** of every project with classified columns, and load it again. A
+  classification now applies whatever the letter case of its name, and one made after the project was
+  created counts too, so columns that loaded in clear may now be left out.
+- **Generate your import scripts again**, set `ARANGO_PASSWORD` where they run, and delete old scripts
+  that hold a password, or change it.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+- **Rewrite field expressions for `ksql` or `python`** for `aql`. Loads now refuse them; before, the
+  column was loaded unchanged.
+- **Check any mapping you exported from the visualizer page.** The export dropped field expressions,
+  masks included.
+- **Treat old logs, load histories and dead-letter files as holding source data.** They may repeat row
+  values, and upgrading does not clean them.
+- **Empty and reload** tables you capture whose foreign or primary keys changed at the source, and,
+  with `wal2json`, those truncated there. `--plugin wal2json` now needs wal2json 2.0 or later.
+- **Update the `mcp` package** to 1.23 or later if you pin it.
+
+### Security
+
+- **The sensitivity gate could load a classified column it had not reported (PRD P9.5).** Where a field
+  expression and a plain column gave the same property, the gate removed the expression and the plain
+  column loaded in its place, whatever its classification. Both are left out now. Where two mappings
+  load one table into the same collection, it could also remove the mask in one because of a field in
+  the other. If your mapping has either, load that table again.
+- **Text that only read like a mask counted as one**, so a sensitive column could load in clear.
+- **A classification was lost when its letter case differed from the column's (PRD P9.2)**, and a
+  re-synced one did not reach a project pinned to an older snapshot. The gates and the samplers then
+  took the column for a public one, the Studio's load and AI suggestions included. Names now match in
+  any case, one that matches no column is logged, and the higher of the snapshot's and the source's
+  level counts. If you classified columns after you created a project, look at its entitlement report
+  and load it again.
+- **Breaking: a field expression for `ksql` or `python` is refused (PRD P5c.1.4).** r2g cannot run
+  either, and loaded the source column unchanged instead, so a column hashed that way was loaded in
+  clear. `validate-config` and every load now name the field. Write the expression for `aql`.
+- **A CSV file that could not be read put its rows in the error.** After an unclosed quote that was the
+  rest of the file, in logs, the load history and the API. The error now gives the column's number.
+- **`R2G_API_TOKEN` did not cover every Studio route.** Behind a root path or a mount, no route asked
+  for it. Elsewhere, any path ending in `/stream` was let through, so a source or project named
+  `stream` could be read, changed or deleted without the token.
+- **A load package could show one thing and run another (PRD P6.14).** Its checksums said only that the
+  files were the ones listed. `r2g bundle` now writes the whole package again from the mapping, snapshot
+  and ontology in it, and refuses one that does not come out the same, byte for byte.
+  `preflight.json` and `bundle inspect` say what becomes of every sensitive column: left out, masked,
+  loaded, or used in a key. **To upgrade:** a package opens only in the r2g version that built it,
+  `bundle inspect` and `bundle approve` included. Build packages again after upgrading, and review them
+  again.
+- **A row without a key was printed whole.** The error named every value in the row, including columns
+  left out as sensitive, in logs, the load history and the API. It now names the key column only.
+- **More row values are kept out of logs and the API.** The Studio's load-errors route repeated the
+  document ArangoDB rejected. Logs held values that did not fit their column's type, change messages
+  that could not be read, what a failed AQL expression was given, and the change-capture keys of tables
+  without a primary key, which are whole rows: those are now logged as a digest, and ArangoDB's errors
+  about them as a number. Dead-letter files are readable by their owner only.
+- **A table or column named `@NAME@` was replaced from the environment in generated import scripts.**
+  `arangoimport` and `arangosh` do this to every option, so `@ARANGO_PASSWORD@` in a source's names
+  put the password into a collection or field name. The target's user and database are escaped too.
+  Generate your scripts again.
+- **Breaking: `generate-import` and `generate-csv-import` no longer write the password into the
+  script**, which anyone on the machine could read. The script takes `ARANGO_PASSWORD` when it runs
+  and stops if it is needed and not set. Delete old scripts that hold a password, or change it. In
+  Python, `generate_script` and `generate_csv_script` write it only with `secret_safe=False`.
+- **The mapping visualizer ran markup in names.** A table, column or collection name could add a script
+  to the page. Names are now shown as text.
+- **The mapping visualizer's YAML export lost settings**, field expressions among them, so a masked
+  column was no longer masked in the exported mapping. It now holds the whole mapping with your edits,
+  and quotes names that would otherwise change it. Check a mapping you exported and use.
+- **Classified columns were value-sampled on some paths (PRD Phase 9).** The Studio's foreign-key and
+  denormalization checks, `shared-keys infer` and `source suggest-keys` read columns that
+  `source infer-fks` skips. All of them now skip columns classified `confidential` or above.
+  `shared-keys infer` and `source suggest-keys` gain `--allow-sensitive` and `--sensitivity-threshold`;
+  the Studio has no override.
+- **AI suggestions with samples sent `confidential` values to the model's provider (PRD P10.2, P11.10).**
+  `ontology suggest --sample`, and the Studio's version, skipped only `restricted` columns. They now
+  skip every column classified `confidential` or above, and `--ground` no longer reads them either (it
+  sent counts, not values). The model still sees a `confidential` column's name and type. If you
+  sampled a source that has such columns, example values from them were in the prompt.
+- **The MCP server over SSE could be reached by a web page when it had no token**, with mcp 1.20 to
+  1.22: they did not check which host name a request was addressed to. The `mcp` extra now needs 1.23
+  or later, and r2g sets the check itself.
+- **`bundle inspect` could show a target as another one**, where a name held an invisible character or a
+  letter that looks like another. It quotes each part and spells such letters out.
+
+### Changed
+
+- **`--plugin wal2json` needs wal2json 2.0 or later (PRD P3.1).** `cdc-start` now reads its format 2.
+  With 1.0 every poll fails with `cdc_poll_error`, and no change is lost. Existing replication slots
+  work as they are. For this plugin `--batch-size` now counts rows, plus two per transaction, where it
+  counted transactions.
+
+### Fixed
+
+- **A generated append script could empty a collection** if a column's name held the text
+  ` --overwrite true `.
+- **`r2g mcp --transport sse --host 0.0.0.0` refused clients that used the machine's name or address**
+  with HTTP 421. With a token, which such a server always has, it now answers to any name.
+- **A classified column kept every column of the same name from being sampled**, in other tables too.
+- **Change capture left the old relationship and document behind when a key changed (PRD P3.0b).** An
+  UPDATE that changed a foreign key kept the old edge beside the new one, and one that set it to NULL
+  kept the edge. An UPDATE that changed a primary key kept the old document and its edges. This happened
+  under every conflict policy, with PostgreSQL and Kafka sources, and with Snowflake where a foreign key
+  or a selected key (`key_fields`) changed. All are now removed. **Reload any table whose keys may have
+  changed since it was loaded:** upgrading does not remove what is already there.
+  - Without `REPLICA IDENTITY FULL`, PostgreSQL does not send the old foreign key. r2g then deletes the
+    document's other edges in that edge collection, **including any you added yourself**, and a DELETE
+    now removes the row's edges too. This costs one more query per foreign key for each UPDATE; `FULL`
+    avoids it. Where the primary key is `DEFERRABLE`, or there is none, the old document is removed only
+    with `FULL`.
+  - `log_and_skip` and `fail` now write the new edge or document. Before, `log_and_skip` skipped it and
+    `fail` stopped.
+- **`--conflict-policy last_write_wins` let old changes overwrite newer ones (PRD P3.4).** Only an
+  INSERT was compared with the stored document, so an UPDATE or DELETE that arrived late was applied.
+  Positions were also compared as text, where `0/10000000` sorts before `0/9000000`, so a newer INSERT
+  could be skipped. All three operations are now compared, as numbers, and an INSERT stores its position
+  in `_r2g_lsn` as an UPDATE did. If you use this policy and moved the source to a new PostgreSQL
+  cluster, reload its tables: the new positions can be lower than the stored ones. The default,
+  `source_wins`, is not affected.
+- **`--conflict-policy last_write_wins` dropped updates with nothing to replace (PRD P3.4).** Filling
+  in a foreign key that was NULL created no edge, and changing a primary key created no new document,
+  even when no change arrived late. Both are now written, as `source_wins` does. An UPDATE that arrives
+  late can now recreate a deleted document, as an INSERT already could. If you use this policy, reload
+  the tables where either happened.
+- **`cdc-start --plugin wal2json` ignored a `TRUNCATE` without a word (PRD P3.1).** The warning added in
+  0.24.0 came only with `test_decoding`, because wal2json's format 1 leaves a `TRUNCATE` out. Both
+  plugins now log `cdc_truncate_not_carried` for each table. If you capture with `wal2json`, reload any
+  table that was truncated at the source.
+
+## [0.24.0] — 2026-12-26
+
+### Upgrading
+
+Some copies hold wrong or duplicate documents that this release does not repair. After upgrading:
+
+- **Empty and reload** a graph loaded with `transform-all`, or kept current with `cdc-start`, whose keys
+  are of a type listed under "different keys" below.
+- **Reload** tables you capture that have quoted names, array or bit columns, or large values, and
+  tables with array columns loaded with `transform-all`.
+- **Reload** the tables captured in any session whose log shows `cdc_poll_error` with "Row missing key
+  value".
+- **Change** any `collection_type: edge` in a mapping to `document`, then load again. Loads now refuse
+  the setting; before, they left those rows out.
+- **Name a dedicated ArangoDB database** wherever you relied on the default, in commands, scripts, MCP
+  calls, the Studio API and the Python library. Nothing falls back to `_system` any more, and the
+  command line and MCP server refuse it. If your graph is in `_system`, load it into another database.
+
+Otherwise, a graph loaded only by `stream` needs no reload.
+
+### Changed
+
+- **The ArangoDB database is required; nothing defaults to `_system` any more (PRD §5).** `stream`,
+  `cdc-start`, `kafka-start`, `selective-reload`, `generate-import`, `generate-csv-import` and
+  `project create` wrote to, or were set up for, ArangoDB's own `_system` database when no database
+  was named. They now stop and ask for `--database` or `ARANGO_DB`, dry runs included. The MCP tools
+  `create_project` and `add_target` require it too, as the argument before the endpoint.
+  `kafka-start` and `project create` now read `ARANGO_DB`; they ignored it. **To upgrade:** name the
+  database in any script that relied on the default. An `.env` copied from an earlier `.env.example`
+  still names `_system`, which is now refused (see below): change `ARANGO_DB` there.
+  `stream`, `cdc-start` and `kafka-start` create a missing database; a generated import script does
+  not, so create it before running one.
+- **The Studio API and the Python library require it too.** `POST /api/targets` without `database`
+  answers 422, and `POST /api/projects` with neither `target_name` nor `arango_database` answers 400.
+  `CatalogManager.add_target` and `create_project` (unless given a `target_name`), `ArangoWriter`,
+  `ArangoIntrospector`, `ArangoImportGenerator` and `CsvImportGenerator` raise `ValueError` without a
+  database; the order of their arguments is unchanged. The Forge's ArangoDB loader scripts exit 2
+  when `ARANGO_DB` is not set. Existing catalogs already store the name and need no change.
+- **The CLI and the MCP server refuse `_system` when it is named (PRD §5),** as Studio loads already
+  did. Every command with `--database` exits 2, dry runs and import scripts included, whether the
+  name came from the option or from `ARANGO_DB`. The MCP tools `create_project` and `add_target`
+  return an error, and `start_load` refuses a project saved with `_system` earlier. Spellings that
+  the client resolves to `_system`, such as `%5Fsystem`, are refused too, in the Studio as well.
+  **To upgrade:** load into a dedicated database; a graph already in `_system` stays there, and
+  `introspect_target_graph` still reads it. The Python library still accepts `_system` when named.
+- **`cdc-start` warns when it reads a `TRUNCATE`,** which it does not carry, instead of ignoring it.
+
+### Fixed
+
+- **A table mapped with `collection_type: edge` was left out of every load without a word (PRD P1.5).**
+  The Studio's "Convert to edge collection" and `ontology suggest` could make such a mapping, usually
+  for a join table. No load has ever written those rows, yet `validate-config` said "Config valid!" and
+  the load reported success. Every load, change capture and import script now refuses the mapping and
+  says what to change: set `collection_type: document`, then load again. The exports still accept the
+  setting, which marks a table as a link rather than a class, and `validate-config` and the Studio's
+  validation warn about it. `ontology suggest` no longer proposes it.
+- **Change capture: one row without its key no longer loses the changes polled with it (PRD P6.13).**
+  In a transaction of several changes, a row whose key column was NULL or missing raised an error that
+  dropped the whole poll. PostgreSQL had already handed those changes over, so unrelated transactions
+  in the same poll were lost too, with `deltas_failed` still 0 and one `cdc_poll_error` line in the log.
+  `kafka-start` took the same path. Such a row is now counted in `deltas_failed` and logged as
+  `cdc_row_not_keyable`, and everything else is applied. This covers a missing primary-key value as
+  well as a selected identity (`key_fields`). Delta and Snowflake capture read a failed change again,
+  so they still stop at a missing primary-key value until it is repaired. If a log shows
+  `cdc_poll_error` with "Row missing key value", reload the tables captured in that session.
+- **`cdc-start` ignored changes to tables and columns whose names PostgreSQL quotes (PRD P3.1).** With
+  the default `test_decoding` plugin, a name with a capital letter, a space or a reserved word (`"Order"`,
+  `"user"`) was read with its quotes, so it matched nothing in the mapping. Every change to such a table
+  was ignored, and such a column was missing from an updated document, with no error. If you capture from
+  a source with such names, reload those tables.
+- **`cdc-start` stored wrong values for array and bit columns (PRD P3.1).** An array became text such as
+  `]:'{a,b}'`, and a bit string kept its `B'…'`. Arrays now keep their elements' types, NULLs, commas and
+  nesting, as `stream` loads them. `wal2json` lost element types too. `transform-all` had the same fault
+  with NULLs, commas and nested arrays, and stored an empty array as an empty object; it still reads the
+  elements as text, since a dump file does not say their type. Reload tables with such columns.
+- **`cdc-start` overwrote or lost large values that an update did not change (PRD P3.1).** PostgreSQL
+  leaves a large, unchanged value (roughly 2 kB and up) out of an `UPDATE`. The document then got the
+  text `unchanged-toast-datum` (`test_decoding`), lost the field (`wal2json`), or got
+  `__debezium_unavailable_value` (`kafka-start`). It now keeps the value it has, including fields computed
+  from it. If the document's key is made from such a value, the change is refused and counted as failed.
+  Documents already damaged are not repaired: reload tables with large values that you capture.
+- **`stream`, `cdc-start` and `transform-all` could give one row different keys (PRD P6.13).** `stream`
+  wrote the key `1.50` and `cdc-start` wrote `1.5`, so an update added a second document and a delete
+  removed nothing. This affected keys, and foreign keys pointing at them, of type `numeric` with a
+  fraction, floating point, `timestamp`, `timestamptz`, `time`, `interval`, `bytea` and, in
+  `transform-all`, `boolean`. A table without a primary key is keyed by every column, so it was affected
+  if it had any such column. All three now write the key `stream` writes. `cdc-start` also stores times,
+  intervals and `bytea` as `stream` does, and keeps every digit of a `numeric` key.
+
+  **Reload** a graph with such keys if you loaded it with `transform-all`, or have run `cdc-start` on it.
+  Empty the collections first: the old keys are not replaced. A graph loaded only by `stream` is right.
+  `generate-csv-import` cannot write these keys and now warns about the columns.
+
+### Documentation
+
+- **The README and guides match 0.23.0 again.** The CLI reference lists every command, with
+  `r2g bundle`, `source suggest-keys`, `source set-key-overlay`, `shared-keys` and `forge` added; the
+  extras table adds `delta`, `llm` and `ontology`; and the environment variables r2g reads are listed.
+  The BigQuery walkthrough used commands that do not exist. The README said join tables become edges
+  (they load as a collection with an edge per foreign key) and that loads leave sensitive fields out by
+  default; it now says which loads do. `tests/test_docs_consistency.py` and `tests/test_prd_shape.py`
+  check the parts a test can.
+
+## [0.23.0] — 2026-12-25
+
+### Added
+
+- **`r2g bundle`: an offline load package for a Snowflake project (PRD P6.14, #78).** `create` turns
+  a project's saved mapping, pinned snapshot and ontology into a ZIP with every query and import
+  command it will run, and no rows or credentials. `inspect` checks it, `approve` records an approval
+  of exactly that ZIP, and `extract` and `load` run it. They refuse a changed package, another
+  package's approval, another account or r2g version, a key that repeats, and a target that already
+  holds documents. The documents are the ones a direct load stores.
+
+### Changed
+
+- **`--loader arangox` scripts need arangox 0.1.4 and replace what is there (PRD P1.12).** They now
+  empty each target collection before loading it, as the `arangoimport` scripts do, instead of
+  refusing to run when one already held documents. That refusal worked around a bug in arangox 0.1.3
+  and earlier (`--overwrite` kept only the last batch and reported success), fixed in 0.1.4. The
+  script checks the version first and stops on an older arangox before it loads or deletes anything.
+  Build v0.1.4 and generate the script again; a script generated earlier keeps its old behavior.
+  On the CSV-direct path, where relationships or tables share a collection, only the first import
+  empties it. If a table has nothing to load and its collection still holds documents, the script
+  stops, because arangox leaves that collection as it was. The warning `generate-import`,
+  `generate-csv-import` and the Studio preview gave about this is gone.
+
+### Fixed
+
+- **CSV-direct `arangoimport` scripts lost rows when several tables or relationships load one
+  collection (PRD P1.7).** Every import passed `--overwrite true`, so each deleted what the one before
+  it had loaded and only the last one's rows remained, while the script reported success. Now only the
+  first import into a collection empties it; if that one has no rows, `arangoimport` empties nothing,
+  so the next import does. Generate `generate-csv-import` scripts for such a mapping again, and reload.
+  JSONL scripts were not affected.
+
+## [0.22.0] — 2026-12-25
+
+### Security
+
+- **Breaking: `$VAR` in a connection string or catalog token is read only if you list it.** r2g
+  filled in any variable of its own environment that a source's connection string, a CSV path or a
+  catalog's token named. A Studio or MCP caller who could add one could read a variable back from
+  the connection error (`$R2G_SECRET_KEY`, which decrypts the catalog) or have r2g send it to a
+  host they chose. Set `R2G_ENV_REFS` to the names in use, comma-separated (`PG_CONN,DB_PASSWORD`);
+  a variable that is set but not listed is refused with an error that names it and the setting.
+  `R2G_SECRET_KEY` and `R2G_API_TOKEN` are refused even when listed. A `$` in a literal password
+  still works when it names no variable that is set. A filled-in value is masked in the errors of
+  the connection it was used for, wherever in the string it stood. Applies to the CLI, the Studio,
+  the MCP server and `cdc-start --source`; an API key given to the ontology suggester is unchanged.
+  The CLI prints the refusal without a traceback, the Studio answers 400 (sampling and migration used
+  to carry on without the source, and a refused load stayed "running" in the history), the Studio's
+  table preview fills in `$VAR` like every other route, and a catalog token may also be written `${VAR}`.
+- **Breaking: `PGPASSWORD` is used only if `R2G_ENV_REFS` lists it.** libpq sends that variable to the
+  host a connection string names when the string gives no password, so whoever added a PostgreSQL
+  source could receive it. It is now withheld unless listed, on every PostgreSQL connection r2g
+  makes, and the error says so. `~/.pgpass` and `PGPASSFILE` still work.
+- **Breaking: a PostgreSQL string without a password may not set `hostaddr` or `passfile`.** libpq
+  looks a `~/.pgpass` password up by `host` but sends it to `hostaddr`, so a source could name one
+  server and collect its password on another; `passfile` could name any password file. A string whose
+  login needs no password (a client certificate, say) can carry any text as one: `password=unused`.
+- **Breaking: the Studio sends `ARANGO_PASSWORD` only to `ARANGO_ENDPOINT`.** A project with no
+  registered target used it for whatever endpoint the project named. Such a project is now refused
+  unless its endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`); register a target.
+- **Breaking: a `pg_service.conf` password goes only to the service's own server.** A PostgreSQL
+  string without a password that names both a service and a host or port is refused, and a service
+  set with `PGSERVICE` gives no password to a string that names its own server.
+- **A CSV source's errors and logs no longer repeat its path unmasked.** A database's connection
+  string saved as a CSV source by mistake was printed whole, and so was a path filled in from a
+  variable. ClickHouse errors after connecting, and Delta Lake locations, are masked the same way.
+- **Logged errors no longer print the values of local variables.** With the default console log
+  (no `--json-log`), every logged exception was rendered as a rich traceback that listed each
+  frame's local variables, so a failing command printed its `password` argument, a source DSN or
+  a credential just decrypted from the catalog, and the log redaction never saw those values.
+  Long-running commands (`r2g ui`, `r2g mcp`, the CDC and Kafka listeners) could write catalog
+  secrets into their logs this way. Tracebacks now show the call stack and source lines only, and
+  the CLI turns off Typer's own locals display, which older Typer releases in the supported range
+  enabled by default. The Studio app as the control-plane image starts it (`uvicorn
+  r2g.ui.server:create_app --factory`) never ran the CLI's logging setup, so it kept structlog's
+  default renderer, locals included, and printed the target password from a failed ArangoDB
+  request; it now configures logging itself unless the process already has. The JSON log was not
+  affected.
+- **Masked connection strings no longer show any part of the password.** `GET /api/sources` and
+  the MCP `list_sources`/`get_source` tools masked a connection string without a `scheme://host`
+  part by keeping its last six characters, usually the end of the password and often all of it
+  (`host=... password=Tr0ub4` read `***Tr0ub4`). URLs were masked in place, so a password that
+  Python's URL parser reads differently from libpq (one holding `#`, `?` or `/`) was shown whole,
+  as were libpq's `sslpassword` and passwords with escaped quotes or spaces. A connection string is
+  now shown rebuilt from the parts that tell sources apart (scheme, user, hosts, database and named
+  non-secret parameters, with libpq's own parser where psycopg is installed), every other value
+  masked; one r2g cannot parse completely, with a part holding characters it should not (a user or
+  database with `:` or `@`, a path with a space), or longer than 4096 characters, is shown as `***`. A
+  `$VAR` reference, a path or a broker list is shown as written. A source's `source_params` show
+  only the CSV, Kafka topic and subject, and Snowflake view settings, with a schema-registry URL
+  masked like a connection string; any other parameter's value is masked, since a name such as
+  `basic.auth.user.info` does not say it holds a secret. A target's endpoint is masked as well
+  (`GET /api/targets` showed `https://root:pass@host` as written), and so is the copy a project
+  takes from its target (`GET /api/projects`, MCP `get_project`, `list_projects` and
+  `r2g://projects`, `r2g project list` and `status`), a data catalog's endpoint (Studio, MCP,
+  `r2g catalog list`), the endpoint `r2g target add` and `target list` print, the connection
+  `r2g catalog import-source` prints and the brokers `r2g kafka-start` prints.
+- **Target passwords and catalog tokens are shown as `***`.** They were masked by keeping their
+  last three characters (`***0rd`) in `GET /api/targets`, `GET /api/catalogs`, the MCP
+  `list_targets`, `add_target` and `list_catalogs` tools, `r2g://targets`, and any log field
+  named like a secret (`password`, `token`, `api_key`). No part of the value is shown now.
+- **A malformed connection string's password stays out of error messages.** Drivers repeat a
+  connection string they cannot parse, and r2g masked only the password it read itself and
+  `scheme://user:pass@`, so a mistyped DSN (`postgres:/u:pass@h/db`), a password holding `/`, a
+  quote, a space or an unencoded `@`, or an unquoted libpq value split by a space reached the CLI's
+  error line, the log and Studio's and MCP's error responses. So did a password a connector's URL
+  parser could not read (`Port could not be cast to integer value as '<piece>'`, raised before any
+  masking), a piece of one echoed as a lowercased host name or split at a non-ASCII character, and
+  the Kafka schema-registry URL, which went into its error message as written (and into the
+  client's own `Invalid url` error, raised before r2g's handling). A password split by a tab or a
+  line break reached the error whole, since Python's URL parser deletes them before it quotes the
+  rest. The Studio and MCP repeated the body of a request they refused as invalid (a missing
+  `name`, say), connection string and password included; they now report only what was wrong.
+  The MCP server also logged such a request to stderr, through the MCP SDK. The SDK's lines now
+  say where in the SDK they were logged and leave the message out, and its DEBUG lines are dropped.
+  This holds in a program that imports `r2g.mcp_server` too, whose own log lines are left alone.
+  `r2g dump-tables` passed a failed connection's error through unmasked. Connection errors
+  now mask the password however libpq or the driver reads it and, failing closed, every word of
+  the connection string that its masked display does not show, in any case; a string r2g cannot
+  parse has all its words masked. Errors raised while a connector reads its connection string are
+  masked the same way, as are the warnings of the value samplers behind `infer-fks --sample` and
+  `analyze-denorm --sample` (relational-schema-analyzer's own masking is replaced with r2g's) and
+  Snowflake change capture's; the MySQL, SQL Server and Snowflake connectors log the masked
+  source instead of the host and database they parsed from it; the Kafka message shows the
+  registry URL masked; and any `user:pass@` starting a word or a quoted string is masked
+  whatever it holds. Masking reads a piece of a secret Python printed escaped (`\xad`,
+  `\xc3\xa9`) and keeps the engine's name. The credential scrubber is now linear in the length
+  of its input and masking is bounded (error text past 8192 characters is cut): a connection
+  string built to backtrack took 18 to 42 seconds to mask at 128 KB, holding the Studio's event
+  loop.
+- **A damaged `catalog.json` is reported without its values.** The error repeated them, a stored
+  password or token included. It now names the entry and what is wrong with it.
+- **A catalog token or LLM API key with a line break at its end no longer appears in the error.**
+  A token read from a file often ends in one; the HTTP client refused it and repeated it whole
+  (`Illegal header value b'Bearer ...'`) in the Studio, MCP, the CLI and the log. The line end is now
+  removed, a token or key holding any other control character is refused without repeating it, and
+  every OpenMetadata, OpenAI and Anthropic request error has the credentials masked.
+- **An ArangoDB or catalog endpoint's password stays out of errors, logs and output.** A mistyped
+  endpoint (`root:pass@host`, or a password with an unencoded `/` or `#`) was repeated by the
+  driver's error in the Studio's load status and load history, target introspection, MCP
+  `start_load` and the streaming, CDC and Kafka commands. All of r2g's ArangoDB connections now
+  mask their errors, keep the error's type for retries, and refuse such an endpoint before the
+  driver sees it. An endpoint with an empty user (`http://@host`) still sends the catalog's token. `r2g stream` printed the endpoint as written, and its `--pg-conn` when that was a
+  `key=value` string; both are masked. Credentials in a catalog's or an LLM's URL are passed beside
+  it, so the HTTP client's request log, which `r2g mcp` turns on, no longer holds them. The Studio's
+  log of a failed load holds the call stack, without the text of the exceptions behind it.
+- **The mask `***` is refused where a real value belongs.** The Studio's "Add database here" copied
+  an endpoint as displayed, so masking it would have saved `https://root:***@host` as the new
+  target's endpoint. The form now names the target to copy from (`endpoint_from` in
+  `POST /api/targets`), and a source, target, project or catalog cannot be saved with `***` in its
+  connection string, endpoint, password, token or parameters (a real password may contain `***`). "Copy endpoint" is off for a masked one.
+- **A password in the wrong part of a connection string is not shown.** A string that is not a URL,
+  a path or a broker list (`password hunter2`), a "port" no host can have (`root:12345678`), and a
+  user, host or path hiding an encoded separator (`user%3Apass@host`) are shown as `***`; for a
+  database source, so is anything but a URL or `key=value` string. A Delta source's location shows
+  `s3://KEY:***@bucket` and no signature (`?sig=`) in errors, logs and `cdc-start` output, and a data
+  catalog's `params` show their names only. A database string saved as a CSV or Delta source by
+  mistake is shown as `***`. Several coordinators or brokers, each with a scheme, are masked one by one.
+- **Browsing a data catalog no longer returns its services' credentials.** MCP `catalog_browse` and the
+  Studio's catalog browser returned a service's broker list, schema-registry URL and host as the
+  catalog holds them, `user:pass@` included.
+- **The Studio's arangoimport script never holds an endpoint credential.** It is written with the
+  endpoint less its `user:pass@` (it held `***:***@`, which cannot work); where the endpoint is not a
+  plain URL, the script asks for `ARANGO_ENDPOINT`.
+- **Breaking: addresses with credentials where none belong are refused.** A Delta source's root with a
+  user, password or query, or a mistyped scheme (`s3:/…`, `s3//…`): it named the table's state in ArangoDB, credential included, and
+  object-store credentials are read from the environment. An ArangoDB endpoint with a query. A Kafka
+  broker list with an `@`: Kafka takes none, and its C client printed the list to stderr.
+- **`r2g mcp` over stdio logs to stderr.** stdout carries the protocol.
+- **Log redaction covers more.** Nested values, credentials without a `scheme://`, passwords with
+  spaces, parameters named as secrets (`?password=`, `sig=`, `token=`) and the messages in a logged
+  traceback are scrubbed; tracebacks are plain text, since colour codes split a password from what
+  marks it. Importing `r2g.mcp_server` without the CLI now configures logging, on stderr. Masked
+  error text also covers a secret after an escape such as `\n`, one cut off at the length limit,
+  and a password of one to three symbols.
+
+## [0.21.1] — 2026-12-22
+
+### Fixed
+
+- **A CSV header with a doubled quote names the column as the file means it (PRD P6.4, #216).** A
+  quoted header field writes a `"` as `""`. Polars undoes that in values but not in column names, so
+  r2g read the column `odd "name"` as `odd ""name""`: in the CSV source's schema and rows, in the
+  reader a database export's dump goes through, and in the value sampler. For a database dump the
+  column's declared text type then did not apply, so `007` loaded as `7`, and the document field
+  did not match the schema. A CSV-direct `--translate` or `--datatype` naming the column matched
+  nothing and was ignored without a warning, because arangoimport reads the header correctly; and a
+  rewritten dump (`r2g source dump` with null markers) doubled the quotes again. Every read now
+  reads under Polars's names, so `schema_overrides` keeps working, and renames to the header's. The
+  value sampler asks RSA for Polars's names, so it works with RSA releases before and after
+  relational-schema-analyzer#133. An unquoted `a""b` keeps both quotes, as CSV says.
+
+## [0.21.0] — 2026-12-22
+
+### Added
+
+- **Soft deletes from a source flag column (PRD P6.20, issue #65).** A collection's mapping can
+  name a boolean column that marks a row deleted at the source (`soft_delete: {column, action}`).
+  With `action: delete` (the default), a flagged row has no document and no edges in the copy:
+  `r2g stream`, Studio Load, MCP loads and selective reloads leave it out and remove what an
+  earlier load wrote for it, so an incremental load ends as a fresh one would; change capture from
+  every source deletes the document and its edges when the flag is set and writes them again when
+  it is cleared, and a resync does the same; the `transform-*` commands leave flagged rows out of
+  their files. With `action: keep` the document stays and carries the flag. `generate-csv-import`
+  refuses a table set to `delete`, since its loaders load every row. A mapping whose flag is
+  missing or not boolean, whose collections of one table disagree, or that keeps the flag without
+  writing it, is refused by every load, `cdc-start` and `kafka-start`. The Studio keeps the setting when it
+  saves a mapping, but does not edit it yet.
+- **Insert-only tables (PRD P6.21, issue #65).** A collection's mapping can say its table only
+  grows (`insert_only: true`). Change capture from every source (`cdc-start` from PostgreSQL,
+  Snowflake and Delta Lake, and `kafka-start`) then carries the table's inserts and ignores its
+  updates and deletes, counting them as `insert_only_skipped`. Snowflake reads an insert-only table
+  or view through an `APPEND_ONLY` stream; a dynamic table, on which Snowflake refuses one, keeps a
+  standard stream. An existing stream of the other mode is refused, naming it, rather than read. A
+  resync of an insert-only object deletes nothing, and reports each collection unswept with the
+  reason. Collections of one table that disagree are refused by every load, `cdc-start` and
+  `kafka-start`. The Studio keeps the setting when it saves a mapping, but does not edit it yet.
+- **Snowflake objects read without a stream (PRD P6.22, issue #65).** `cdc-start --changes OBJECT`
+  (repeatable) reads a mapped Snowflake object with a `CHANGES` query, for a role that may not create
+  streams. Each cycle reads from a high-water mark kept in `_r2g_cdc_streams` up to the Snowflake
+  clock, so consecutive cycles neither repeat nor skip a change. A first cycle only records the mark.
+  An object whose change tracking is off is refused with the command its owner must run. A mark
+  beyond the object's retention, or from before it was recreated, is recovered by a resync read as of
+  the new mark. r2g never switches to this by itself; a privilege failure creating a stream names
+  the option.
+
+### Fixed
+
+- **Change capture now updates and deletes documents whose key holds a percent-escape (PRD P6.16,
+  issue #103).** r2g writes a space, `/`, `%` or any non-ASCII character in a key value as a
+  percent-escape (a timestamp primary key `2022-01-24 21:40:19+00` becomes
+  `2022-01-24%2021:40:19+00`). python-arango puts a key into the URL path unescaped and the server
+  decodes it there, so an update to such a row failed with "document not found" and a delete
+  removed nothing, from every change-capture source. Under `source_wins` the failed update was then
+  retried as an insert and failed again; `last_write_wins` and `log_and_skip` skipped it as missing,
+  and `last_write_wins` never found the stored version it compares against. As a workaround for
+  that upstream behaviour (python-arango#100, arangodb/arangodb#5885), replace, delete and the
+  `last_write_wins` read now send the key in an AQL bind variable. Bulk and streaming loads were not
+  affected. `ArangoWriter.delete_document` also returned `True` whether or not it deleted anything;
+  it now returns `False` when no document had that key.
+
+## [0.20.1] — 2026-12-18
+
+### Fixed
+
+- **CSV-direct no longer loads PostgreSQL's `false` as `true` (PRD P1.7).** With arangoimport, a
+  NOT NULL boolean column was typed `--datatype boolean`, which stores every value except `false`
+  and `0` as `true`. PostgreSQL's `COPY` writes `t`/`f` and r2g's Snowflake dump `True`/`False`, so
+  every false loaded as true, with no warning and exit 0. A nullable boolean column was left
+  untyped and loaded `t`/`f` as text, which AQL treats as true. arangoimport has no setting that
+  loads them correctly, so `generate-csv-import` and Studio's CSV-direct preview now refuse a
+  mapping with a boolean column (other than a primary key), naming each one and pointing to JSONL
+  mode or `--loader arangox`, which loads `true`/`false` or `1`/`0` and refuses `t`/`f` by name.
+  This refuses mappings that generated a script before; those scripts loaded wrong values.
+
+## [0.20.0] — 2026-12-16
+
+### Added
+
+- **A clustered fan-out for the Federation Forge (#194).** A relationship in `ForgeScale` may set
+  `{"distribution": "clustered", "width": w}`, with `w` in `(0, 1]` a share of the parent's rows.
+  Child `i` of `C` picks uniformly among the `round(w * P)` parents (at least one) centred on
+  parent `ceil(i * P / C)`, so a range of child keys points at a narrow range of parent keys and a
+  join's seeds are clustered by the data rather than by a filter. Row counts, `nullRate` and the
+  `uniform` and `zipf` draws are unchanged; a missing or out-of-range width, a width on another
+  distribution and `clustered` on a self-link are refused by name.
+- **arangox as an opt-in loader for generated import scripts (PRD P1.12).** `r2g generate-import`
+  and `r2g generate-csv-import` take `--loader arangox`, and Studio's import-script preview takes
+  `loader`, to write the script for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs)
+  v0.1.1 instead of `arangoimport`, which stays the default and whose scripts are unchanged. The
+  password is read by arangox from `ARANGO_PASSWORD` (`--password-env`), never from the command
+  line. Each import runs through `run_arangox`, which fails the script when arangox fails, when its
+  JSON result is missing or not `ok`, or when it skipped edge rows whose foreign key the schema
+  declares NOT NULL; a nullable foreign key's skipped edges are reported. The named graph is created
+  with `arangox graph create`, so no ArangoDB client tools are needed (with `generate-import` the
+  graph step goes in the script rather than an arangosh file). In CSV-direct mode nullable number
+  and boolean columns are typed as well, since arangox stores an empty one as `null`. The script
+  never passes `--overwrite`, working around an arangox 0.1.1 defect that truncates the collection
+  before every batch: where an initial load asked for overwrite, it stops before loading if any
+  target collection already holds documents, says so, and the CLI and preview warn of it.
 - **A Delta Lake change-capture listener (#145, PRD P6.19).** `r2g.cdc.delta_listener.DeltaLakeListener`
   keeps an ArangoDB copy current from Delta tables under one root (mapped table `T` is read from
   `<root>/T`). Its first cycle takes a snapshot of each table at its latest version and removes
@@ -37,9 +794,30 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table's schema or load one yet.
 - **`DeltaTableInfo.table_id` (#145).** `DeltaRsReader.describe` reports the table's Delta id, which
   every write, overwrite, property change and VACUUM keeps and only a drop-and-create changes.
+- **Studio-to-export ontology term comparison in Mapping Studio (#54, PRD P14.20).** The exported
+  mapping viewer now displays the ontology terms selected in the saved MappingConfig alongside the
+  actual exported R2RML IRIs, identifies matches and differences, and reports missing or
+  non-comparable values. Terms saved on a table mapped as an edge collection are listed too, marked
+  as carried by no export element (`exported_as_relationship`). CSI conceptual names are displayed
+  as structural information rather than treated as ontology IRIs. R2RML is compared whenever its
+  own export is current and verified, even with no CSI export; a missing, stale or differently
+  labelled CSI export only hides the CSI names. Stale or unverified exports are not presented as
+  confirmed comparisons. `term_parity.reason` and `term_parity.csi_names.reason` are always
+  machine-readable codes (`export_missing`, `export_unverified`, `mapping_changed`,
+  `schema_changed`, `mapping_unreadable`, `different_curated_labels`), worded by the viewer.
 
 ### Changed
 
+- **The vendored CSI schema follows arangodb-schema-analyzer 0.23.0 (PRD P12.10, P12.14).** The
+  analyzer's 0.23.0 schema adds only optional keys: on a conceptual property, `datatype` (a closed
+  set of XSD datatypes), `datatypeSource`, `typeEvidence` and `allowedValues`, and on a relational
+  column, `property` (the property that column feeds). r2g writes none of them, so its documents
+  are unchanged. Without the analyzer installed, `validate_csi` validates against this copy, so
+  it now refuses a malformed value for one of these keys (a `datatype` outside the set, a
+  `datatypeSource` without a `datatype`, an empty column `property`) that it accepted before.
+  With the analyzer installed it already used the analyzer's schema. The `[test]`/`[dev]`
+  analyzer range is now `>=0.23.0,<0.24`; the floor rises with it because the drift test compares
+  the vendored copy with the installed analyzer's. No runtime dependency.
 - **Delta Lake capture grants the mapping fingerprint after a resync (#145, PRD P6.18, P6.19).**
   With `cdc-start --r2rml` on a `delta` source, a covered collection's `_cdf_ingest` record gets
   `mapping_sha256` when the one table writing it is resynced from a snapshot, as each is on its
@@ -64,6 +842,17 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`why_not_resyncable` takes the mapping's selected identity (#145).** With `key_fields`, a table
   without a primary key is resyncable, since its documents are keyed by those fields. Delta Lake
   capture passes it; Snowflake capture does not, and refuses such a table as before.
+
+### Fixed
+
+- **The README's Mapping Studio screenshot loads on PyPI (#195).** `README.md` is the package
+  description; its image used a path inside the repo, which PyPI leaves as written, so the project
+  page showed no picture. The image now uses an absolute `raw.githubusercontent.com` address on
+  `main`, the file is named `.jpg` to match its JPEG bytes, and the README's in-repo file links and
+  the package's Homepage/Repository/Issues/Changelog/Documentation URLs name
+  `arango-solutions-org/r2g-arango` rather than the ArthurKeen mirror. A test fails on a relative
+  image or in-repo file link in `README.md`.
+
 
 ## [0.19.2] — 2026-12-07
 
@@ -2002,31 +2791,46 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.2...HEAD
-[0.19.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.1...v0.19.2
-[0.19.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.19.0...v0.19.1
-[0.19.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.18.0...v0.19.0
-[0.18.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.17.0...v0.18.0
-[0.17.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.16.0...v0.17.0
-[0.16.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.15.0...v0.16.0
-[0.15.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.14.0...v0.15.0
-[0.14.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.13.0...v0.14.0
-[0.13.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.12.0...v0.13.0
-[0.12.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.1...v0.12.0
-[0.11.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.11.0...v0.11.1
-[0.11.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.10.0...v0.11.0
-[0.10.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.9.0...v0.10.0
-[0.9.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.2...v0.9.0
-[0.8.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.1...v0.8.2
-[0.8.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.8.0...v0.8.1
-[0.8.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.6.1...v0.7.0
-[0.6.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.6.0...v0.6.1
-[0.6.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.3...v0.5.0
-[0.4.3]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.2...v0.4.3
-[0.4.2]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.1...v0.4.2
-[0.4.1]: https://github.com/ArthurKeen/r2g-arango/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/ArthurKeen/r2g-arango/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ArthurKeen/r2g-arango/releases/tag/v0.2.0
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.0...v0.29.1
+[0.29.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...v0.29.0
+[0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
+[0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
+[0.27.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.0...v0.27.1
+[0.27.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.26.0...v0.27.0
+[0.26.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.25.0...v0.26.0
+[0.25.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.24.0...v0.25.0
+[0.24.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.23.0...v0.24.0
+[0.23.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.22.0...v0.23.0
+[0.22.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.1...v0.22.0
+[0.21.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.21.0...v0.21.1
+[0.21.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.1...v0.21.0
+[0.20.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.20.0...v0.20.1
+[0.20.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.2...v0.20.0
+[0.19.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.1...v0.19.2
+[0.19.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.11.1...v0.12.0
+[0.11.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.3...v0.5.0
+[0.4.3]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/arango-solutions-org/r2g-arango/releases/tag/v0.2.0

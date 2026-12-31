@@ -226,14 +226,18 @@ def _is_likely_join_table(table: Table) -> bool:
     return all(c.name.lower() in _JUNCTION_META for c in data_cols)
 
 
-def validate_config(schema: Schema, config: MappingConfig) -> list[str]:
+def validate_config(
+    schema: Schema, config: MappingConfig, *, for_load: bool = False,
+) -> list[str]:
     """Validate a mapping config against a schema, returning a list of issues.
 
     Checks that every collection references a known table, every edge
     references valid collections and columns, and field lists only name
-    columns that exist in the source table.
+    columns that exist in the source table. ``for_load`` adds what only a load
+    refuses (:func:`unloaded_tables`).
     """
-    issues: list[str] = []
+    issues: list[str] = unloaded_tables(config) if for_load else []
+    issues += engine_issues(config)
     col_names_by_table: dict[str, set[str]] = {
         name: {c.name for c in table.columns} for name, table in schema.tables.items()
     }
@@ -407,6 +411,31 @@ def key_field_issues(schema: Schema, config: MappingConfig) -> list[str]:
     return out
 
 
+def insert_only_tables(config: MappingConfig) -> frozenset[str]:
+    """The source tables whose mappings are insert-only (P6.21): change capture carries
+    their inserts and ignores their updates and deletes."""
+    return frozenset(cm.source_table for cm in config.collections.values() if cm.insert_only)
+
+
+def insert_only_issues(schema: Schema, config: MappingConfig) -> list[str]:
+    """Insert-only settings change capture could not honour (P6.21): every mapping of one
+    table must agree, because one table has one change stream."""
+    out: list[str] = []
+    first: dict[str, tuple[str, bool]] = {}
+    for name, cm in config.collections.items():
+        if cm.source_table not in schema.tables:
+            continue
+        earlier = first.setdefault(cm.source_table, (name, cm.insert_only))
+        if earlier[1] != cm.insert_only:
+            def shown(flag: bool) -> str:
+                return "insert-only" if flag else "not insert-only"
+            out.append(
+                f"Collections '{earlier[0]}' and '{name}' map {cm.source_table} as "
+                f"{shown(earlier[1])} and {shown(cm.insert_only)}; every mapping of one "
+                "table must agree, because one table has one change stream")
+    return out
+
+
 class AmbiguousEdgeEndError(UnreachableEdgeError):
     """A relationship's end names a table the mapping maps to several collections and
     does not say which one it uses, or names a collection not mapped from it (#176)."""
@@ -507,8 +536,16 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     mapped as an edge collection builds ``_from`` and ``_to`` from its two foreign keys
     the same way, so each must reference its parent's loader key. No edge is resolved
     any other way yet, so such a mapping is refused rather than loaded.
+
+    It also carries the other mapping faults every load must refuse: selected identities
+    a load could not honour (:func:`key_field_issues`), soft-delete settings it could
+    not honour (:func:`r2g.soft_delete.soft_delete_issues`, P6.20) and insert-only
+    settings that disagree for one table (:func:`insert_only_issues`, P6.21).
     """
-    out: list[str] = key_field_issues(schema, config) + edge_end_problems(config)
+    from r2g.soft_delete import soft_delete_issues
+
+    out: list[str] = (key_field_issues(schema, config) + edge_end_problems(config)
+                      + soft_delete_issues(schema, config) + insert_only_issues(schema, config))
     selected = selected_keys(config)
     for edge in config.edges:
         target = schema.tables.get(edge.to_collection)
@@ -542,11 +579,43 @@ def unreachable_edges(schema: Schema, config: MappingConfig) -> list[str]:
     return out
 
 
+def unloaded_tables(config: MappingConfig) -> list[str]:
+    """Tables mapped with ``collection_type: edge``, whose rows no load writes.
+
+    The exports read that setting as "a link, not a class" and leave the table out, so
+    a mapping made only to be exported may use it, and ``validate_config`` accepts it. A
+    load is refused: it wrote nothing for the table and reported success.
+    """
+    return [
+        f"Collection '{name}' maps {cm.source_table} with collection_type: edge, which only the "
+        "exports use; a load would leave out its rows. Set collection_type: document (each "
+        "row becomes a document with an edge for each relationship in the mapping), or "
+        "remove the collection"
+        for name, cm in config.collections.items() if cm.collection_type == "edge"
+    ]
+
+
+def engine_issues(config: MappingConfig) -> list[str]:
+    """Every field expression in a language no load can run (PRD P5c.1.4).
+
+    Loading the source value instead is not an option: an expression that hashes a
+    column would then load it in clear."""
+    return [
+        f"Collection '{cm.target_collection}': the expression for '{fx.target}' is written "
+        f"for {fx.engine}, which r2g cannot run; write it for aql"
+        for cm in config.collections.values() for fx in cm.field_expressions
+        if fx.engine != "aql" and fx.expression.strip()
+    ]
+
+
 def refuse_unreachable_edges(schema: Schema, config: MappingConfig) -> None:
     """Raise :class:`UnreachableEdgeError` naming every edge that would point at no
-    document, and every selected identity a load could not honour (:func:`key_field_issues`).
-    Every load path calls this; ``validate_config`` reports the same."""
-    problems = unreachable_edges(schema, config)
+    document, every selected identity a load could not honour (:func:`key_field_issues`)
+    every soft-delete setting it could not honour (P6.20) and every insert-only setting
+    that disagrees for one table (P6.21), every table it would leave out
+    (:func:`unloaded_tables`) and every expression it cannot run (:func:`engine_issues`).
+    Every load path calls this; ``validate_config`` reports the same with ``for_load``."""
+    problems = unreachable_edges(schema, config) + unloaded_tables(config) + engine_issues(config)
     if problems:
         raise UnreachableEdgeError("; ".join(problems))
 

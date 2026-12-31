@@ -52,6 +52,17 @@ class TestCollectSamples:
         assert "email" not in out.get("customer", {})
         assert out["customer"]["status"] == ["active", "closed"]
 
+    def test_skips_confidential_and_reads_internal(self):
+        cols = [
+            Column(name=n, data_type="text", classification=Classification(tags=[n]))
+            for n in ("public", "internal", "confidential", "restricted")
+        ]
+        schema = Schema(tables={"t": Table(name="t", columns=cols)})
+        sampler = _FakeSampler({("t", c.name): ["v"] for c in cols})
+        out = collect_samples(sampler, schema)
+        assert [c for _, c in sampler.probed] == ["public", "internal"]
+        assert set(out["t"]) == {"public", "internal"}
+
     def test_per_column_bound_forwarded(self):
         sampler = _FakeSampler({("customer", "status"): ["a", "b", "c", "d"]})
         out = collect_samples(sampler, _schema(), per_column=2)

@@ -1,8 +1,8 @@
 # r2g — Relational-to-Graph for ArangoDB
 
 
-[![CI](https://github.com/ArthurKeen/r2g-arango/actions/workflows/ci.yml/badge.svg)](https://github.com/ArthurKeen/r2g-arango/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/arango-solutions-org/r2g-arango/actions/workflows/ci.yml/badge.svg)](https://github.com/arango-solutions-org/r2g-arango/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/arango-solutions-org/r2g-arango/blob/main/LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 
 > **Purpose.** This repository is a working reference application for
@@ -19,17 +19,16 @@
 > query engine reaches your data where it lives — across PostgreSQL, ClickHouse,
 > and ArangoDB, joined on declared cross-source keys — with no data movement.
 
-![R2G Mapping Studio showing relational source fields mapped to a target graph model](docs/assets/r2g-mapping-studio.png)
+![R2G Mapping Studio showing relational source fields mapped to a target graph model](https://raw.githubusercontent.com/arango-solutions-org/r2g-arango/main/docs/assets/r2g-mapping-studio.jpg)
 
 *The Mapping Studio: source tables on the left, the target graph model on the right, and a line for each mapping between them.*
 
 `r2g` turns relational schemas into ArangoDB graph schemas mechanically:
-tables become document collections, foreign keys become edges, join tables
-become edges, and types are coerced from PostgreSQL representations into
-proper JSON types. PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, and
-ClickHouse are supported as relational sources today (plus CSV directories and
-Kafka topics); the connector layer is designed for additional structured and
-semi-structured sources over time. Beyond loading data *into* ArangoDB, r2g can
+tables become document collections, foreign keys become edges, and types are
+coerced from the source's representations into proper JSON types. PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, and
+ClickHouse are supported as relational sources today (plus CSV directories,
+and Kafka topics and Delta Lake tables for change capture); the connector layer
+is designed for additional structured and semi-structured sources over time. Beyond loading data *into* ArangoDB, r2g can
 also emit **federation mappings** (CSI v1 + R2RML) so a query engine reaches your
 data where it lives — see [Federation](#federation-query-your-data-where-it-lives-csi-v1--r2rml).
 
@@ -45,7 +44,7 @@ data where it lives — see [Federation](#federation-query-your-data-where-it-li
 > Dockerized integration); its operational envelope is still single-node with
 > no scale/HA guarantees — tracked in [Known limitations](#known-limitations).
 
-See [`docs/PRD.md`](docs/PRD.md) for the full product requirements document
+See [`docs/PRD.md`](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) for the full product requirements document
 and roadmap.
 
 ## Concepts
@@ -56,8 +55,12 @@ The R2G pipeline applies a mechanical mapping:
 
 - Each **table** becomes an ArangoDB **document collection** (vertices). The table's primary key becomes the document `_key`.
 - Each **foreign key** becomes an **edge collection**. For every row in the source table, an edge is created from the source vertex to the target vertex, using the FK value to resolve the `_to` endpoint.
-- **Join tables** (many-to-many) become **edges** rather than vertices -- the two FK columns point to the two vertex collections the edge connects.
-- **Data types** are coerced from PostgreSQL representations to proper JSON types: integers, floats, booleans, nested JSON for `jsonb` columns, and arrays.
+- **Join tables** (many-to-many) are detected and flagged. Like any other table, they load as a document collection with one edge per foreign key, so a many-to-many link is two steps in the graph.
+- **Data types** are coerced from the source's representations to proper JSON types: integers, floats, booleans, nested JSON (`jsonb`, for example), and arrays.
+
+The diagram shows the two command-line routes from PostgreSQL. Other databases are
+registered with `r2g source add` and loaded with `r2g stream --source`; their tables are
+dumped with `r2g source dump`.
 
 ```mermaid
 flowchart LR
@@ -140,6 +143,18 @@ The commands write four files to `<catalog>/projects/NAME/`:
 
 Each export has its own receipt because each exporter has its own options and generation details.
 
+The Mapping tab also compares the ontology terms you selected in the Studio with what the exports
+carry. For each table, column and relationship it shows the Studio term beside the `rr:class` or
+`rr:predicate` IRI in the R2RML export, marked **Match**, **Differs**, **No term selected** or
+**Not in export**. CSI has no ontology IRIs: its entity and property names are structural, so they
+are shown beside the Studio term and never compared. Today R2RML builds its IRIs from the
+export's concept base and the mapping's names, not from the terms selected in the Studio, so a
+term from an external vocabulary such as `https://schema.org/Person` shows as **Differs** by
+design. A term on a table mapped as an edge collection shows as **Not in export**, since that table
+is exported as a relationship. When the R2RML export is missing, out of date or fails its checks,
+nothing is compared: the selected terms are listed as not compared, with the reason, so an export
+that cannot be trusted is never presented as a confirmed comparison.
+
 Under a control plane, the Studio has no export action. An administrator runs these commands as
 a non-root user in the tenant's Studio environment, with the same `R2G_CATALOG_DIR`, `R2G_TENANT`
 and secret key as the Studio. `/data` must persist and be shared by every Studio replica.
@@ -164,40 +179,41 @@ reports that export as malformed instead of merging the tables.
 ## Prerequisites
 
 - **Python 3.10+**
-- **PostgreSQL** with data you want to migrate (any version with `pg_catalog` support)
-- **ArangoDB** instance (tested with 3.11+) with `arangoimport` on your PATH
-- **psql** or another tool to export CSV dumps from PostgreSQL
+- **A source**: PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake or ClickHouse, a directory of CSV files, or a schema file for a [source you cannot connect to](#a-source-you-cannot-connect-to)
+- **ArangoDB** (tested with 3.12)
+- Only for generated import scripts: `arangoimport` on your PATH, or `arangox` (see [4b](#4b-optional-the-arangox-loader)). Streaming and the Studio need neither.
 
 ## Features
 
-- **Schema introspection** -- connects to PostgreSQL and extracts tables, columns, primary keys, and foreign keys
-- **Mechanical mapping** -- tables become document collections, foreign keys become edge collections, join tables become edges
+- **Schema introspection** -- connects to PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake or ClickHouse (or reads a CSV directory) and extracts tables, columns, primary keys, and foreign keys
+- **Mechanical mapping** -- tables become document collections, foreign keys become edge collections
 - **Type coercion** -- PostgreSQL types (integer, boolean, jsonb, arrays, etc.) are converted to proper JSON types
 - **YAML-driven configuration** -- auto-generate a default mapping or hand-tune collection names, field renames, include/exclude lists
 - **Polars-powered file processing** -- CSV/TSV/GZ dump files processed via Polars for high throughput
 - **`arangoimport` script generation** -- produces executable bash scripts that load documents first, then edges, with configurable connection parameters
 - **Studio batch-script viewer** -- previews the current draft mapping as a secret-safe JSONL or CSV-direct `arangoimport` bundle, or as one focused vertex/edge command, with copy and client-side download; this is an alternative artifact, while Studio **Load** continues to stream directly over HTTP
+- **Opt-in arangox loader** -- `--loader arangox` on `generate-import` and `generate-csv-import` (and `loader` in Studio's preview) writes the same scripts for [arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs) v0.1.5 instead of `arangoimport`, with no ArangoDB client tools needed. With `--null-value` on the dump and the script, nullable text columns load exactly
 - **Named graph creation** -- generates arangosh JavaScript to create ArangoDB named graph definitions from edge mappings
 - **Structured logging** -- human-readable dev output or JSON for production via structlog
 - **CSV-direct import** -- generate `arangoimport --type csv` scripts that import PG CSV dumps directly with `--translate` for key remapping, `--datatype` for type coercion, and collection prefixes for edge `_from`/`_to` construction; no intermediate JSONL needed
 - **Mapping visualizer** -- interactive HTML visualization (D3.js force-directed graph) of the relational-to-graph mapping with four views: graph schema, relational schema cards, edge mapping detail, and a mapping editor with YAML export
-- **Direct PG streaming** -- stream data directly from PostgreSQL to ArangoDB via the HTTP API with server-side cursors, configurable batch sizes, and REPEATABLE READ snapshot isolation -- no intermediate files; supports parallel streaming with `--workers`
-- **Dry-run mode** -- `stream --dry-run` validates connectivity to both PostgreSQL and ArangoDB, reads and transforms all data, but skips writes and graph creation -- reports row counts and sample documents per collection for pre-flight validation
+- **Direct streaming** -- stream data directly from the source to ArangoDB via the HTTP API in configurable batches, inside one consistent read where the source offers it (`REPEATABLE READ` on PostgreSQL) -- no intermediate files; supports parallel streaming with `--workers`
+- **Dry-run mode** -- `stream --dry-run` validates connectivity to both the source and ArangoDB, reads and transforms all data, but skips writes and graph creation -- reports row counts and sample documents per collection for pre-flight validation
 - **Progress bars and throughput** -- Rich progress bars during streaming with real-time row counts; elapsed time and rows/second throughput displayed on completion
 - **Retry with backoff** -- transient ArangoDB write failures (connection errors, server overload) are retried with exponential backoff
 - **Collection management** -- `--drop-collections` flag drops each target collection once, just before the first table that writes it is imported, for idempotent re-runs; a collection that tables outside the run also write is kept and its rows replaced
-- **Table filtering** -- `--include-tables` and `--exclude-tables` on the `stream` command for selective import of large schemas
+- **Table filtering** -- `--include-tables` and `--exclude-tables` on `stream` for selective import of large schemas, and on `cdc-start` (Snowflake and Delta Lake) to keep such a copy current
 - **Import error reporting** -- document-level errors from ArangoDB bulk imports are captured, logged, and displayed in the summary table instead of silently dropped
 - **Comprehensive type mapping** -- 50+ PostgreSQL types explicitly mapped to JSON types: integer variants, float variants, boolean, JSON/JSONB, UUID, timestamps, intervals, network types, geometric types, and text search types
 - **Schema diff** -- `diff-schema` command compares two schema snapshots and reports added/removed tables, column type changes, nullable changes, primary key changes, and foreign key changes; supports `--json` output for scripting
-- **Config migration** -- `migrate-config` command auto-updates a mapping YAML when the PostgreSQL schema evolves: adds collections for new tables, adds edges for new FKs, removes edges for dropped FKs, flags orphaned collections, and cleans stale field references and type overrides -- all while preserving user customizations (renames, field mappings, include/exclude lists)
+- **Config migration** -- `migrate-config` command auto-updates a mapping YAML when the PostgreSQL schema evolves: adds collections for new tables, adds edges for new FKs, removes edges for dropped FKs, flags orphaned collections, and cleans stale field references and type overrides -- keeping renames, field mappings and include/exclude lists. It adds back a table you removed from the mapping, and drops YAML comments ([#200](https://github.com/arango-solutions-org/r2g-arango/issues/200))
 - **Data validation** -- `validate-data` command checks referential integrity of dump files before import: builds PK lookup sets per table and verifies every FK value references an existing PK; reports orphaned references that would produce broken edges
 - **Topological import ordering** -- document collections are imported in dependency order (FK targets before FK sources) so that referenced vertices exist before edges are created; circular FK dependencies are detected and warned
 - **Environment variable support** -- connection parameters (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`) can be set via environment variables or a `.env` file; CLI flags override env vars when both are provided
 - **Skip existing** -- `stream --skip-existing` skips collections that already contain data, enabling resumption of partial streaming runs without re-importing completed collections
 - **Incremental streaming** -- `stream --since 2026-04-01T00:00:00` filters rows by a timestamp column (auto-detects `updated_at`/`created_at` or use `--since-column`); combine with `--on-duplicate=replace` for basic incremental updates
 - **PK-less table keys** -- a table without a primary key is warned during validation and streaming, and, unless its mapping selects one of its UNIQUE keys as its identity (`key_fields`, set by the ontology import), each row is keyed by every column in schema order (NULL written as `%null`, keys over 200 characters hashed), so its edges load; identical rows collapse to one document, and so do distinct rows whose values join to the same key (`('x_y', 'z')` and `('x', 'y_z')` with the default `_` separator), as composite primary keys already do. The CSV-direct path (`generate-csv-import`) still gives such a table no edges
-- **CDC (Change Data Capture)** -- near real-time PostgreSQL→ArangoDB sync via logical replication. `PGReplicationListener` manages replication slots, polls `pg_logical_slot_get_changes`, parses output via `test_decoding` (built-in) or `wal2json` plugins. `DeltaTransformer` converts row-level changes to graph mutations (document upserts/deletes + edge recalculation). `CDCHandler` orchestrates event processing with transaction grouping and stats tracking. Configurable conflict resolution policies: `source_wins` (default), `last_write_wins`, `log_and_skip`, `fail`. CLI commands: `cdc-setup`, `cdc-teardown`, `cdc-status`, `cdc-start`
+- **CDC (Change Data Capture)** -- keeps the copy current from PostgreSQL logical replication, [Snowflake streams](#snowflake-cdc-streams), the [Delta Lake change feed](#delta-lake-cdc-change-data-feed) or [Kafka](#kafka-cdc). For PostgreSQL, `PGReplicationListener` manages replication slots, polls `pg_logical_slot_get_changes`, parses output via `test_decoding` (built-in) or `wal2json` plugins. `DeltaTransformer` converts row-level changes to graph mutations (document upserts/deletes + edge recalculation). `CDCHandler` orchestrates event processing with transaction grouping and stats tracking. Configurable conflict resolution policies: `source_wins` (default), `last_write_wins`, `log_and_skip`, `fail`. CLI commands: `cdc-setup`, `cdc-teardown`, `cdc-status`, `cdc-start`
 - **Composite foreign key support** -- multi-column foreign keys are correctly introspected from `pg_catalog`, represented in mappings, and transformed into composite `_key` / `_from` / `_to` values using a configurable separator
 - **Multi-schema support** -- `--pg-schema` option on `ingest-schema`, `dump-tables`, and `stream` commands allows introspection and import from any PostgreSQL schema, not just `public`
 - **Automated table dumping** -- `dump-tables` command connects to PostgreSQL and exports each table as a CSV file in one pass
@@ -205,50 +221,38 @@ reports that export as malformed instead of merging the tables.
 
 ## Project structure
 
+The package, by area. Each module's docstring says what it is for.
+
 ```
 src/r2g/
-├── main.py                     # Typer CLI (top-level commands + `source`/`project`/`secrets` groups)
-├── config_migrate.py           # Config migration when schema evolves
-├── data_validator.py           # Referential integrity checker for dump data
-├── schema_diff.py              # Schema comparison / structural diff
-├── topo_sort.py                # Topological sort for import ordering, cycle detection
-├── cdc/                        # Change Data Capture (Phase 3)
-│   ├── conflict.py             # ConflictPolicy, ConflictResolver, ConflictLog
-│   ├── models.py               # ChangeEvent, ArangoDelta, TransactionBatch
-│   ├── parsers.py              # Output plugin parsers (test_decoding, wal2json)
-│   ├── pg_listener.py          # PGReplicationListener: slot mgmt, polling loop
-│   ├── delta_transformer.py    # Convert CDC events → ArangoDB mutations
-│   ├── handler.py              # CDCHandler: orchestrate event processing with stats
-│   ├── snowflake_streams.py    # SnowflakeStreamListener: one standard stream per mapped object
-│   ├── delta_lake.py           # DeltaTableReader contract, DeltaRsReader (delta-rs)
-│   ├── delta_listener.py       # DeltaLakeListener: Delta change data feed, cursor per table
-│   ├── polled_capture.py       # What polled listeners share: freshness stamps, resync, poll loop
-│   ├── kafka_parser.py         # Debezium and flat JSON message parsers
-│   └── kafka_consumer.py        # Kafka consumer with confluent-kafka
-├── types.py                    # Pydantic models (Schema, Table, MappingConfig, EdgeDefinition, ...)
-├── config.py                   # ConfigManager, YAML load/save, PG→JSON type map, join detection
-├── snapshot.py                 # Shared introspection + reviewed-overlay snapshot pipeline
-├── log.py                      # structlog setup
-├── connectors/
-│   ├── base.py                 # SourceConnector registry/factory
-│   ├── session.py              # SourceSession bulk-read protocol
-│   ├── postgres.py             # PostgreSQL connector/session via psycopg
-│   ├── mysql.py                # MySQL/MariaDB connector/session
-│   ├── mssql.py                # SQL Server connector/session
-│   ├── snowflake.py            # Snowflake connector/session + key-pair auth
-│   ├── clickhouse.py           # ClickHouse connector/session
-│   └── arango_writer.py        # ArangoDB HTTP API writer via python-arango
-├── input/
-│   └── dump_reader.py          # Polars-based CSV/TSV/GZ reader
-├── transformers/
-│   ├── node_transformer.py     # Row → ArangoDB document (with type coercion)
-│   ├── edge_transformer.py     # Row → ArangoDB edge (FK and join-table modes)
-│   └── converter.py            # Re-exports NodeTransformer, EdgeTransformer
-├── generators/
-│   ├── arangoimport.py         # Bash script generator (JSONL and CSV-direct)
-│   └── visualizer.py           # Interactive HTML mapping visualizer + editor
-└── streaming/
-    └── pipeline.py             # SourceSession → ArangoDB direct streaming pipeline
+├── main.py             # the Typer CLI; bundle_cli.py holds `r2g bundle`
+├── types.py            # Pydantic models: Schema, Table, MappingConfig, EdgeDefinition, ...
+├── config.py           # mapping YAML load/save, type map, validation, default mapping
+├── catalog.py          # sources, snapshots, projects and targets, kept in ~/.r2g/catalog.json
+├── snapshot.py         # introspection plus reviewed key overlays
+├── security.py         # credential encryption and masking; env_refs.py reads $VAR references
+├── expressions.py      # computed fields; masking.py builds on it
+├── governance.py       # entitlement report and load gate; classification.py holds the levels
+├── denorm.py           # denormalization analysis
+├── csi.py              # CSI v1 export; r2rml.py is the R2RML export
+├── xsk.py              # keys shared across sources
+├── selective_reload.py # applies what mapping_diff.py finds
+├── approval_bundle.py  # the offline load package; bundle_runtime.py runs it
+├── control_plane.py    # running the Studio under a control plane
+├── mcp_server.py       # the MCP server
+├── catalogs/           # external data catalogs (OpenMetadata)
+├── cdc/                # change capture: PostgreSQL, Snowflake, Delta Lake and Kafka
+├── connectors/         # one module per source type, and the ArangoDB reader and writer
+├── demo/               # the Snowflake Customer 360 sample data
+├── forge/              # synthetic schemas and data from an ontology
+├── generators/         # import scripts and the HTML mapping visualizer
+├── input/              # dump-file reader
+├── llm/                # model-proposed ontologies
+├── schemas/            # vendored JSON Schemas
+├── streaming/          # the source-to-ArangoDB load pipeline
+├── temporal/           # versioned (time-travel) graphs
+├── transformers/       # rows to documents and edges
+└── ui/                 # the Studio: FastAPI server and static front end
 ```
 
 ## Installation
@@ -265,7 +269,7 @@ isolated venv and does not pollute your project environments:
 ```bash
 pipx install 'r2g-arango[postgres,ui]'   # PG source + interactive mapping studio
 r2g --help
-r2g ui                                   # opens http://localhost:8501
+r2g ui                                   # serves http://localhost:8501
 ```
 
 Plain `pip install` works too; just be aware that the connector
@@ -284,9 +288,12 @@ Pick the extras that match your use case. Combine with commas.
 | `snowflake`  | `snowflake-connector-python`                            | Snowflake source                              |
 | `clickhouse` | `clickhouse-connect`                                    | ClickHouse source — introspection, dumps, streaming, and federation (CSI/R2RML) |
 | `kafka`      | `confluent-kafka`                                       | Kafka-fed CDC consumer (Debezium or flat JSON) |
-| `ui`         | `fastapi`, `uvicorn[standard]`, `httpx`                 | Local mapping studio (`r2g ui`)               |
+| `delta`      | `deltalake`, `pyarrow`                                  | Delta Lake change capture (`cdc-start` with a `delta` source) |
+| `ui`         | `fastapi`, `uvicorn[standard]`, `httpx`, `python-multipart` | Local mapping studio (`r2g ui`)               |
 | `mcp`        | `mcp[cli]`                                              | Run r2g as an MCP server for AI assistants    |
 | `openmetadata` | `httpx`                                               | Discover & import sources from an OpenMetadata data catalog (`r2g catalog`) |
+| `llm`        | `httpx`                                                 | Ontology suggestions from a model (`r2g ontology suggest`) |
+| `ontology`   | `relational-schema-analyzer[owl]`                       | Import a curated ontology (OWL / Turtle) |
 | `all`        | everything above                                        | Don't think about it; want every feature      |
 
 Common recipes:
@@ -300,16 +307,15 @@ pipx install 'r2g-arango[snowflake,ui]'             # Snowflake source via the s
 pipx install 'r2g-arango[snowflake,ui,ontology]'    # + import a curated ontology (OWL/Turtle)
 pipx install 'r2g-arango[clickhouse,ui]'            # ClickHouse source via the studio
 pipx install 'r2g-arango[postgres,llm]'             # PG + AI ontology suggestions (Phase 10)
-pipx install 'r2g-arango[postgres,ontology]'        # PG + deterministic ontology engine (Phase 10)
 pip   install 'r2g-arango[all]'                     # kitchen sink
 ```
 
 ### Contributors — editable install
 
 ```bash
-git clone https://github.com/ArthurKeen/r2g-arango
+git clone https://github.com/arango-solutions-org/r2g-arango
 cd r2g-arango
-pip install -e ".[all,test,dev]"   # all extras + pytest + ruff
+pip install -e ".[all,test,dev]"   # all extras + pytest, ruff and mypy
 ruff check src/ tests/
 pytest tests/ -m "not integration"
 ```
@@ -325,7 +331,7 @@ cp .env.example .env
 # Edit .env with your PostgreSQL and ArangoDB credentials
 ```
 
-The CLI auto-loads `.env` from the working directory. All connection flags (`--conn`, `--pg-conn`, `--endpoint`, `--database`, `--username`, `--password`) can be set via environment variables (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`). CLI flags override env vars.
+The CLI auto-loads `.env` from the working directory. All connection flags (`--conn`, `--pg-conn`, `--endpoint`, `--database`, `--username`, `--password`) can be set via environment variables (`PG_CONN`, `ARANGO_ENDPOINT`, `ARANGO_DB`, `ARANGO_USER`, `ARANGO_PASSWORD`). CLI flags override env vars. The ArangoDB database has no default: name a dedicated one with `--database` or `ARANGO_DB`; `_system` is refused, which holds ArangoDB's own data.
 
 Snowflake accepts password URLs and Contextual Data Fabric-style key-pair URLs:
 
@@ -339,7 +345,8 @@ use `SNOWFLAKE_JWT`; missing/unreadable key files fail before the driver is
 called, and credentials are scrubbed from API errors. The private key must exist
 on the machine or container running r2g at the path resolved from
 `SNOWFLAKE_PRIVATE_KEY_FILE`; an environment reference does not upload or copy
-the key.
+the key. r2g fills in a `$VAR` only when `R2G_ENV_REFS` lists it, so list
+the ones your URL names (see [environment references](#environment-references)).
 
 A snapshot lists base tables only (dynamic tables included). Add
 `&include_views=true` to also list the schema's views and materialized views,
@@ -352,6 +359,7 @@ Install the connector, register the source, and capture its schema:
 
 ```bash
 pip install 'r2g-arango[snowflake,ui]'
+export R2G_ENV_REFS='SNOWFLAKE_USER,SNOWFLAKE_ACCOUNT,SNOWFLAKE_WAREHOUSE,SNOWFLAKE_ROLE,SNOWFLAKE_PRIVATE_KEY_FILE'
 r2g source add \
   --name customer360 \
   --type snowflake \
@@ -363,9 +371,11 @@ r2g source snapshot customer360 --pg-schema SCHEMA
 `--key-overlay` is optional, but recommended for Snowflake schemas whose PK/FK
 constraints are absent or informational. It accepts a reviewed RSA JSON/YAML
 overlay; r2g stores the parsed overlay and records its source and fingerprint on
-each snapshot. r2g never invents those keys. Name-based FK suggestions work for
-Snowflake, but value-overlap sampling is not yet implemented for Snowflake and
-falls back to name-only evidence.
+each snapshot. r2g never invents those keys. If you have no overlay,
+`r2g source suggest-keys customer360` profiles the data and writes a draft one;
+review it, then attach it with `r2g source set-key-overlay` and take a new snapshot.
+`r2g source infer-fks` also proposes foreign keys, but for Snowflake it goes by column
+names only.
 
 ### A source you cannot connect to
 
@@ -384,12 +394,14 @@ stores no connection string, so anything that would read from it directly
 (`source dump`, `source suggest-keys`, `stream`, `cdc-start`, value sampling) refuses with that reason. Raw
 DDL is not read here: convert it to `PhysicalSchema` JSON first.
 
-Export CSV files or stream directly from the registered source:
+Export CSV files or stream directly from the registered source. `stream` reads the schema
+from the source's latest snapshot; the mapping is the one you save in the Studio, in
+`~/.r2g/projects/NAME/mapping.yaml`:
 
 ```bash
 r2g source dump customer360 --pg-schema SCHEMA --output-dir ./dumps
 r2g stream --source customer360 --pg-schema SCHEMA \
-  --schema schema.json --config mapping.yaml \
+  --config ~/.r2g/projects/NAME/mapping.yaml \
   --database customer360_graph
 ```
 
@@ -400,11 +412,11 @@ bundled live demo and role/setup instructions are in
 `examples/snowflake_customer_360/README.md`.
 
 For a governed handoff built from a curated OWL/Turtle physical mapping, follow
-the [curated ontology approval-bundle workflow](docs/CURATED-ONTOLOGY-BUNDLES.md).
-It pins one source snapshot and registered ArangoDB target, reconciles the
-ontology before project creation. The secret-free package for IT to inspect
-and approve before extraction or import is designed there but not built yet
-(PRD P6.14).
+the [curated ontology approval-bundle workflow](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/CURATED-ONTOLOGY-BUNDLES.md).
+It pins one source snapshot and registered ArangoDB target, and reconciles the
+ontology before project creation. `r2g bundle create PROJECT -o package.zip` then
+builds a package without credentials or rows, which IT can inspect and approve
+before anything is extracted or loaded (PRD P6.14).
 
 ### 1. Extract schema from PostgreSQL
 
@@ -451,6 +463,18 @@ filters them with `include_fields`, computes fields with expressions, or sets ty
 overrides, `generate-csv-import` refuses it and names what it cannot reproduce; use the
 JSONL path (4a) instead. Renames in `field_mappings` work on both paths.
 
+It also refuses a table with a boolean column. arangoimport stores every boolean except
+`false` and `0` as `true`, so PostgreSQL's `f` (and Snowflake's `False`) would load as
+`true`. Use the JSONL path, or `--loader arangox` (4b) for a dump that writes
+`true`/`false` or `1`/`0`.
+
+And it refuses a relationship whose foreign key has several columns if any of them is
+nullable, with either loader. A row with a NULL in one of them has no parent, but both
+loaders would give it an edge to a document that does not exist. The JSONL path leaves
+that edge out. Primary-key columns do not count as nullable, so a key overlay must name
+columns that are never empty. For a folder of CSV files, every other column does count,
+so use the JSONL path if such a foreign key has one.
+
 ```bash
 r2g generate-csv-import \
   --schema schema.json \
@@ -495,6 +519,71 @@ r2g generate-import \
 ```
 
 This produces an executable `import.sh` (documents first, then edges) and an arangosh graph creation script.
+Neither generator writes the password into its script: set `ARANGO_PASSWORD` where you run it.
+
+### 4b. Optional: the arangox loader
+
+Both generators can write their script for
+[arangox](https://github.com/arango-solutions-org/arangodb-data-tools-rs), a Rust
+import tool, instead of `arangoimport`: add `--loader arangox`. The script needs no
+ArangoDB client tools, so it also creates the named graph itself (`arangox graph
+create`), where `generate-import` would otherwise write an arangosh file. arangox is
+not on crates.io yet; build the release r2g's scripts are written against (they stop,
+without touching any data, on an older one):
+
+```bash
+git clone --branch v0.1.5 https://github.com/arango-solutions-org/arangodb-data-tools-rs
+cd arangodb-data-tools-rs && cargo build --release -p arangodb-tools-cli
+# then put target/release/arangox on your PATH
+```
+
+What differs from an `arangoimport` script:
+
+- **It needs arangox 0.1.5 or later**, and checks before it does anything. Like the
+  `arangoimport` script, it replaces what the target collections hold, and releases
+  before 0.1.4 lose documents doing that while reporting success.
+- **A table with nothing to load stops the script if its collection still holds
+  documents.** arangox empties a collection just before its first batch, so with no rows
+  (or, for an edge, no foreign key set) the earlier load's documents would stay. Empty
+  that collection yourself, then run the script again.
+- **An empty field in a number or boolean column is stored as `null`**, so nullable
+  columns of those types are typed too; arangoimport would discard the row. A value the
+  type cannot hold fails the load and names the column. Its `boolean` accepts only
+  `true`, `false`, `1` and `0`, so a PostgreSQL dump's `t`/`f` fails a CSV-direct load:
+  use the JSONL path for those tables.
+- **An edge row whose foreign key is empty is skipped and counted.** The script accepts
+  that only where the schema says the foreign key is nullable, and fails otherwise, as
+  the `arangoimport` script does.
+- **A row with the wrong number of fields fails the load**, rather than loading with
+  attributes missing.
+
+#### Loading nullable text columns exactly
+
+A CSV dump normally writes NULL as an empty field. In a nullable text column no setting
+then loads everything as it is: `true` becomes a boolean and `789` a number, or every
+NULL becomes an empty string. `generate-csv-import` warns about those columns.
+
+To load them exactly with arangox, have the dump write NULL as text that is not in your
+data, and give the script the same text:
+
+```bash
+r2g dump-tables --conn "postgresql://user:pass@localhost/mydb" --output-dir ./dumps \
+  --null-value __NULL__
+r2g generate-csv-import --schema schema.json --config mapping.yaml --data-dir ./dumps \
+  --output import_csv.sh --database mydb --loader arangox --null-value __NULL__
+```
+
+- **Use the same text in both commands.** r2g cannot tell when they differ. A script
+  that names a marker the dump lacks loads each NULL in a text column as an empty string;
+  a dump whose marker the script does not name loads the marker as text.
+- **A table that holds the text itself is refused**, and no file is written for it. Pick
+  another marker and dump again.
+- `r2g source dump` takes the option too. `validate-data`, `transform-all`,
+  `transform-nodes` and `transform-edges` need it to read such a dump. `arangoimport` has
+  no equivalent, so `generate-csv-import` refuses the option without `--loader arangox`.
+- **Empty strings stay empty strings.** `stream`, change capture and the JSONL path store
+  blank text in a nullable column as `null`, so a table loaded this way and then kept
+  current by change capture can hold both.
 
 The Studio exposes the same renderer under **Actions → View arangoimport script
 bundle** and on target collection/edge context menus. The preview defaults to
@@ -542,7 +631,7 @@ r2g ingest-schema --conn "postgresql://user:pass@localhost/mydb" --output schema
 r2g migrate-config --schema schema_v2.json --config mapping.yaml
 ```
 
-This preserves all your customizations (collection renames, field mappings, include/exclude lists, type overrides) while adapting to schema changes. Use `--output new_mapping.yaml` to write to a different file, or `--json-report` for machine-readable output.
+This keeps your collection renames, field mappings, include/exclude lists and type overrides. It adds back a table you removed from the mapping, and drops YAML comments, so review the result ([#200](https://github.com/arango-solutions-org/r2g-arango/issues/200)). Use `--output new_mapping.yaml` to write to a different file, or `--json-report` for machine-readable output.
 
 ### Alternative: Direct streaming (no intermediate files)
 
@@ -580,7 +669,7 @@ collection whole: `--drop-collections` with `--on-duplicate replace` (or `error`
 under its fingerprint. Give the file:
 
 ```bash
-r2g stream --source crm --config mapping.yaml --r2rml crm.r2rml.ttl --drop-collections
+r2g stream --source crm --config mapping.yaml --database crm --r2rml crm.r2rml.ttl --drop-collections
 ```
 
 and r2g:
@@ -629,8 +718,8 @@ r2g stream --dry-run \
 | `transform-nodes` | Transform a single table dump into ArangoDB document JSONL |
 | `transform-edges` | Transform a single table dump into ArangoDB edge JSONL |
 | `transform-all` | Transform all tables and edges in one pass with progress bar |
-| `generate-import` | Generate arangoimport bash script and optional graph creation JS |
-| `generate-csv-import` | Generate arangoimport script for direct CSV import (no JSONL intermediate) |
+| `generate-import` | Generate arangoimport bash script and optional graph creation JS (`--loader arangox` for arangox) |
+| `generate-csv-import` | Generate arangoimport script for direct CSV import (no JSONL intermediate; `--loader arangox` for arangox) |
 | `visualize-mapping` | Generate interactive HTML visualization of the PG-to-graph mapping |
 | `dump-tables` | Connect to PostgreSQL and dump each table to a CSV file |
 | `validate-config` | Validate mapping config against schema (checks table references, column names, edge definitions) |
@@ -640,9 +729,9 @@ r2g stream --dry-run \
 | `cdc-setup` | Create a PostgreSQL logical replication slot for CDC (`--slot`, `--plugin test_decoding\|wal2json`) |
 | `cdc-teardown` | Drop a logical replication slot |
 | `cdc-status` | Show replication slot metadata (active, LSN positions) |
-| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
+| `cdc-start` | Start the CDC listener: polls for changes, transforms via mapping config, applies deltas to ArangoDB in near real-time (`--pg-conn`, or `--source` for a PostgreSQL, Snowflake or Delta Lake catalog source — Snowflake reads standard streams: `--stream-schema`, `--stream-prefix`, `--no-create-streams`, `--once`; Delta Lake reads each table's change data feed under the source's root: `--once`, `--no-recover-streams`; `--r2rml`, `--include-tables` and `--exclude-tables` for either; `--poll-interval`, `--batch-size`, `--create-slot/--no-create-slot`, `--conflict-policy`, `--temporal`; `--govern` applies the Phase 9 sensitivity gate so changed rows carry classification policy — `--allow-sensitive`, `--sensitivity-threshold`) |
 | `kafka-start` | Start Kafka CDC consumer: consumes Debezium or flat JSON messages from Kafka topics, transforms via mapping config, applies deltas to ArangoDB (`--brokers`, `--topics`, `--group-id`, `--format`, `--offset-reset`, `--conflict-policy`, `--temporal`, `--govern`) |
-| `stream` | Stream data directly from PostgreSQL to ArangoDB via HTTP API (no intermediate files); supports `--dry-run`, `--pg-schema`, `--drop-collections`, `--workers`, `--include-tables`, `--exclude-tables`, `--skip-existing`, `--on-duplicate`, `--since`, and `--since-column` |
+| `stream` | Stream data directly from a source to ArangoDB via HTTP API (no intermediate files): `--source` for a catalog source, or `--pg-conn`; supports `--dry-run`, `--pg-schema`, `--drop-collections`, `--workers`, `--include-tables`, `--exclude-tables`, `--skip-existing`, `--on-duplicate`, `--since`, and `--since-column` |
 | `mapping-diff` | Compare two mapping configs and show what ArangoDB changes are needed |
 | `selective-reload` | Compute and execute a selective reload based on mapping changes |
 | `history` | Show load history (`--project`, `--limit`) |
@@ -655,11 +744,13 @@ r2g stream --dry-run \
 
 | Command | Description |
 |---|---|
-| `source add` | Register a new data source (PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, ClickHouse, CSV directory, or Kafka topic); `--offline` registers one with no connection |
+| `source add` | Register a new data source (PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, ClickHouse, CSV directory, Kafka topic, or a root of Delta Lake tables); `--offline` registers one with no connection |
 | `source list` | List all registered data sources |
 | `source remove` | Remove a registered data source |
-| `source snapshot` | Introspect the schema from a source and save a snapshot (`--from-file` reads it from a schema file instead; required for an `--offline` source) |
+| `source snapshot` | Introspect the schema from a source and save a snapshot (`--from-file` reads it from a schema file instead; required for a source registered offline) |
 | `source dump` | Dump every table in a cataloged source to CSV files (source-agnostic replacement for `dump-tables`) |
+| `source suggest-keys` | Propose primary and foreign keys from the data, as a draft key overlay to review (PostgreSQL and Snowflake; `--output`, `--schema`, `--max-queries`) |
+| `source set-key-overlay` | Attach a reviewed key overlay to a source, applied at its next snapshot (`--reviewed` confirms a draft was reviewed; `--clear` removes it) |
 | `source infer-fks` | Propose foreign keys for a source's latest schema snapshot (`--sample` for value-overlap scoring, `--accept` to write back) |
 | `source analyze-denorm` | Detect denormalization smells (repeating column groups; embedded lookups via `--sample`) and recommend graph remedies — advisory, read-only (`--min-confidence`, `--no-sample-columns`, `--json`) |
 
@@ -675,30 +766,75 @@ r2g stream --dry-run \
 
 | Command | Description |
 |---|---|
-| `entitlements report` | List a project's mapped fields at/above a sensitivity threshold with source lineage (mosaic = max-of-contributors). Advisory: at load, above-threshold fields are excluded by default unless `--allow-sensitive` or masked (`--threshold`, `--json`) |
+| `entitlements report` | List a project's mapped fields at/above a sensitivity threshold with source lineage (mosaic = max-of-contributors). The report itself changes no load; [which loads leave these fields out](#which-loads-leave-sensitive-fields-out) depends on the path (`--threshold`, `--json`) |
 | `entitlements emit` | Emit the Phase 9c governance artifacts under `<project>/governance/`: `classification-manifest.json`, `suggested-rbac.json` (collection grants by clearance), `policy.rego` (OPA stub), `lineage.json`, and (with `--tier-layout`) `tier-layout.json`. r2g emits; the serving layer enforces (`--threshold`, `--out`, `--tier-layout`, `--no-rego`) |
 | `catalog resync-classifications` | Re-pull classifications/owners/tier from the catalog a source was imported from, refresh the stored map + `classifications_synced_at`, and re-merge onto the latest snapshot's columns (counters source-policy drift) |
-| `ontology suggest` | **(Phase 10)** Propose a richer target ontology (vertex-vs-edge, implicit relationships, clearer names) from the snapshot; prints the proposal + a diff vs the current mapping + validation/provenance notes. Two engines via `--engine`: **`llm`** (default) asks a model to propose (metadata-only; Phase-9 Restricted/PII columns redacted, never sampled; providers OpenAI/Anthropic/OpenAI-compatible+local via `--provider`/`--base-url`; `--sample` grounds with non-sensitive example values, `--ground` adds Phase-11 denormalization findings; needs `r2g-arango[llm]` + the provider key), and **`rsa`** which derives a conceptual model **deterministically and offline** via `relational-schema-analyzer` (semantic names, join-table detection, FK relationships, confidence/provenance; add `--refine` to LLM-improve it; needs `r2g-arango[ontology]`). Either way every proposal is validated/repaired against the real schema so it always yields a loadable mapping, and nothing is written without `--apply` (`--domain`, `--model`, `--api-key`, `--samples-per-column`, `--yes`, `--json`) |
+| `ontology suggest` | **(Phase 10)** Propose a richer target ontology (vertex-vs-edge, implicit relationships, clearer names) from the snapshot; prints the proposal + a diff vs the current mapping + validation/provenance notes. Two engines via `--engine`: **`llm`** (default) asks a model to propose (metadata-only; Phase-9 Restricted/PII columns redacted, `confidential` and above never sampled; providers OpenAI/Anthropic/OpenAI-compatible+local via `--provider`/`--base-url`; `--sample` grounds with non-sensitive example values, `--ground` adds Phase-11 denormalization findings; needs `r2g-arango[llm]` + the provider key), and **`rsa`** which derives a conceptual model **deterministically and offline** via `relational-schema-analyzer` (semantic names, join-table detection, FK relationships, confidence/provenance; add `--refine` to LLM-improve it; needs `r2g-arango[ontology]`). Either way every proposal is validated/repaired against the real schema so it always yields a loadable mapping, and nothing is written without `--apply` (`--domain`, `--model`, `--api-key`, `--samples-per-column`, `--yes`, `--json`) |
 
 The load API also accepts `emit_governance` / `tier_layout` to drop the artifact set on a governed load.
 
-### `r2g secrets` — catalog credential encryption
+#### Which loads leave sensitive fields out
+
+A field at or above the threshold (`confidential` by default) that no mask covers is:
+
+| Path | Treatment |
+|---|---|
+| Studio load and migration, `bundle create` | Left out, unless you allow it |
+| `cdc-start`, `kafka-start` | Copied, unless you pass `--govern` |
+| `stream`, `selective-reload`, `transform-*`, the generated import scripts, the MCP server's `start_load` | **Copied.** Exclude or mask the field in the mapping |
+
+#### Which columns are sampled
+
+`source infer-fks --sample`, `source analyze-denorm --sample`, `shared-keys infer --sample` and
+`source suggest-keys` read values from the source to score what they propose. They skip every column
+classified `confidential` or above; `--sensitivity-threshold` moves the line and `--allow-sensitive`
+reads them all. The Studio's versions always skip them, and so does
+`ontology suggest`, whose `--sample` values go to the model's provider. A column's classification is the higher of the one in the snapshot and the one
+last synced from the catalog, whatever the case of its name.
+
+### `r2g target` — ArangoDB targets
 
 | Command | Description |
 |---|---|
 | `target add` | Register an ArangoDB target (`--name`, `--endpoint`, `--database`, `--username`, `--password`; honours `ARANGO_*`); under a control plane, projects are created only on registered targets, and `--project NAME` registers it for that one project |
 | `target list` | List registered targets (passwords never shown) |
 | `target remove` | Remove a registered target |
+
+### `r2g secrets` — catalog credential encryption
+
+| Command | Description |
+|---|---|
 | `secrets init` | Initialize (or replace) the on-disk catalog secret key; respects `R2G_SECRET_KEY` |
 | `secrets migrate` | Force-encrypt every secret in the catalog with the active key |
 | `secrets status` | Show where the active secret key is coming from |
+
+### `r2g bundle` — offline load packages
+
+Build a project's load as a ZIP that someone else can inspect, approve and run. See the
+[workflow](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/CURATED-ONTOLOGY-BUNDLES.md).
+
+| Command | Description |
+|---|---|
+| `bundle create` | Build a project's load package; connects to nothing (`--output`) |
+| `bundle inspect` | Check a package's files, and that its queries, import commands and reports are the ones its mapping gives; show what it would do. Needs the r2g version that built it |
+| `bundle approve` | Record an approval of exactly this package (`--approver`, `--output`) |
+| `bundle extract` | Read the approved package's rows from Snowflake (`--approval`, `--runtime`; connection string in `R2G_BUNDLE_SOURCE`) |
+| `bundle load` | Load the extracted rows into the approved target (`--approval`, `--runtime`; password in `ARANGO_PASSWORD`) |
+
+### Shared keys and test data
+
+| Command | Description |
+|---|---|
+| `shared-keys infer` | Propose keys shared by two or more catalog sources (`--source`, `--sample`, `--min-confidence`; [classified columns](#which-columns-are-sampled) are not sampled) |
+| `forge generate` | Generate a schema and synthetic data from an ontology, for PostgreSQL, Snowflake, ClickHouse or ArangoDB (`--ontology`, `--dialect`, `--seed`, `--rows-per-entity`, `--bulk`) |
 
 ### `r2g catalog` — external data catalog discovery (Phase 8a)
 
 Connect to an external enterprise data catalog (OpenMetadata today) and use it
 to discover and import migration sources ("discover-then-connect"). Credentials
 are **not** read from the catalog — imported sources use `$ENV_VAR` placeholders
-you resolve at connect time.
+you resolve at connect time, after listing them in
+[`R2G_ENV_REFS`](#environment-references) (`R2G_DB_USER,R2G_DB_PASSWORD`).
 
 | Command | Description |
 |---|---|
@@ -708,12 +844,12 @@ you resolve at connect time.
 | `catalog import-source` | Resolve a catalog asset (database / schema / Kafka topic) into a new r2g source (`--as <source-name>`) |
 | `catalog remove` | Remove a registered catalog |
 
-All commands support `--verbose` / `-v` for debug logging and `--json-log` for structured JSON output.
+`--verbose` / `-v` (debug logging), `--json-log` (JSON log lines) and `--env-file` go before the command: `r2g -v stream ...`.
 Run `r2g --version` to print the installed version, and `r2g --install-completion` to set up shell tab-completion (bash/zsh/fish).
 
 ## Mapping configuration
 
-The YAML mapping config controls how PostgreSQL tables map to ArangoDB collections. See [`examples/sample_mapping.yaml`](examples/sample_mapping.yaml) for a commented example.
+The YAML mapping config controls how PostgreSQL tables map to ArangoDB collections. See [`examples/sample_mapping.yaml`](https://github.com/arango-solutions-org/r2g-arango/blob/main/examples/sample_mapping.yaml) for a commented example.
 
 Key sections:
 
@@ -721,6 +857,72 @@ Key sections:
 - **`edges`** -- foreign key relationships: edge collection name, from/to vertex collections, from/to fields
 - **`type_overrides`** -- force a specific JSON type for a column when auto-detection is wrong
 - **`key_separator`** -- character used to join composite primary key values (default: `_`)
+
+### Soft deletes
+
+Some sources never delete a row: they set a flag such as `IS_DELETED` and keep it. Say so on the
+table's collection, and r2g treats a flagged row as deleted:
+
+```yaml
+collections:
+  Account:
+    source_table: ACCOUNT
+    target_collection: Account
+    soft_delete:
+      column: IS_DELETED   # a boolean column of the table
+      action: delete       # or keep
+```
+
+- **`delete`** (the default): a flagged row has no document and no edges in the copy.
+  - `r2g stream` and Studio **Load** leave it out, and remove a document or edge an earlier load
+    wrote for it. An incremental load (`--since`), or a load onto an existing copy, therefore
+    ends as a fresh one would. The summary counts the rows left out per collection.
+  - Change capture (every source) deletes the document and its edges when the flag is set, and
+    writes them again when it is cleared. A resync after a lost history does the same.
+  - `transform-all`, `transform-nodes` and `transform-edges` leave flagged rows out of their files
+    and say how many. Files cannot remove anything, so importing them onto an existing copy keeps
+    documents loaded for those rows earlier.
+  - `generate-csv-import` refuses the table, because arangoimport and arangox load every row of a
+    CSV file.
+- **`keep`**: the document stays and carries the flag, for a consumer to filter on. The mapping
+  must write the column (not excluded, not replaced by an expression).
+
+The column must be boolean (or overridden to boolean in `type_overrides`). True means deleted,
+read as a boolean column is read: `true`, `t`, `1` and `yes` are true; null is not. Every
+collection one table is mapped to must use the same setting, because a row's edges belong to the
+table. A load refuses a mapping that breaks any of these rules, naming the collection.
+
+Edges from *other* tables that point at a soft-deleted row stay, as they do for a row deleted
+outright.
+
+### Insert-only tables
+
+Some tables only grow: an event log, an audit trail, cases once closed. Say so on the table's
+collection, and change capture carries the table's inserts and ignores its updates and deletes:
+
+```yaml
+collections:
+  ClosedCase:
+    source_table: CLOSED_CASES
+    target_collection: ClosedCase
+    insert_only: true
+```
+
+- Every change-capture source honours it (`cdc-start` from PostgreSQL, Snowflake and Delta Lake,
+  and `kafka-start`). An update or delete is counted as `insert_only_skipped` in the session
+  statistics and writes nothing, so a document keeps the row as it was first written.
+- **Snowflake** reads an insert-only table or view through an `APPEND_ONLY` stream, which records
+  inserts only. Snowflake refuses `APPEND_ONLY` on a dynamic table, so an insert-only dynamic
+  table keeps a standard stream and r2g ignores the updates and deletes it reports. If a stream named for the object already exists in the other mode (the mapping changed
+  after it was created), `cdc-start` stops and names it rather than reading it: drop the stream and
+  run again, and resync the copy if changes made between the drop and the new stream matter.
+- **A resync** (a Snowflake stream that can no longer be read, a Delta table whose history is lost)
+  writes every row the source holds and **deletes nothing**: a row gone from the source keeps its
+  document, as change capture would keep it. Each collection is reported unswept with that reason.
+- Bulk loads (`r2g stream`, the Studio, `transform-*`) are unaffected: they load every row.
+
+Every collection one table is mapped to must agree, because the table has one change stream; every
+load, `cdc-start` and `kafka-start` refuse a mapping where they do not.
 
 ## CDC (Change Data Capture)
 
@@ -747,37 +949,62 @@ r2g cdc-teardown --pg-conn "postgresql://user:pass@localhost/mydb"
 
 The listener supports two PostgreSQL output plugins:
 - **`test_decoding`** (default) -- built-in to PostgreSQL, no extensions needed
-- **`wal2json`** -- requires the [wal2json](https://github.com/eulerto/wal2json) extension; provides cleaner JSON output
+- **`wal2json`** -- requires the [wal2json](https://github.com/eulerto/wal2json) extension, 2.0 or later; provides cleaner JSON output. If PostgreSQL answers `library "wal2json" may not be used as an output plugin`, add it to the server's `output_plugin_libraries` setting
+
+A `TRUNCATE` is not captured: r2g logs `cdc_truncate_not_carried`, and the table's documents stay until you reload it.
 
 ### Conflict resolution
 
 Use `--conflict-policy` to control how write conflicts are handled:
 
 ```bash
-r2g cdc-start --pg-conn "..." schema.json mapping.yaml \
+r2g cdc-start --pg-conn "..." schema.json mapping.yaml --database mydb \
   --conflict-policy last_write_wins
 ```
 
 | Policy | Behaviour |
 | :--- | :--- |
 | `source_wins` (default) | PostgreSQL is the source of truth. INSERT duplicates become upserts; REPLACE on missing documents falls back to insert; DELETE is idempotent. |
-| `last_write_wins` | Compares event LSN against a per-document `_r2g_lsn` field. Stale events are rejected. |
+| `last_write_wins` | Skips an INSERT, UPDATE or DELETE whose log position (LSN) is older than the one stored in the document's `_r2g_lsn` field. An UPDATE whose document is missing writes it. |
 | `log_and_skip` | Logs every conflict as a warning, skips the write, and continues processing. Useful for monitoring conflict frequency. |
 | `fail` | Raises an error on the first conflict. Use when conflicts indicate a bug. |
 
 A conflict summary table is printed at the end of each CDC session showing counts by conflict type.
 
-For UPDATE/DELETE events, set `REPLICA IDENTITY FULL` on source tables to capture old row values. A table without a primary key needs it for deletes: its documents are keyed by every column, so a DELETE without the full old row deletes nothing. For the same reason an UPDATE to a row of such a table changes its key: change capture writes a new document and the old one stays (known limitation):
+Limits of `last_write_wins`:
+
+- It is refused with `--temporal`, which writes versions in the order changes arrive and does not compare their positions.
+- A deleted document leaves no position behind, so an INSERT or UPDATE that arrives late creates it again. A late change to a row whose document is still there does not bring back an edge that a newer change removed.
+- A document that a bulk load wrote has no position, so it accepts the next change.
+- A change without a position (a Kafka message with no `lsn`) is applied, and r2g logs `cdc_change_without_position` once.
+- Positions compare only within one PostgreSQL cluster. After you move the source to a new cluster, reload the tables: its positions can start lower, and its changes would be skipped as old.
+
+An UPDATE that changes a foreign key, or sets it to NULL, removes the old edge. One that changes a primary key removes the old document and its edges. In temporal mode the old document's version is expired instead, and edges are kept. There, the document that a bulk load wrote for a row becomes the row's first version when a change first writes it, deletes it or refers to it. Until then, point-in-time queries do not return it.
+
+If capture missed changes in temporal mode, load the tables again and restart `cdc-start` or `kafka-start`. When it starts, each row that already had versions gets a new one if the load brought other values. Rows deleted at the source in the meantime stay live, unless you load with `--drop-collections`, which also removes the history. Without it, the load still overwrites the values that a row had when it was first loaded.
+
+Set `REPLICA IDENTITY FULL` on source tables, so that PostgreSQL sends the old row with each UPDATE and DELETE:
 
 ```sql
 ALTER TABLE users REPLICA IDENTITY FULL;
 ```
 
+Without it, PostgreSQL sends at most the old primary key, and r2g does not know the old foreign key:
+
+- r2g then deletes the document's other edges in that edge collection, including any that something other than r2g added. This takes one more query per foreign key for each UPDATE.
+- Where two tables write edges from one document collection into one edge collection, r2g cannot tell whose the other edges are. It keeps them and logs `cdc_old_edges_kept` once.
+- PostgreSQL sends no old key for a table without a primary key, or whose primary key is `DEFERRABLE`. When the key of such a row changes, the old document stays. A table without a primary key is keyed by every column, so any UPDATE changes its key, and a DELETE deletes nothing.
+
+Identical rows of a table without a primary key share one document, so an UPDATE or DELETE of one of them removes it for all.
+
+Set it too on tables with large values (roughly 2 kB and up). PostgreSQL leaves such a value out of an UPDATE that did not change it. r2g then keeps the value the document already has, but it cannot recompute a field expression that combines it with a column that did change: it logs `cdc_expression_not_recomputed` and keeps the old result. In temporal mode each new version takes the value from the version before it. If that does not have it, r2g logs `cdc_document_incomplete`; an UPDATE of that row after you set `REPLICA IDENTITY FULL` supplies it.
+
 ### Snowflake CDC (streams)
 
 `cdc-start --source <name>` with a Snowflake catalog source keeps the copy current from Snowflake
 **standard streams**, one per mapped table, view or dynamic table (a dynamic table must refresh
-incrementally). Load the copy first (`r2g stream --source <name>`), then:
+incrementally); an insert-only table or view is read through an `APPEND_ONLY` stream instead (see
+[Insert-only tables](#insert-only-tables)). Load the copy first (`r2g stream --source <name>`), then:
 
 ```bash
 # Continuous: one cycle per minute (the default for Snowflake), Ctrl+C to stop
@@ -787,7 +1014,10 @@ r2g cdc-start --source crm schema.json mapping.yaml --database crm
 r2g cdc-start --source crm schema.json mapping.yaml --database crm --once
 
 # Streams in their own schema, so the reading role needs no CREATE rights on the data
-r2g cdc-start --source crm schema.json mapping.yaml --stream-schema R2G_CDC
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --stream-schema R2G_CDC
+
+# Only some of the mapped tables
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --include-tables ACCOUNT,CASES
 ```
 
 r2g creates any missing stream (`R2G_<object>`; change the prefix with `--stream-prefix`, or pass
@@ -824,7 +1054,7 @@ is.
 to know it was loaded through the R2RML its live query uses. Give that file:
 
 ```bash
-r2g cdc-start --source crm schema.json mapping.yaml --r2rml crm.r2rml.ttl
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --r2rml crm.r2rml.ttl
 ```
 
 Before it touches ArangoDB, r2g checks that the run and the file agree, both ways: each mapped
@@ -880,16 +1110,51 @@ row that changes between the two and changes back before the next cycle, or is i
 deleted, shows no net change in the stream, so the copy keeps what the read saw until that row
 changes again.
 
+**Without a stream (`--changes`).** A role that may not create streams can still read an object, given
+`SELECT` on it and its change tracking on. Name each such object; the others keep their streams:
+
+```bash
+r2g cdc-start --source crm schema.json mapping.yaml --database crm --changes ACCOUNT --changes CASES
+```
+
+r2g never switches to this by itself. If creating a stream fails for lack of privileges, the error
+names the option.
+
+Each cycle then reads the object's `CHANGES` from a high-water mark that r2g keeps in
+`_r2g_cdc_streams` (`changes_through`), up to the Snowflake clock read just before. The next cycle
+starts exactly there, so no change is read twice or skipped. Nothing is created or advanced in
+Snowflake, and a cycle that fails to apply keeps its mark. The first cycle only records the mark, as a
+new stream begins when it is created, so the same recipe applies: run `cdc-start --once` before the
+load. An insert-only table or view is read with `INFORMATION => APPEND_ONLY`, except a dynamic table,
+on which Snowflake refuses it.
+
+Change tracking must be on: `ALTER TABLE … SET CHANGE_TRACKING = TRUE`, run by the object's owner (for
+a view, on the view and on every table it reads). `cdc-start` refuses an object whose change tracking
+is off and names that command. Snowflake keeps changes only within the object's Time Travel
+retention, and none from before it was recreated. A mark beyond either is recovered as an unreadable
+stream is, without a stream to recreate. The object is read as of the new mark (Time Travel `AT`), so
+the case above that a stream resync does not correct cannot happen here.
+
+**Only some tables (`--include-tables`, `--exclude-tables`).** For a copy that holds only some of the
+mapped tables, give the names you gave `r2g stream`. A table left out gets no stream, is not read, and
+the records of the collections only it writes stay as they are; `--r2rml` checks the chosen tables
+only. Before it touches ArangoDB, r2g refuses a name that is not a mapped table (names match exactly),
+a filter that names or leaves no table, and a filter that leaves out a table writing into a collection
+the run also writes (always so in the LPG layout): that collection would be stamped current without the
+missing table's changes. The options work the same for Delta Lake. A PostgreSQL source refuses them,
+because reading its replication slot uses up every table's changes.
+
 ### Delta Lake CDC (change data feed)
 
 `cdc-start --source <name>` with a `delta` catalog source keeps the copy current from Delta Lake
 tables through their change data feed. The source's connection string is a root (a directory,
-`file://…`, `s3://…` or `abfss://…`; `$VAR` is read from the environment), and mapped table `T` is
+`file://…`, `s3://…` or `abfss://…`; `$VAR` is read from the environment if [`R2G_ENV_REFS`](#environment-references) lists it), and mapped table `T` is
 read from `<root>/T`. Install the `delta` extra (`pip install 'r2g-arango[delta]'`). Object-store
 credentials come from the environment variables delta-rs reads (`AWS_*` for S3, `AZURE_STORAGE_*`
 for Azure), never from the catalog.
 
-Each table's state is named by its location under the root, so the root is resolved first: a local
+Each table's state is named by its location under the root (with any `$VAR` filled in, so the name
+stored in ArangoDB holds the value), so the root is resolved first: a local
 directory, however it is written (relative, `~`, `file://`, `//` or `.` in it, or through a symbolic
 link), becomes its one real path. An object-store URL is kept as written, less a trailing `/`. Changing the root, or how a URL
 is written, starts a fresh first sync.
@@ -981,14 +1246,14 @@ Use `--offset-reset earliest` or `latest` to control where a new consumer group 
 
 r2g is a reference application (see the Status note near the top): well-tested, but not held to a production operational bar. The following constraints apply:
 
-- **Supported sources: PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, ClickHouse, and CSV directories** (Kafka is supported for streaming sync via `kafka-start` and introspection in the catalog). Schema introspection, FK inference (with value-overlap sampling on PostgreSQL, MySQL, SQL Server, and CSV), dump export (`r2g source dump`), and streaming into ArangoDB (`r2g stream --source …`) work across these backends through a common `SourceConnector` / `SourceSession` abstraction. MySQL is gated on the optional `r2g-arango[mysql]` extra (pure-Python `pymysql`, also covers MariaDB); SQL Server on `r2g-arango[sqlserver]` (pure-Python `pymssql`); Snowflake on `r2g-arango[snowflake]`; ClickHouse on `r2g-arango[clickhouse]` (pure-Python `clickhouse-connect`). PostgreSQL, MySQL, and SQL Server are verified end-to-end against live servers in the integration suite; Snowflake password/key-pair snapshot, reviewed-key overlay, mapping, dump, and streaming paths are field-validated against the live Customer 360 demo. No SQLite or Oracle support yet.
-- **External data catalog discovery (Phase 8a):** connect to an [OpenMetadata](https://open-metadata.org) catalog (`r2g-arango[openmetadata]`) to browse its database/schema/Kafka assets and import a selection as an r2g source — see `r2g catalog`. Distinct from r2g's internal catalog; read-only; credentials stay with the user (the catalog supplies host/db, not secrets). AWS Glue and Atlan are planned next (see [docs/PRD.md](docs/PRD.md) Phase 8).
-- **Ontology derivation (Phase 10):** an *optional* way to **propose** a richer target graph from the introspected schema — the engine proposes, the deterministic pipeline disposes. Two engines: an **LLM engine** (`r2g-arango[llm]`; OpenAI, Anthropic/Claude, or any OpenAI-compatible/local endpoint like Ollama, vLLM, LM Studio), and a **deterministic engine** (`r2g-arango[ontology]`) that runs the shared [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer) — the introspection core originally extracted from r2g — to derive a conceptual model (semantic collection names, join-table detection, foreign-key relationships, confidence/provenance) **offline, from structure alone** (no rows, no network); add `--refine` to LLM-improve it. The LLM path is metadata-only (no row data; Phase-9 Restricted/PII columns redacted to name-only and never sampled), prompt-injection-hardened; opt-in `--sample`/`--ground` add non-sensitive example values and Phase-11 denormalization findings. Both engines' proposals are validated/repaired against the real schema so a proposal can never load a hallucinated table or column, flowing through the **same** `validate_config` → mapper-review → loader path as Auto-Map (still the default); nothing is applied without explicit confirmation. Use it from the CLI (`r2g ontology suggest --engine {llm,rsa}`) or the **Mapping Studio**: a "Suggest model (AI)" action (Actions menu / canvas right-click / `m`) opens a floating review panel — pick the engine, accept or reject each suggestion per item, then apply the selection as an editable draft to review and Save.
+- **Supported sources: PostgreSQL, MySQL / MariaDB, SQL Server, Snowflake, ClickHouse, and CSV directories** (Kafka is supported for streaming sync via `kafka-start` and introspection in the catalog). Schema introspection, FK inference (with value-overlap sampling on PostgreSQL, MySQL, SQL Server, and CSV), dump export (`r2g source dump`), and streaming into ArangoDB (`r2g stream --source …`) work across these backends through a common `SourceConnector` / `SourceSession` abstraction. MySQL is gated on the optional `r2g-arango[mysql]` extra (pure-Python `pymysql`, also covers MariaDB); SQL Server on `r2g-arango[sqlserver]` (pure-Python `pymssql`); Snowflake on `r2g-arango[snowflake]`; ClickHouse on `r2g-arango[clickhouse]` (pure-Python `clickhouse-connect`). PostgreSQL, MySQL, and SQL Server are verified end-to-end against live servers in the integration suite; ClickHouse is checked there with generated schemas and data; Snowflake password/key-pair snapshot, reviewed-key overlay, mapping, dump, and streaming paths are field-validated against the live Customer 360 demo. Delta Lake tables are read by `cdc-start` only. No SQLite or Oracle support yet.
+- **External data catalog discovery (Phase 8a):** connect to an [OpenMetadata](https://open-metadata.org) catalog (`r2g-arango[openmetadata]`) to browse its database/schema/Kafka assets and import a selection as an r2g source — see `r2g catalog`. Distinct from r2g's internal catalog; read-only; credentials stay with the user (the catalog supplies host/db, not secrets). AWS Glue and Atlan are planned next (see [docs/PRD.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) Phase 8).
+- **Ontology derivation (Phase 10):** an *optional* way to **propose** a richer target graph from the introspected schema — the engine proposes, the deterministic pipeline disposes. Two engines: an **LLM engine** (`r2g-arango[llm]`; OpenAI, Anthropic/Claude, or any OpenAI-compatible/local endpoint like Ollama, vLLM, LM Studio), and a **deterministic engine** (`r2g-arango[ontology]`) that runs the shared [`relational-schema-analyzer`](https://github.com/ArthurKeen/relational-schema-analyzer) — the introspection core originally extracted from r2g — to derive a conceptual model (semantic collection names, join-table detection, foreign-key relationships, confidence/provenance) **offline, from structure alone** (no rows, no network); add `--refine` to LLM-improve it. The LLM path is metadata-only (no row data; Phase-9 Restricted/PII columns redacted to name-only, `confidential` and above never sampled), prompt-injection-hardened; opt-in `--sample`/`--ground` add non-sensitive example values and Phase-11 denormalization findings. Both engines' proposals are validated/repaired against the real schema so a proposal can never load a hallucinated table or column, flowing through the **same** `validate_config` → mapper-review → loader path as Auto-Map (still the default); nothing is applied without explicit confirmation. Use it from the CLI (`r2g ontology suggest --engine {llm,rsa}`) or the **Mapping Studio**: a "Suggest model (AI)" action (Actions menu / canvas right-click / `m`) opens a floating review panel — pick the engine, accept or reject each suggestion per item, then apply the selection as an editable draft to review and Save.
 - **Data validation is opt-in** -- orphaned foreign key references (FK values pointing to non-existent PKs) will produce edges to vertices that don't exist in ArangoDB. Use `validate-data` before import to catch these, but it is not enforced automatically.
 - **Incremental + change capture** -- `stream --since` filters rows by a timestamp column for basic incremental loads; full change capture is available via the CDC (`cdc-start`) and Kafka (`kafka-start`) pipelines with configurable conflict resolution, and `mapping-diff` / `selective-reload` reconcile mapping changes against an already-loaded target.
 - **Self-referential FKs** -- these work but produce edges within the same collection (e.g., `orders.referrer_id -> customers.id` creates `orders_to_customers_referrer_id`). This is correct but may be unexpected.
-- **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport` installed separately.
-- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
+- **ArangoDB write path** -- the `stream` command connects directly to ArangoDB via python-arango, but the file-based paths (`generate-csv-import`, `generate-import`) still require `arangoimport`, or `arangox` with `--loader arangox`, installed separately.
+- **Credential handling** -- catalog secrets (source connection strings, target passwords) are encrypted at rest with Fernet using a key from `R2G_SECRET_KEY` or `secret.key` in the catalog directory, `~/.r2g` unless `R2G_CATALOG_DIR` says otherwise (managed via `r2g secrets init|status|migrate`); API responses redact them. Credentials written into an ArangoDB endpoint (`http://user:pass@host`), a source's parameters (a schema-registry URL, say) or an external catalog's endpoint and parameters are not encrypted there. Generated import scripts still reference connection defaults via environment variables, and there is no integrated remote secrets manager (e.g. Vault).
 
 ## Testing
 
@@ -996,7 +1261,11 @@ r2g is a reference application (see the Status note near the top): well-tested, 
 pytest tests/ -v
 ```
 
-Over 1,000 tests (6 integration tests skipped without Docker) covering CLI commands (via typer.testing.CliRunner, including CDC and Kafka commands), types (including composite FK serialization), schema diff, config migration, data validation (referential integrity with orphan detection), topological sort (dependency ordering, circular FK detection), config validation (including self-referential FKs, duplicate edge naming, PK-less table warnings, and reserved-attribute checks), dump reader, node/edge transformers, import generators (JSONL and CSV-direct), visualizer, ArangoDB writer (retry logic, error surfacing, single-document CDC ops), the full CDC stack (models, output-plugin parsers, delta transformer, handler, conflict resolution, replication listener), Kafka parsers and consumer, the streaming pipeline (sequential, parallel, filtering, skip-existing, topological/since handling), the expression evaluator (`expressions.py`), the MySQL, SQL Server, Snowflake, ClickHouse, and CSV connectors, the CSI v1 and R2RML federation emitters, FK inference (name heuristics + PostgreSQL/MySQL/SQL Server/CSV value-overlap samplers), naming conventions, mapping diff + selective reload, temporal graph mode (applier, models, queries), credential encryption (`security.py`), the Mapping Studio API (`ui/server.py`) and MCP server, plus end-to-end integration tests against live PostgreSQL / MySQL / SQL Server + ArangoDB.
+The unit suite covers every module and needs no services. Integration tests run against live
+databases, and each skips when its service is unreachable: `docker compose up -d --wait` starts
+PostgreSQL, MySQL, SQL Server, ClickHouse and ArangoDB. The Snowflake and OpenMetadata tests need
+an account or a server of your own. See
+[CONTRIBUTING.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/CONTRIBUTING.md#running-tests).
 
 To run unit tests only (no Docker required):
 
@@ -1004,64 +1273,120 @@ To run unit tests only (no Docker required):
 pytest tests/ -m "not integration"
 ```
 
-To run all tests including integration (requires Docker PG + ArangoDB):
-
-```bash
-pytest tests/ -v
-```
-
 ## Roadmap
 
-Phases 1 through 4 are implemented. See [`docs/PRD.md`](docs/PRD.md) for the full phased roadmap:
+[`docs/PRD.md`](https://github.com/arango-solutions-org/r2g-arango/blob/main/docs/PRD.md) holds the
+requirements and the status of each one. In short:
 
-- **Phase 1** -- Table dump file processing (MVP): schema ingestion, JSONL transforms, CSV-direct import, visualizer -- **complete**
-- **Phase 2** -- Direct PostgreSQL streaming (server-side cursors, HTTP API bulk import, REPEATABLE READ snapshots) -- **complete**
-- **Phase 3** -- CDC integration: event models, delta transformer, handler, replication listener, output plugin parsers (`test_decoding`/`wal2json`), continuous polling loop, conflict resolution (`source_wins`/`last_write_wins`/`log_and_skip`/`fail`), CLI commands -- **complete**
-- **Phase 4** -- Kafka integration: Debezium parser, flat JSON parser, confluent-kafka consumer, kafka-start CLI command -- **complete**
-- **Phase 5** -- Temporal graph mode: immutable-proxy time travel pattern (ProxyIn/Entity/ProxyOut), soft deletes with `created`/`expired` versioning, TTL aging, MDI-prefixed temporal indexes, point-in-time query templates, SmartGraph compatibility -- **implemented** (`r2g.temporal`, `--temporal`/`--ttl-seconds`/`--smart-field` on `cdc-start`/`kafka-start`; live-warehouse field validation pending)
-- **Phase 5f** -- Naming conventions (PascalCase collections / camelCase properties + edges / snake_case) and rename change-management for already-loaded targets: `r2g.naming`, identity-based diff in `mapping-diff`, in-place `selective-reload`, `migration-plan` / `migrate` API endpoints, reserved-attribute protection -- **implemented**
-- **Phase 6** -- Snowflake integration -- **done**. Includes password/key-pair authentication, schema introspection, reviewed RSA key overlays with provenance/fingerprints, type mapping, source-agnostic CSV dumps and direct streaming, and the bundled Customer 360 rehearsal. Deterministic FK inference is available, but Snowflake value-overlap sampling remains name-only. `r2g stream --source <name>` and `r2g source dump <name>` dispatch through the registered source connector; legacy PostgreSQL-only flags remain available for compatibility.
-- **Phase 12** -- Federation: forward **CSI v1** and **R2RML** emitters (`export-csi` / `export-r2rml`) so r2g mappings drive the Contextual Data Fabric federated-query engine; **ClickHouse** source connector (federation mapping + ETL); **P6.7** cross-source shared keys emitted as `conceptualModel.joinKeys` -- **shipped (producer side)**; the fabric-side E1 routing consumer is tracked separately
-- **Phase 7+** -- Additional sources, LLM-driven ontology derivation, ArangoRDF, bi-directional sync -- **exploratory**
+| Phase | What it covers | Status |
+|---|---|---|
+| 1 | File loads: schema ingestion, JSONL and CSV-direct scripts, visualizer | implemented |
+| 2 | Direct streaming into ArangoDB | implemented |
+| 3, 4 | Change capture from PostgreSQL, and from Kafka | implemented |
+| 5 | Temporal graphs: versioned documents and edges, on `cdc-start` and `kafka-start` | implemented |
+| 5b, 5c, 5e, 5g | Mapping Studio and computed fields | implemented |
+| 5d | Catalog kept in ArangoDB instead of a local file | planned |
+| 5f | Naming conventions, and renames on a loaded graph | implemented |
+| 6 | Snowflake, more sources, key suggestions, curated ontologies, Snowflake and Delta Lake change capture, load packages | implemented |
+| 8 | External data catalogs | OpenMetadata implemented; AWS Glue and Atlan planned |
+| 9 | Classification and entitlement reports, load gate, masking | implemented |
+| 10 | Ontology suggestions, from a model or from RSA | implemented |
+| 11 | Denormalization analysis | implemented, advice only |
+| 12 | Federation: CSI and R2RML exports, shared keys | implemented on r2g's side |
+| 13 | LPG layout: one node and one edge collection | implemented; one item open (P13.12) |
+| 14 | Running the Studio under a control plane | implemented; one item planned (P14.17) |
+
+Further sources, ArangoRDF and syncing back to the source are being explored.
 
 ## Contributing
 
 Contributions are welcome. Before opening a pull request please read
-[CONTRIBUTING.md](CONTRIBUTING.md) and the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+[CONTRIBUTING.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/CONTRIBUTING.md) and the
+[Code of Conduct](https://github.com/arango-solutions-org/r2g-arango/blob/main/CODE_OF_CONDUCT.md).
 
 Bug reports and feature requests go to the
-[issue tracker](https://github.com/ArthurKeen/r2g-arango/issues). Use the
+[issue tracker](https://github.com/arango-solutions-org/r2g-arango/issues). Use the
 provided templates so reports include the context needed to reproduce.
 
 ## Security
 
 Please do **not** report security vulnerabilities through public issues.
-See [SECURITY.md](SECURITY.md) for the responsible disclosure process.
+See [SECURITY.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/SECURITY.md) for the responsible disclosure process.
 
 ### Hardening the Studio UI and MCP server
 
 The Studio UI and MCP servers are built for frictionless local use: bound to
 loopback they need no token. When exposing either on a shared host, set these
-environment variables (see [.env.example](.env.example)):
+environment variables (see [.env.example](https://github.com/arango-solutions-org/r2g-arango/blob/main/.env.example)):
 
 | Variable | Effect |
 |---|---|
-| `R2G_ALLOWED_HOSTS` | Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
+| `R2G_ALLOWED_HOSTS` | Studio only. Extra host names (comma-separated) an open Studio — loopback bind, no token — answers to, beyond `localhost`, `127.0.0.1` and `[::1]`. Requests addressed to any other name are refused, which stops a web page reaching the Studio by DNS rebinding. |
 | `R2G_API_TOKEN` | Require `Authorization: Bearer <token>` on the UI API and the MCP SSE transport. A token is auto-generated and printed when binding to a non-loopback address. |
 | `R2G_CORS_ORIGINS` | Comma-separated allow-list of CORS origins for the UI (default: same-origin only). |
 | `R2G_CATALOG_DIR` | Directory holding the catalog (`catalog.json`), its `secret.key` and the dead-letter queue (default: `~/.r2g`). |
+| `R2G_ENV_REFS` | Variables a stored connection string or catalog token may name as `$VAR`, comma-separated (`PG_CONN,DB_PASSWORD`). Also `PGPASSWORD`, if libpq is to use it. Default: none. See [environment references](#environment-references). |
 | `R2G_CSV_BASE_DIR` | Confine CSV sources to a trusted directory tree; paths outside it (including via symlinks/`..`) are rejected. |
 | `R2G_SECRET_KEY` | Fernet key for encrypting catalog credentials at rest (else `secret.key` in the catalog directory). |
 
+Variables other features read:
+
+| Variable | Effect |
+|---|---|
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | The provider's key for `ontology suggest`, when `--api-key` is not given. |
+| `OPENAI_BASE_URL` | Endpoint for an OpenAI-compatible provider, when `--base-url` is not given. |
+| `R2G_EXPORT_MAX_BYTES` | Largest export the Studio's exported-mapping view reads (default: 10 MiB). |
+| `R2G_BUNDLE_SOURCE` | Snowflake connection string `bundle extract` reads from. |
+| `CONTROL_PLANE_URL` | Runs the Studio under that control plane, which then decides who may do what. |
+| `R2G_TENANT` | The tenant this Studio serves; required with `CONTROL_PLANE_URL`. |
+| `CONTROL_PLANE_HOME` | Where the Studio's link back to the control plane goes (default: `/`). |
+
+#### Environment references
+
+A source's connection string (or CSV path) and a catalog's token can name an environment
+variable instead of holding the secret: `$PG_CONN`, or `postgresql://$DB_USER:$DB_PASSWORD@host/db`.
+r2g reads only the variables you list where it runs:
+
+```bash
+export R2G_ENV_REFS='PG_CONN,DB_USER,DB_PASSWORD'
+```
+
+`PREFIX_*` lists every name with that prefix. A variable that is set but not listed is refused, and
+the error names it. `R2G_SECRET_KEY` and `R2G_API_TOKEN` are never read this way. List only what
+your sources use: anyone who can add a source or catalog can have r2g send a listed value to a host
+they choose, so prefer exact names to a prefix. The values are masked in connection errors.
+
+A `$` that is part of a password is written `%24` in a URL; left as `$`, it is read as a reference
+when a variable of that name is set. ClickHouse's driver does not decode `%24`: there, choose a
+password without a `$`, or put it in a listed variable.
+
+`PGPASSWORD` follows the same rule. libpq sends it to whatever host a PostgreSQL connection string
+without a password names, so r2g withholds it unless `R2G_ENV_REFS` lists `PGPASSWORD`; an error
+says so. The password file (`~/.pgpass`, `PGPASSFILE`) still works, by the host r2g connects to. A string
+without a password that sets `hostaddr` or `passfile` is refused, since either could send an entry to
+another server. If its login needs no password (a client certificate, say), add any text as one:
+`password=unused`. Name the host in every entry: one for any host (`*`) goes to whatever host a source
+names. While `PGPASSWORD` is withheld, so is a password in a `pg_service.conf` service.
+
+A PostgreSQL string without a password that names both a service (`service=prod`) and a server
+(`host`, `hostaddr` or `port`) is refused, since the service's password would go to that server.
+A service set with `PGSERVICE` gives no password to a string that names its own server.
+libpq also reads settings such as `PGUSER`, `PGDATABASE`, `PGOPTIONS` and `PGAPPNAME`, whatever
+`R2G_ENV_REFS` says, and sends them to the server: keep secrets out of them.
+
+The Studio uses `ARANGO_PASSWORD` for a project with no registered target only when the project's
+endpoint is `ARANGO_ENDPOINT` (default `http://127.0.0.1:8529`), written the same way. For any other
+endpoint, add a target with its own password.
+
 The MCP `stdio` transport (Cursor / Claude Desktop) is local-only and needs no
-token; only the network-exposed SSE transport is gated.
+token. Over SSE, a server without a token answers only requests addressed to `localhost`, `127.0.0.1`
+or `[::1]`; one with a token answers to any name, and every request must carry the token.
 
 ## License
 
-`r2g` is licensed under the [Apache License, Version 2.0](LICENSE).
-Third-party dependency notices are in [NOTICE](NOTICE).
+`r2g` is licensed under the [Apache License, Version 2.0](https://github.com/arango-solutions-org/r2g-arango/blob/main/LICENSE).
+Third-party dependency notices are in [NOTICE](https://github.com/arango-solutions-org/r2g-arango/blob/main/NOTICE).
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes.
+See [CHANGELOG.md](https://github.com/arango-solutions-org/r2g-arango/blob/main/CHANGELOG.md) for release notes.

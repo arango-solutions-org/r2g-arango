@@ -2,9 +2,8 @@
 
 Collects a few example values per column from a live source to help the model
 disambiguate cryptic columns (enum-like discriminators, code tables, …). The
-guardrail is non-negotiable: **columns at or above the redaction threshold are
-never sampled** — sampling can only ever touch columns the digest already shows
-in full, so it cannot leak Restricted/PII values.
+guardrail is non-negotiable: **columns classified ``confidential`` or above are
+never sampled**, because the values go to the model's provider.
 
 The sampler is any object exposing ``sample_values(table, column, limit) -> list``
 (the value-sampler classes in :mod:`r2g.fk_inference`). Every probe is
@@ -16,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Optional, Protocol, runtime_checkable
 
 from r2g.classification import exceeds_threshold, tier_of
-from r2g.llm.prompt import DEFAULT_REDACTION_THRESHOLD, DEFAULT_SAMPLES_PER_COLUMN
+from r2g.llm.prompt import DEFAULT_SAMPLES_PER_COLUMN, DEFAULT_SAMPLING_THRESHOLD
 from r2g.types import Schema
 
 
@@ -32,11 +31,11 @@ def collect_samples(
     sampler: ValueSampleSource,
     schema: Schema,
     *,
-    redaction_threshold: str = DEFAULT_REDACTION_THRESHOLD,
+    redaction_threshold: str = DEFAULT_SAMPLING_THRESHOLD,
     per_column: int = DEFAULT_SAMPLES_PER_COLUMN,
     max_columns: int = 200,
 ) -> dict[str, dict[str, list]]:
-    """Return a ``table → column → values`` sample map for non-redacted columns.
+    """Return a ``table → column → values`` sample map for the columns that may be read.
 
     Columns whose classification is at/above ``redaction_threshold`` are skipped
     entirely (never sampled). ``max_columns`` bounds the total number of columns
@@ -73,6 +72,7 @@ def build_sampler_for_source(
     raising) if the source type is unsupported or the optional driver is missing,
     so callers can degrade to a metadata-only prompt.
     """
+    from r2g.env_refs import EnvRefError
     from r2g.fk_inference import create_value_sampler
 
     try:
@@ -83,5 +83,7 @@ def build_sampler_for_source(
             source_params=getattr(source, "source_params", None) or {},
             limit=limit,
         )
+    except EnvRefError:  # the operator has to list the variable
+        raise
     except Exception:  # noqa: BLE001 - missing driver / bad DSN → metadata-only
         return None

@@ -82,6 +82,7 @@ def test_bare_command_views_say_what_the_bundle_adds():
     note = source[note_start:source.index("].join", note_start)]
     assert "export ARANGO_PASSWORD first" in note
     assert "exits 0 even when it drops rows" in note
+    assert "ERROR" in note
     assert "warnings/errors:" in note
     for expression in (
         "BARE_COMMAND_NOTE + result.focused_command.command",

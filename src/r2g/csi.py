@@ -37,7 +37,9 @@ from .csi_identities import (
     publish_identities,
     refuse_collapsed_mappings,
 )
+from .expressions import expression_columns
 from .types import (
+    DEFAULT_SQL_SCHEMA,
     CollectionMapping,
     MappingConfig,
     Schema,
@@ -677,16 +679,15 @@ def _relational_mapping(
     the conceptual name after curated labels and collision resolution, each value
     naming the stored ``field``. A column's ``property`` is found by following the
     mapping's own load rules (column → stored field → final key), never by
-    comparing names, and is set only when the column feeds exactly one stored
-    field and that field is fed by that column alone. A value two columns feed, a
-    column read into two fields, and an expression whose columns cannot be read
-    from its text all carry no ``property``: the CSI says what is known.
+    comparing names. ASA #81 lets at most one column name a property, so a field
+    two columns feed (a concat, say) is named by none of them; a column names the
+    one field it alone feeds, even when it is also read into such a multi-source
+    value, and names nothing when it alone feeds two fields. An expression whose
+    columns cannot be read from its text feeds no column: the CSI says what is known.
 
     Columns listed: those the mapping keeps (include/exclude), plus any column an
     expression reads, in the table's own order.
     """
-    from r2g.project_exports import _expression_columns  # local import: avoid cycle
-
     include = set(cm.include_fields) if cm.include_fields is not None else None
     exclude = set(cm.exclude_fields)
     present = {col.name for col in table.columns}
@@ -697,22 +698,21 @@ def _relational_mapping(
     # Stored field → the columns that write it. An expression replaces whatever a
     # column of the same name would have written, so its target is fed by the
     # expression's columns only; one whose text names no column (KSQL, Python
-    # with no ``sources``) leaves its target unattributable.
+    # with no ``sources``) is fed by none.
     fed_by: Dict[str, set] = {}
-    unattributable: set = set()
     for name in kept:
         fed_by.setdefault(cm.field_mappings.get(name, name), set()).add(name)
     read_by_expression: set = set()
     for fe in cm.field_expressions:
-        columns = [c for c in _expression_columns(fe) if c in present]
+        columns = [c for c in expression_columns(fe) if c in present]
         read_by_expression.update(columns)
         fed_by[fe.target] = set(columns)
-        if not columns:
-            unattributable.add(fe.target)
-    feeds: Dict[str, set] = {}
+    # Column → the fields it alone feeds; a field several columns feed is left out.
+    sole: Dict[str, set] = {}
     for field, writers in fed_by.items():
-        for column in writers:
-            feeds.setdefault(column, set()).add(field)
+        if len(writers) == 1:
+            (column,) = writers
+            sole.setdefault(column, set()).add(field)
 
     key_of_field = {spec["field"]: key for key, spec in physical_properties.items()}
     columns_out: List[Dict[str, Any]] = []
@@ -724,17 +724,18 @@ def _relational_mapping(
             "sqlType": col.data_type,
             "nullable": col.is_nullable,
         }
-        fields = feeds.get(col.name, set())
+        fields = sole.get(col.name, set())
         if len(fields) == 1:
             (field,) = fields
-            if field not in unattributable and fed_by.get(field) == {col.name}:
-                key = key_of_field.get(field)
-                if key is not None:
-                    entry["property"] = key
+            key = key_of_field.get(field)
+            if key is not None:
+                entry["property"] = key
         columns_out.append(entry)
 
     relation: Dict[str, Any] = {"kind": "view" if table.is_view else "table", "name": table.name}
-    if table.schema_name:
+    # Recorded as a snapshot records it (``Table``'s serializer, ``qualified_name``):
+    # only outside the default schema, so a live capture and its reload export alike.
+    if table.schema_name not in (None, DEFAULT_SQL_SCHEMA):
         relation["schema"] = table.schema_name
     return {"relation": relation, "columns": columns_out}
 
@@ -1138,16 +1139,14 @@ def mapping_to_csi(
     # --- Relational source of each entity (ASA #81). ---
     # Added only now, after curated labels and collision resolution, so each
     # column's ``property`` is the final key in ``properties`` — the one
-    # ``propertyIds`` is minted from. A spec a collapsed mapping overwrote is no
-    # longer in the document, so its source is left out rather than attached to
-    # the mapping that replaced it. Without a schema nothing is known of the
+    # ``propertyIds`` is minted from. Each spec gets its own mapping's source, so a
+    # spec a collapsed mapping overwrote, no longer in the document, lends nothing
+    # to the one that replaced it. Without a schema nothing is known of the
     # source's columns, and the mapping stays as it was.
-    surviving = {id(spec) for spec in physical_entities.values()}
     for cm, source_table, entity_physical in relational_sources:
-        if id(entity_physical) in surviving:
-            entity_physical.update(
-                _relational_mapping(cm, source_table, entity_physical["properties"])
-            )
+        entity_physical.update(
+            _relational_mapping(cm, source_table, entity_physical["properties"])
+        )
 
     # --- Conceptual + physical relationships: one per edge definition. ---
     # EdgeDefinition.from_collection / to_collection reference *source-table*

@@ -26,9 +26,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from r2g.connectors.base import quote_backtick
+from r2g.connectors.base import check_null_marker, csv_fields, quote_backtick
 from r2g.log import get_logger
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, masked_errors, secrets_in
 from r2g.types import Column, Schema, Table
 
 logger = get_logger(__name__)
@@ -60,7 +60,7 @@ def _get_client(connection_string: str) -> Any:
         return clickhouse_connect.get_client(dsn=connection_string)
     except Exception as err:
         raise connection_error(
-            "Failed to connect to ClickHouse", err, secrets_in(connection_string)
+            "Failed to connect to ClickHouse", err, secrets_in(connection_string, source_type="clickhouse")
         ) from None
 
 
@@ -94,6 +94,10 @@ class ClickHouseConnector:
         )
 
     def get_schema(self) -> Schema:
+        with masked_errors(self.connection_string):  # an HTTP error repeats the URL
+            return self._read_schema()
+
+    def _read_schema(self) -> Schema:
         client = self._client_or_build()
         logger.info("clickhouse_introspect", database=self._database)
         schema = Schema()
@@ -176,7 +180,8 @@ class ClickHouseSession:
         if since_column and since_value is not None:
             sql += f" WHERE {quote_backtick(since_column)} >= {{since:String}}"
             params["since"] = since_value
-        rows = self._client_or_build().query(sql, parameters=params).result_rows
+        with masked_errors(self.connection_string):
+            rows = self._client_or_build().query(sql, parameters=params).result_rows
         return int(rows[0][0]) if rows else 0
 
     def stream_rows(
@@ -188,6 +193,12 @@ class ClickHouseSession:
         since_value: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream rows in server-side blocks (never materialises the table)."""
+        with masked_errors(self.connection_string):
+            yield from self._stream(table, since_column, since_value)
+
+    def _stream(
+        self, table: str, since_column: str | None, since_value: str | None
+    ) -> Iterator[dict[str, Any]]:
         qualified = self._qualified(table)
         client = self._client_or_build()
         # Name the stored columns: SELECT * leaves out MATERIALIZED and ALIAS columns (unless
@@ -205,9 +216,12 @@ class ClickHouseSession:
                 for row in block:
                     yield dict(zip(columns, row))
 
-    def dump_table_to_csv(self, table: str, out_path: Path, *, header: bool = True) -> int:
+    def dump_table_to_csv(
+        self, table: str, out_path: Path, *, header: bool = True, null_value: str | None = None
+    ) -> int:
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        null = "" if null_value is None else check_null_marker(null_value)
         columns: list[str] = []
         total = 0
         with out_path.open("w", encoding="utf-8", newline="") as f:
@@ -217,6 +231,6 @@ class ClickHouseSession:
                     columns = list(row.keys())
                     if header:
                         writer.writerow(columns)
-                writer.writerow(["" if row[c] is None else row[c] for c in columns])
+                writer.writerow(csv_fields((row[c] for c in columns), null, out_path))
                 total += 1
         return total

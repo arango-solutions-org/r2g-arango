@@ -71,7 +71,31 @@
           "createdAt": {
             "field": "created_at"
           }
-        }
+        },
+        "relation": {
+          "kind": "table",
+          "name": "users"
+        },
+        "columns": [
+          {
+            "name": "id",
+            "sqlType": "integer",
+            "nullable": false,
+            "property": "userUserId"
+          },
+          {
+            "name": "email",
+            "sqlType": "text",
+            "nullable": true,
+            "property": "emailAddress"
+          },
+          {
+            "name": "created_at",
+            "sqlType": "timestamp",
+            "nullable": true,
+            "property": "createdAt"
+          }
+        ]
       },
       "Order": {
         "style": "COLLECTION",
@@ -86,7 +110,31 @@
           "total": {
             "field": "total"
           }
-        }
+        },
+        "relation": {
+          "kind": "table",
+          "name": "orders"
+        },
+        "columns": [
+          {
+            "name": "id",
+            "sqlType": "integer",
+            "nullable": false,
+            "property": "id"
+          },
+          {
+            "name": "user_id",
+            "sqlType": "integer",
+            "nullable": false,
+            "property": "orderUserId"
+          },
+          {
+            "name": "total",
+            "sqlType": "numeric(10,2)",
+            "nullable": true,
+            "property": "total"
+          }
+        ]
       }
     },
     "relationships": {

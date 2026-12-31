@@ -143,8 +143,8 @@ class TestChangeCapture:
 @pytest.mark.parametrize("order", ORDERS, ids=["accounts-first", "profiles-first"])
 class TestResync:
     def test_the_current_rows_are_written_to_both(self, order):
-        rows_read, written = apply_rows_as_inserts(_handler(_config(order)), "users", "public", [ROW])
-        assert (rows_read, written) == (1, {"accounts": {"1"}, "profiles": {"1"}})
+        read = apply_rows_as_inserts(_handler(_config(order)), "users", "public", [ROW])
+        assert (read.rows_read, read.written) == (1, {"accounts": {"1"}, "profiles": {"1"}})
 
     def test_a_gone_row_is_swept_from_both(self, order):
         handler = _handler(_config(order), {"accounts": {"1", "9"}, "profiles": {"1", "9"}})

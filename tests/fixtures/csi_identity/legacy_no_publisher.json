@@ -64,7 +64,31 @@
           "eMailAddr": {
             "field": "e mail/addr"
           }
-        }
+        },
+        "relation": {
+          "kind": "table",
+          "name": "users"
+        },
+        "columns": [
+          {
+            "name": "id",
+            "sqlType": "integer",
+            "nullable": false,
+            "property": "id"
+          },
+          {
+            "name": "full_name",
+            "sqlType": "text",
+            "nullable": false,
+            "property": "name"
+          },
+          {
+            "name": "e mail/addr",
+            "sqlType": "text",
+            "nullable": false,
+            "property": "eMailAddr"
+          }
+        ]
       },
       "Order": {
         "style": "COLLECTION",
@@ -76,12 +100,35 @@
           "userId": {
             "field": "user_id"
           }
-        }
+        },
+        "relation": {
+          "kind": "table",
+          "name": "orders"
+        },
+        "columns": [
+          {
+            "name": "id",
+            "sqlType": "integer",
+            "nullable": false,
+            "property": "id"
+          },
+          {
+            "name": "user_id",
+            "sqlType": "integer",
+            "nullable": false,
+            "property": "userId"
+          }
+        ]
       },
       "Tag": {
         "style": "COLLECTION",
         "collectionName": "Tag",
-        "properties": {}
+        "properties": {},
+        "relation": {
+          "kind": "table",
+          "name": "tags"
+        },
+        "columns": []
       }
     },
     "relationships": {

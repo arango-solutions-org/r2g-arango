@@ -8,7 +8,7 @@ CDCHandler.
 Two output plugins are supported:
 
 - ``test_decoding`` -- built-in to PostgreSQL, no extensions required.
-- ``wal2json`` -- requires the wal2json extension to be installed.
+- ``wal2json`` -- requires the wal2json extension, 2.0 or later, to be installed.
 
 The listener runs a polling loop that sleeps when no changes are
 available and processes changes in transaction-grouped batches when
@@ -26,7 +26,8 @@ from psycopg.rows import tuple_row
 
 from r2g.cdc.handler import CDCHandler
 from r2g.cdc.models import ChangeEvent
-from r2g.cdc.parsers import TestDecodingParser, Wal2JsonParser
+from r2g.cdc.parsers import TestDecodingParser, Wal2JsonParser, settle_unsent
+from r2g.connectors.postgres import pg_connect
 from r2g.log import get_logger
 from r2g.security import connection_error, secrets_in
 
@@ -42,10 +43,10 @@ def tables_without_full_replica_identity(conn_string: str, tables: list[Any]) ->
     ``key_fields``, r2g-arango#157) cannot be found to delete."""
     out: list[str] = []
     try:
-        conn = psycopg.connect(conn_string, autocommit=True, row_factory=tuple_row)
+        conn = pg_connect(conn_string, autocommit=True, row_factory=tuple_row)
     except Exception as err:
         raise connection_error(
-            "Failed to connect to PostgreSQL", err, secrets_in(conn_string)) from None
+            "Failed to connect to PostgreSQL", err, secrets_in(conn_string, source_type="postgresql")) from None
     with conn:
         for table in tables:
             name = ".".join('"' + part.replace('"', '""') + '"'
@@ -101,14 +102,14 @@ class PGReplicationListener:
     def _connect(self) -> psycopg.Connection:
         if self._conn is None or self._conn.closed:
             try:
-                self._conn = psycopg.connect(
+                self._conn = pg_connect(
                     self.pg_conn_string,
                     autocommit=True,
                     row_factory=tuple_row,
                 )
             except Exception as err:
                 raise connection_error(
-                    "Failed to connect to PostgreSQL", err, secrets_in(self.pg_conn_string)
+                    "Failed to connect to PostgreSQL", err, secrets_in(self.pg_conn_string, source_type="postgresql")
                 ) from None
         return self._conn
 
@@ -205,12 +206,13 @@ class PGReplicationListener:
         """Consume pending changes and return parsed ChangeEvents."""
         conn = self._connect()
         events: list[ChangeEvent] = []
+        options = Wal2JsonParser.OPTIONS if self.plugin == "wal2json" else ()
 
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT lsn, xid, data "
-                "FROM pg_logical_slot_get_changes(%s, NULL, %s)",
-                (self.slot_name, self.batch_size),
+                f"FROM pg_logical_slot_get_changes(%s, NULL, %s{', %s' * len(options)})",
+                (self.slot_name, self.batch_size, *options),
             )
             rows = cur.fetchall()
 
@@ -222,7 +224,13 @@ class PGReplicationListener:
                 if evt is not None:
                     events.append(evt)
             else:
-                events.extend(self._wj_parser.parse_message(data, lsn=lsn_str))
+                for evt in self._wj_parser.parse_message(data, lsn=lsn_str):
+                    # wal2json says nothing of a large value it did not send: the column
+                    # is only missing, which takes the table's columns to notice.
+                    table = self.handler.transformer.schema.tables.get(evt.table_name)
+                    if table is not None:
+                        settle_unsent(evt, [c.name for c in table.columns])
+                    events.append(evt)
 
         return events
 
@@ -259,12 +267,7 @@ class PGReplicationListener:
                 try:
                     events = self.poll_once()
                     if events:
-                        groups = self.handler.group_by_transaction(events)
-                        for group in groups:
-                            if len(group) == 1:
-                                self.handler.handle_event(group[0])
-                            else:
-                                self.handler.handle_transaction(group)
+                        self.handler.handle_batch(events)
                         logger.info(
                             "cdc_poll_batch",
                             events=len(events),

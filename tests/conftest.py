@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,12 @@ def _testclient_host(monkeypatch):
     """FastAPI's TestClient addresses every request to ``testserver``; an open,
     loopback-bound Studio answers only local names unless told otherwise."""
     monkeypatch.setenv("R2G_ALLOWED_HOSTS", "testserver")
+
+
+@pytest.fixture
+def named_database(monkeypatch):
+    """Name the ArangoDB database, which has no default, for CLI tests about something else."""
+    monkeypatch.setenv("ARANGO_DB", "graphdb")
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +52,63 @@ def _control_plane_sdk_policy(monkeypatch):
         policy = types.ModuleType("control_plane_sdk.policy")
         policy.TARGET_KINDS = ("ontology-term", "optional-ontology-term")  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "control_plane_sdk.policy", policy)
+
+
+@pytest.fixture(autouse=True)
+def _unscrubbed_log_handlers():
+    """Undo ``scrub_root_handlers()`` after each test. ``r2g mcp`` calls it for a process of
+    its own; under ``CliRunner`` it reaches pytest's log handlers, which last the whole run,
+    and would rewrite what every later test reads from ``caplog``.
+    """
+    import logging
+
+    from r2g.log import _ScrubCredentials
+
+    yield
+    for handler in logging.getLogger().handlers:
+        for log_filter in [f for f in handler.filters if isinstance(f, _ScrubCredentials)]:
+            handler.removeFilter(log_filter)
+
+
+#: The developer's own ``.env``. CI has none, so no unit test may depend on it.
+REPO_DOTENV = Path(__file__).resolve().parents[1] / ".env"
+
+
+@pytest.fixture(autouse=True)
+def _no_developer_dotenv(request, monkeypatch):
+    """Give each unit test the environment CI gives it: none of the repo's ``.env``.
+
+    The ``.env`` reaches a test two ways, and both are closed here:
+
+    * ``tests/integration/conftest.py`` loads it into the process when the
+      suite is collected, so every later test inherits its values. A variable
+      whose value is the one ``.env`` holds is removed for the test.
+    * The CLI's app callback calls ``load_dotenv(".env")``, which puts a value
+      back after a test removed it (a ``monkeypatch.delenv("PG_CONN")`` was
+      undone this way). Loading the default ``.env`` is made a no-op; an
+      explicit ``--env-file`` elsewhere still loads.
+
+    Integration tests keep the ``.env``: their credentials come from it.
+    """
+    if "integration" in request.node.path.parts:
+        return
+    import dotenv
+
+    if REPO_DOTENV.is_file():
+        for key, value in dotenv.dotenv_values(REPO_DOTENV).items():
+            if value is not None and os.environ.get(key) == value:
+                monkeypatch.delenv(key)
+
+    real_load = dotenv.load_dotenv
+    defaults = {REPO_DOTENV, (Path.cwd() / ".env").resolve()}
+
+    def load_dotenv(dotenv_path=None, *args, **kwargs):
+        if dotenv_path is None or Path(dotenv_path).resolve() in defaults:
+            return False
+        return real_load(dotenv_path, *args, **kwargs)
+
+    monkeypatch.setattr(dotenv, "load_dotenv", load_dotenv)
+
 
 SAMPLE_ROWS = [
     ("1", "Alice", "alice@example.com", "30", "true"),
@@ -128,3 +192,27 @@ def shared_edge_collection():
     expected = [{"edge_collection": "links", "from_vertex_collections": ["orders"],
                  "to_vertex_collections": ["users", "products"]}]
     return schema, config, expected
+
+
+@pytest.fixture
+def _cli_logging(monkeypatch):
+    """Keep r2g's logger off CliRunner's stream, which closes after the invocation (a
+    cached logger pointed at it breaks every later test that logs)."""
+    import sys
+
+    import structlog
+
+    def _stderr(*_args, **_kwargs) -> None:
+        structlog.configure(
+            wrapper_class=structlog.make_filtering_bound_logger(0),
+            logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+            cache_logger_on_first_use=False,
+        )
+
+    monkeypatch.setattr("r2g.log.setup_logging", _stderr)
+    monkeypatch.setattr("r2g.main.setup_logging", _stderr)
+    _stderr()
+    # r2g.main's module logger may already be bound to a stream an earlier test closed.
+    monkeypatch.setattr("r2g.main.log", structlog.get_logger("r2g.main"))
+    yield
+    structlog.reset_defaults()

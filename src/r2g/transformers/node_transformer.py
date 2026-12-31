@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from decimal import Decimal
 from typing import Any, Dict, Optional
 
@@ -14,9 +15,28 @@ from r2g.expressions import (
 )
 from r2g.keys import row_key
 from r2g.log import get_logger
+from r2g.pg_arrays import parse_pg_array
 from r2g.types import CollectionMapping, Column, FieldExpression, LpgLayout, Table
 
 logger = get_logger(__name__)
+
+#: The text values a boolean column reads as true, compared lower-cased.
+TRUE_TEXT = frozenset({"true", "1", "t", "yes"})
+
+
+def coerce_boolean(value: Any) -> bool:
+    """A boolean column's value as a document stores it: text in :data:`TRUE_TEXT` is
+    true and other text false, anything else by its truth value. ``None`` is not
+    handled here; a document keeps it as null."""
+    if isinstance(value, str):
+        return value.lower() in TRUE_TEXT
+    return bool(value)
+
+
+def _log_coerce_failed(name: str, column: Column, err: Exception) -> None:
+    # Not the error's text, which quotes the value: the column may be one a mask hides.
+    logger.warning("coerce_failed", column=name, data_type=column.data_type,
+                   error_type=type(err).__name__)
 
 
 class NodeTransformer:
@@ -63,13 +83,13 @@ class NodeTransformer:
                     self._compiled_expressions.append((fx, None))
                     continue
                 if fx.engine != "aql":
-                    logger.warning(
-                        "field_expression_engine_unsupported",
-                        target=fx.target,
-                        engine=fx.engine,
+                    # Never the source value in its place: an expression that hashes a
+                    # column would load it in clear. Loads refuse the mapping before they
+                    # write (config.engine_issues); this is for a caller that did not check.
+                    raise ExpressionError(
+                        f"Collection '{collection_mapping.target_collection}': the expression "
+                        f"for '{fx.target}' is written for {fx.engine}, which r2g cannot run"
                     )
-                    self._compiled_expressions.append((fx, None))
-                    continue
                 try:
                     compiled = compile_expression(fx.expression)
                 except ExpressionError as err:
@@ -147,9 +167,7 @@ class NodeTransformer:
             return float(str(value).strip())
 
         if json_type == "boolean":
-            if isinstance(value, str):
-                return value.lower() in ("true", "1", "t", "yes")
-            return bool(value)
+            return coerce_boolean(value)
 
         if json_type == "object":
             if isinstance(value, str):
@@ -163,16 +181,13 @@ class NodeTransformer:
         if json_type == "array":
             if isinstance(value, str):
                 try:
-                    return json.loads(value)
+                    parsed = json.loads(value)
+                    # ``{}`` is PostgreSQL's empty array, and the only one that is also JSON.
+                    return [] if parsed == {} else parsed
                 except json.JSONDecodeError:
                     pass
-                pg = value.strip()
-                if pg.startswith("{") and pg.endswith("}"):
-                    inner = pg[1:-1]
-                    if inner == "":
-                        return []
-                    return [elem.strip('"') for elem in inner.split(",")]
-                return value
+                items = parse_pg_array(value)
+                return value if items is None else items
             return value
 
         return str(value)
@@ -194,6 +209,29 @@ class NodeTransformer:
         doc[self.lpg.label_field] = list(self.labels)
         doc[self.lpg.source_field] = self.table_def.name
         return doc
+
+    def fields_from(self, columns: Collection[str]) -> tuple[set[str], set[str]]:
+        """The document fields made from any of the source *columns*, and those of them
+        that also read another column."""
+        if self._mapping is None:
+            return set(columns), set()
+        expressions = [fx for fx, _ in self._compiled_expressions] + self._delegated
+        carried = set(columns) - set(self._mapping.exclude_fields)
+        if self._mapping.include_fields is not None:
+            carried &= set(self._mapping.include_fields)
+        fields = {self._mapping.field_mappings.get(c, c) for c in carried}
+        fields -= {fx.target for fx in expressions}
+        mixed: set[str] = set()
+        for fx in expressions:
+            reads = set(fx.sources or ())
+            if not fx.is_identity:
+                reads |= set(extract_bind_references(fx.expression))
+            reads = reads or {fx.target}
+            if reads & set(columns):
+                fields.add(fx.target)
+                if reads - set(columns):
+                    mixed.add(fx.target)
+        return fields, mixed
 
     def transform_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         key = self._generate_key(row)
@@ -223,7 +261,7 @@ class NodeTransformer:
             try:
                 coerced = self._coerce_value(raw, column)
             except (TypeError, ValueError) as e:
-                logger.warning("coerce_failed", column=src_name, error=str(e))
+                _log_coerce_failed(src_name, column, e)
                 coerced = raw
             tgt_name = self._mapping.field_mappings.get(src_name, src_name)
             if tgt_name in expression_targets:
@@ -259,7 +297,7 @@ class NodeTransformer:
             try:
                 return self._coerce_value(raw, column)
             except (TypeError, ValueError) as e:
-                logger.warning("coerce_failed", column=src_name, error=str(e))
+                _log_coerce_failed(src_name, column, e)
                 return raw
 
         env: Dict[str, Any] = {}
@@ -273,7 +311,7 @@ class NodeTransformer:
             try:
                 env[src_name] = self._coerce_value(raw, column)
             except (TypeError, ValueError) as e:
-                logger.warning("coerce_failed", column=src_name, error=str(e))
+                _log_coerce_failed(src_name, column, e)
                 env[src_name] = raw
         for ref in compiled.references:
             env.setdefault(ref, row.get(ref))

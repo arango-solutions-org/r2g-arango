@@ -33,7 +33,7 @@ reading, found all of them. Clear `__pycache__` before trusting a red or a green
 ## Start from the previous audit
 
 `docs/internal/PLAN-code-quality-remediation.md` is the output of the last audit
-(rewritten 2026-11-22, baseline 4022 unit tests / 87% coverage). Before fanning out:
+(rewritten 2026-12-26 at `9e22eb3`). Before fanning out:
 
 1. Check each of its **open** items against the current code — fixed, still open, or
    moot — and verify, don't assume.
@@ -45,9 +45,9 @@ reading, found all of them. Clear `__pycache__` before trusting a red or a green
 ## Method
 
 Fan out one subagent per dimension in parallel, then verify their headline claims
-yourself before any of it reaches the user. r2g is ~34k lines of Python under
+yourself before any of it reaches the user. r2g is ~46k lines of Python under
 `src/r2g`, a large single-file Studio front end (`src/r2g/ui/static/index.html`), ~7k
-lines of Markdown under `docs/`, and a 1,280-line (259k-character) PRD; serial review in the main thread
+lines of Markdown under `docs/`, and a 1,300-line (336k-character) PRD; serial review in the main thread
 does not fit.
 
 Give each agent the repo context below, and tell it explicitly: rank by consequence,
@@ -101,9 +101,10 @@ Docs-vs-code drift: a documented CLI command, option, env var, path, port, defau
 count that no longer matches the source. `README.md` and `docs/README.md` matter most,
 because users follow them literally; then `CHANGELOG.md` (every entry must describe code
 that exists), `examples/*/README.md`, and the `docs/internal/` plans, whose status lines
-go stale fastest. Unlike contextual-data-fabric, **r2g has almost no automated docs
-checks yet** (`TestPlanCitations` in `tests/test_forge.py` is the only one), so most
-findings here should end as tests — see "Prefer a test over a finding".
+go stale fastest. `tests/test_docs_consistency.py` and
+`tests/test_prd_shape.py` already hold the commands, options, variables, extras, paths,
+links and table shapes, so look for what they cannot see: whether a described behaviour is
+true. Run the documented steps. A finding a test could catch should end as one — see "Prefer a test over a finding".
 
 ### 5. Duplicate content across documents
 Docs repeating *each other*, which produces dimension-4 drift a month later. The unit is
@@ -122,7 +123,7 @@ reconciles it against the code, so do not re-run that here.
   reading the file end to end? Requirements should be atomic and citable by their
   marker (`P13.3`, `P5c.1.4`, …), because the code and the drift ledger cite them that
   way. A requirement that is really three cannot be closed independently, so it never is.
-- **Bloat.** At ~1,280 lines (and 259k characters, so lines are long) the PRD is past the 1,000-line ceiling contextual-data-fabric
+- **Bloat.** At ~1,300 lines (and 336k characters, so lines are long) the PRD is past the 1,000-line ceiling contextual-data-fabric
   holds its own documents to, so length here is a real signal, not just density. Look
   for status narrative and dated history that belongs in `CHANGELOG.md` or a plan,
   implementation detail (file paths, line numbers) that has grown into requirement text,
@@ -139,12 +140,10 @@ be checked mechanically should become an assertion that fails in CI for everyone
 than a paragraph someone has to rediscover. Candidates r2g does not have yet, each worth
 checking on the first run:
 
-- every PRD marker cited in `src/` resolves to a requirement in `docs/PRD.md`;
-- every `r2g …` command and option named in `README.md` / `docs/` exists in the CLI;
-- every env var a document names is read somewhere in `src/` (and the reverse);
+- every env var a document names is read somewhere in `src/` (the reverse is tested);
 - key and secret files (`*.p8`, `*.pem`, `*.key`) are gitignored — Snowflake key-pair
   auth now tells users to create one, and only `.env` is ignored today;
-- version and dependency-band facts quoted in docs match `pyproject.toml`.
+- version facts quoted in docs match `pyproject.toml` (RSA's range is tested).
 
 When you write one, **verify it fails without its fix** — a guard nobody has watched
 fail is not yet a guard. Reserve prose findings for what no assertion can catch: drifted
@@ -175,33 +174,33 @@ duplication, exploit paths, judgment calls.
 
 ## Known clean
 
-Verified on **2026-11-22** against `main` at `b1f2a56`. Skip these next run unless the
-code they name has moved since; `git log --since=2026-11-22 -- <path>` says whether it has.
+Verified on **2026-12-26** against `main` at `9e22eb3` (0.23.0). Skip these next run unless
+the code they name has moved since; `git log 9e22eb3.. -- <path>` says whether it has. Items
+marked *read* were not executed.
 
-- **Security:** table preview in Studio and MCP (`sql.Identifier`, snapshot allowlist);
-  Forge DDL refuses hostile identifiers; Snowflake streams/CDC SQL quoting and
-  connection-error scrubbing; AQL in CDC resync, the temporal applier and selective
-  reload uses bind variables; arangoimport command arguments are `shlex.quote`d; no
-  `eval`/`exec`/`subprocess`/`shell=True`/`pickle`/`yaml.load` in `src`; `catalog.json`
-  and `secret.key` are 0600; an open Studio refuses a cross-site change (`Host` and
-  `Origin` checks, 0.12.0; a JSON body alone did not stop one with no body); control-plane
-  routing only (another project 404s, unknown non-GET routes refused, MCP refuses to
-  start) — the rest of project isolation is not known clean;
-  credentials redacted in API responses; CI uses `pull_request`, release uses OIDC.
-- **Duplication:** `naming.py` matches RSA exactly (38,198-word differential); offline
-  sources are refused on every connection path (`require_connection_string`); every
-  surface scrubs errors through `scrub_dsn_credentials`; CDC edge deletes reuse
-  `EdgeTransformer`. (Python `_resolve_target` and JS `_resolveProjectTarget` agreed on
-  2026-11-22; 0.12.0 changed the Python one, so re-check them.)
-- **Hardwired values:** Studio port 8501, MCP SSE port 8502, bulk batch size 10000,
-  CDC batch sizes, the `key_separator` default `_` (the CSV generator too, since #111),
-  sampling defaults, MySQL/SQL Server/ClickHouse test DSNs.
-- **Docs:** every fenced `r2g` command in `README.md` and the examples parses; every
-  option named in CHANGELOG 0.11.1 and 0.11.0 exists (0.12.0's were not checked); every MCP tool the
-  docs name is registered; Python 3.10+ is stated consistently; RSA band is not quoted
-  in user-facing docs.
-- **PRD:** no duplicate markers; no dangling marker citations in the repo; all 154
-  `file:line` citations pass `check_evidence.py`.
+- **Security:** connection-string redaction (15,750 generated strings); ontology import
+  refuses external entities, external DTDs, entity expansion and `owl:imports`; SQL identifier quoting in the connectors and AQL bind
+  variables (*read*); shell quoting of generated command arguments (*read*); no `shell=True`,
+  `pickle` or unsafe YAML loading (*read*). Security fixes in progress are not listed in this
+  public file; ask the owner.
+- **Duplication:** `naming.py` matches RSA (73,194-word differential); `topo_sort` is
+  identical; MySQL and SQL Server URL parsing agree with RSA; snapshot capture is shared by
+  CLI and Studio (*read*); r2g's redaction wraps RSA's (*read*).
+- **Hardwired values:** Studio port 8501 and MCP port 8502; CLI, Studio and MCP agree on batch
+  size, workers, sample limits, minimum confidence, provider and `pg_schema`; CLI defaults
+  equal the library's for stream, reload and Kafka; the MySQL, SQL Server and ClickHouse test
+  connection strings; the arangox version (*read*).
+- **Docs:** CHANGELOG 0.12.0–0.23.0 names only commands, options, symbols and routes that
+  exist; all relative links and anchors resolve; 23 MCP tools; every version and date pair in
+  the PRD matches the CHANGELOG.
+- **PRD:** markers unique; every marker cited in the repository resolves. The `file:line`
+  citations were checked mechanically only, which cannot tell a relevant line from another
+  one containing the same word.
+
+**What the audits keep missing until someone runs it live:** change capture. The 2026-11-22
+audit recorded the key mismatch as "not yet against a live replication slot"; running one in
+December took minutes and found two more ways it corrupts data. Start throwaway databases
+early.
 
 ## Rewrite what you retire
 

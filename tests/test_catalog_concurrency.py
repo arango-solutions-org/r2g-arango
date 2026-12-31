@@ -105,7 +105,7 @@ def test_the_catalog_stays_owner_only_after_an_atomic_save(tmp_path):
 def test_reencrypt_secrets_encrypts_plaintext_and_counts_what_it_holds(tmp_path):
     mgr = CatalogManager(catalog_dir=tmp_path)
     mgr.add_source("pg", "postgresql", "postgresql://u:p@host/db")
-    mgr.add_target("arango", endpoint="http://localhost:8529", password="secret")
+    mgr.add_target("arango", endpoint="http://localhost:8529", password="secret", database="graphdb")
     # A catalog written before encryption at rest holds plaintext.
     path = tmp_path / "catalog.json"
     raw = json.loads(path.read_text())

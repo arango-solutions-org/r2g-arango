@@ -17,7 +17,7 @@ until the next release.
 Please do **not** open a public issue for security vulnerabilities.
 
 Report privately by opening a
-[GitHub Security Advisory](https://github.com/ArthurKeen/r2g-arango/security/advisories/new)
+[GitHub Security Advisory](https://github.com/arango-solutions-org/r2g-arango/security/advisories/new)
 on this repository. If you cannot use GitHub advisories, email
 `aakeen@yahoo.com` with the subject line `r2g security:` followed by
 a short description.

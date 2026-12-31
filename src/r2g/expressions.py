@@ -38,7 +38,10 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from r2g.types import FieldExpression
 
 
 class ExpressionError(Exception):
@@ -733,6 +736,16 @@ def extract_bind_references(expr: str) -> list[str]:
     for _start, _end, name in _scan_bind_params(expr or ""):
         seen.setdefault(name, None)
     return list(seen.keys())
+
+
+def expression_columns(fx: FieldExpression) -> list[str]:
+    """The source columns an expression can be shown to read: its declared ``sources``, the
+    target of a pass-through that declares none (what the transformer reads), and AQL's
+    ``@column`` references. KSQL and Python text is opaque, so a column named only there is
+    not checked."""
+    if not fx.expression.strip():
+        return fx.sources or [fx.target]
+    return [*fx.sources, *(extract_bind_references(fx.expression) if fx.engine == "aql" else [])]
 
 
 def rewrite_bind_params(expr: str, var: str = "row") -> str:

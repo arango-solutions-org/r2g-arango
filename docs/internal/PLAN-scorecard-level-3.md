@@ -122,9 +122,9 @@ There are two bulk paths. CSV-direct is done; JSONL still drops fields.
 - **Action:** copy pagila and the Forge seeds with their constraints removed, run
   `source suggest-keys`, and score the result against the original declared keys: precision
   and recall for primary and foreign keys, and the number of warehouse queries.
-- **Result:** dimension 3 reaches level 3 (**+2.0**). RSA's value samplers compare against an
-  arbitrary slice of the referenced table, which may show up as missed foreign keys into
-  pagila's larger tables. That fix belongs in RSA and reaches r2g through its version band.
+- **Result:** dimension 3 reaches level 3 (**+2.0**). RSA 0.9.1 fixed the value
+  samplers that compared against an arbitrary slice of the referenced table, so foreign keys
+  into pagila's larger tables should now be found.
 
 ### 2.5 Sensitive-data leak audit (backlog item 8, moved up)
 
@@ -163,7 +163,7 @@ they are not part of the outside-rerun set and do not run in CI.
 ### 3.1 `migrate-config` keeps people's decisions
 
 - **Context:** `migrate-config` re-adds tables a curator excluded and drops the comments that
-  record why ([ArthurKeen/r2g-arango#3](https://github.com/ArthurKeen/r2g-arango/issues/3)).
+  record why ([#200](https://github.com/arango-solutions-org/r2g-arango/issues/200)).
   r2g reads YAML with `pyyaml`, which discards comments on load.
 - **Action:** a comment-preserving YAML round trip (`ruamel.yaml` is the usual choice, and a
   new dependency) that keeps exclusions. The issue's acceptance test: regenerate a config that
@@ -258,5 +258,5 @@ benchmark (level 4).
    nothing downstream.
 3. **People.** Who writes the expert reference mappings, and who runs the operator trial.
 4. **Releases.** Dimension 11 needs two releases with reports before the 2027-01 review.
-5. **Where the `migrate-config` issue lives.** It is on ArthurKeen/r2g-arango, and the
-   scorecard links there. It could move to arango-solutions-org/r2g-arango.
+5. **Where the `migrate-config` issue lives.** Settled 2026-12-09:
+   [arango-solutions-org/r2g-arango#200](https://github.com/arango-solutions-org/r2g-arango/issues/200).

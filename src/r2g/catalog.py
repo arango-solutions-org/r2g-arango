@@ -11,10 +11,16 @@ from pathlib import Path
 from typing import Any, Callable, Concatenate, Optional, ParamSpec, TypeVar
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator, model_serializer
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer
 
 from r2g.log import get_logger
-from r2g.security import CredentialCipher, load_secret_key
+from r2g.security import (
+    CredentialCipher,
+    is_system_database,
+    load_secret_key,
+    refuse_masked,
+    require_database,
+)
 from r2g.types import Classification, Schema
 
 logger = get_logger(__name__)
@@ -108,7 +114,7 @@ class SourceConfig(BaseModel):
 class TargetConfig(BaseModel):
     name: str
     endpoint: str = "http://localhost:8529"
-    database: str = "_system"
+    database: str
     username: str = "root"
     password: str = ""
     description: str = ""
@@ -250,7 +256,7 @@ class Project(BaseModel):
     #: projects into a literal ``~`` directory wherever r2g happened to be run.
     mapping_config_path: str
     arango_endpoint: str = "http://localhost:8529"
-    arango_database: str = "_system"
+    arango_database: str
     arango_username: str = "root"
     target_name: str | None = None
     ontology_id: str | None = None
@@ -420,7 +426,14 @@ class CatalogManager:
     def _read(self) -> Catalog:
         if not self._path.exists():
             return Catalog(snapshot_pins=SNAPSHOT_PINS)
-        catalog = Catalog.model_validate_json(self._path.read_text(encoding="utf-8"))
+        try:
+            catalog = Catalog.model_validate_json(self._path.read_text(encoding="utf-8"))
+        except ValidationError as err:  # its own text repeats the values, secrets included
+            wrong = "; ".join(
+                f"{'.'.join(map(str, e['loc'])) or 'file'}: {e['msg']}"
+                for e in err.errors(include_input=False, include_context=False, include_url=False)
+            )
+            raise ValueError(f"The catalog {self._path} cannot be read: {wrong}") from None
         for src in catalog.sources.values():
             if self._cipher.is_encrypted(src.connection_string):
                 src.connection_string = self._cipher.decrypt(src.connection_string)
@@ -509,6 +522,7 @@ class CatalogManager:
         catalog = self._load()
         if name in catalog.sources:
             raise ValueError(f"Source '{name}' already exists")
+        refuse_masked(connection_string=connection_string, source_params=source_params)
         now = _now()
         source = SourceConfig(
             name=name,
@@ -545,6 +559,8 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.sources:
             raise ValueError(f"Source '{name}' not found")
+        refuse_masked(connection_string=kwargs.get("connection_string"),
+                      source_params=kwargs.get("source_params"))
         source = catalog.sources[name]
         update_data = source.model_dump()
         update_data.update(kwargs)
@@ -618,6 +634,7 @@ class CatalogManager:
         catalog = self._load()
         if name in catalog.catalog_providers:
             raise ValueError(f"Catalog provider '{name}' already exists")
+        refuse_masked(endpoint=endpoint, token=token, params=params)
         now = _now()
         provider = CatalogProviderConfig(
             name=name,
@@ -715,11 +732,21 @@ class CatalogManager:
         return latest
 
     def get_project_snapshot(self, project: Project) -> SchemaSnapshot | None:
-        """The snapshot a project is pinned to (P6.12): what every path reads for it.
+        """The snapshot a project is pinned to (P6.12): what every path reads for it, with
+        any higher classification its source has been given since it was taken.
         ``None`` when it is unpinned, or its snapshot is gone or another source's."""
         snap = self.get_snapshot(project.schema_snapshot_id) if project.schema_snapshot_id \
             else None
-        return snap if snap is not None and snap.source_name == project.source_name else None
+        if snap is None or snap.source_name != project.source_name:
+            return None
+        source = self.get_source(project.source_name)
+        if source is not None and source.classifications:
+            # A re-sync writes to the newest snapshot only. A column classified since this
+            # one was taken is classified all the same, so the gates see it.
+            from r2g.classification import annotate_schema
+
+            annotate_schema(snap.schema_data, source.classifications, keep_higher=True)
+        return snap
 
     def get_snapshot(self, snapshot_id: str) -> SchemaSnapshot | None:
         """Return one exact snapshot by ID."""
@@ -741,7 +768,7 @@ class CatalogManager:
         source_name: str,
         mapping_config_path: str,
         arango_endpoint: str = "http://localhost:8529",
-        arango_database: str = "_system",
+        arango_database: str | None = None,
         arango_username: str = "root",
         mapping_name: str = "",
         mapping_description: str = "",
@@ -774,11 +801,14 @@ class CatalogManager:
             target = catalog.targets.get(target_name)
             if target is None:
                 raise ValueError(f"Target '{target_name}' not found")
-            if target.database.lower() == "_system":
+            if is_system_database(target.database):
                 raise ValueError("Projects require a dedicated target database, not '_system'")
             arango_endpoint = target.endpoint
             arango_database = target.database
             arango_username = target.username
+        else:
+            refuse_masked(arango_endpoint=arango_endpoint)
+            arango_database = require_database(arango_database)
         now = _now()
         project = Project(
             name=name,
@@ -883,6 +913,7 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.projects:
             raise ValueError(f"Project '{name}' not found")
+        refuse_masked(arango_endpoint=kwargs.get("arango_endpoint"))
         project = catalog.projects[name]
         update_data = project.model_dump()
         kwargs.pop("name", None)
@@ -994,7 +1025,7 @@ class CatalogManager:
         self,
         name: str,
         endpoint: str = "http://localhost:8529",
-        database: str = "_system",
+        database: str | None = None,
         username: str = "root",
         password: str = "",
         description: str = "",
@@ -1003,6 +1034,8 @@ class CatalogManager:
         catalog = self._load()
         if name in catalog.targets:
             raise ValueError(f"Target '{name}' already exists")
+        refuse_masked(endpoint=endpoint, password=password)
+        database = require_database(database)
         now = _now()
         target = TargetConfig(
             name=name,
@@ -1032,6 +1065,7 @@ class CatalogManager:
         catalog = self._load()
         if name not in catalog.targets:
             raise ValueError(f"Target '{name}' not found")
+        refuse_masked(endpoint=kwargs.get("endpoint"), password=kwargs.get("password"))
         target = catalog.targets[name]
         update_data = target.model_dump()
         update_data.update(kwargs)
