@@ -33,6 +33,13 @@ from r2g.types import Column, Schema, Table
 
 logger = get_logger(__name__)
 
+# The table in which ClickHouse keeps a view's rows, when the view names none with TO:
+# .inner_id.<uuid>, .inner.<view> in an Ordinary database, .inner.<uuid> and
+# .inner.target.<uuid> for a window view, .tmp.inner_id.<uuid> during a refresh.
+# Not .inner_id.data.<uuid> and the like: those hold a TimeSeries table's own rows,
+# which cannot be read any other way.
+_VIEW_STORAGE = r"^([.]tmp)?[.]inner([.]|_id[.][0-9a-f-]{36}$)"
+
 _WRAPPER_RE = re.compile(r"^(?:Nullable|LowCardinality)\((.*)\)$")
 
 
@@ -103,8 +110,9 @@ class ClickHouseConnector:
         schema = Schema()
         tables = client.query(
             "SELECT name FROM system.tables WHERE database = {db:String} "
-            "AND engine NOT LIKE '%View%' AND NOT is_temporary ORDER BY name",
-            parameters={"db": self._database},
+            "AND engine NOT LIKE '%View%' AND NOT is_temporary "
+            "AND NOT match(name, {view_storage:String}) ORDER BY name",
+            parameters={"db": self._database, "view_storage": _VIEW_STORAGE},
         ).result_rows
         for (table_name,) in tables:
             schema.tables[table_name] = self._process_table(client, table_name)

@@ -9,6 +9,7 @@ cross-validation lesson).
 from __future__ import annotations
 
 import os
+import re
 
 import pytest
 
@@ -84,7 +85,8 @@ class _FakeClient:
 
     def query(self, sql, parameters=None):
         if "system.tables" in sql:
-            return _QR([(t,) for t in self._tables])
+            hidden = parameters["view_storage"]
+            return _QR([(t,) for t in self._tables if not re.search(hidden, t)])
         if "system.columns" in sql:
             return _QR(self._columns[parameters["tbl"]])
         if sql.startswith("DESCRIBE"):
@@ -126,6 +128,22 @@ def test_get_schema_parses_columns_and_pk():
     assert by_name["id"].data_type == "uint64" and by_name["id"].is_primary_key
     assert by_name["edition"].data_type == "string" and by_name["edition"].is_nullable
     assert not by_name["account_id"].is_nullable
+
+
+def test_a_view_s_hidden_storage_table_is_not_a_table():
+    """Names as ClickHouse 24.8 gives them. The rows behind a TimeSeries table are
+    reachable only through its hidden tables, so those stay."""
+    uuid = "9dfbdb4b-13bf-4ffb-bcbe-d346e42e4337"
+    hidden = [
+        f".inner_id.{uuid}",  # materialized view
+        f".tmp.inner_id.{uuid}",  # the same, while it refreshes
+        ".inner.by_customer",  # materialized view in an Ordinary database
+        f".inner.{uuid}", f".inner.target.{uuid}",  # window view
+    ]
+    kept = ["events", "inner_id", "inner.events", f"x.inner_id.{uuid}", f".inner_id.data.{uuid}"]
+    client = _FakeClient(hidden + kept, dict.fromkeys(hidden + kept, [("id", "Int64", 1)]))
+    schema = ClickHouseConnector("clickhouse://u:p@h/db", client=client).get_schema()
+    assert list(schema.tables) == kept
 
 
 def test_session_count_and_stream():
