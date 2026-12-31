@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.2] — 2026-12-31
+
+### Upgrading
+
+- **If you load from ClickHouse and your mapping has a collection for a hidden table, take a new schema
+  and remove it.** Look for source tables whose names start with `.inner` or `.tmp.inner`. `migrate-config`
+  names such a collection but leaves it in the mapping, so delete it there yourself, with any edges that use
+  it. `validate-config` then reports nothing. If you already loaded it, drop that collection from ArangoDB.
+  Leave the `.inner_id.data`, `.inner_id.tags` and `.inner_id.metrics` tables of a `TimeSeries` table:
+  r2g still reads them.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Fixed
 
 - **A ClickHouse materialized view no longer adds a table named after a UUID (#283).** A view created
@@ -2789,7 +2801,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.1...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.2...HEAD
+[0.29.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.1...v0.29.2
 [0.29.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
