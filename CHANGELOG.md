@@ -7,6 +7,15 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1] — 2026-12-30
+
+### Upgrading
+
+- **If you load with CSV-direct scripts and a foreign key has several columns, generate the scripts
+  again.** The ones you have can add edges to documents that do not exist. If r2g now refuses the mapping,
+  use JSONL mode. The entry under *Fixed* has a query that finds such edges in a graph you already loaded.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
+
 ### Fixed
 
 - **CSV-direct added edges to documents that do not exist (PRD P1.7).** In a relationship whose foreign
@@ -2770,7 +2779,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.27.1...v0.28.0
