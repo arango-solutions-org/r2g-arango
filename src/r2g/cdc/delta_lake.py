@@ -22,11 +22,11 @@ What the backend must guarantee, because delta-rs alone does not:
 * **A version without the feed is refused, not read.** For a version written while
   ``delta.enableChangeDataFeed`` was off there are no change files. Unless the range
   starts at or crosses the commit that changed the property (which delta-rs refuses),
-  delta-rs then returns every row of each file the commit removed as a ``delete`` and
-  every row of each file it added as an ``insert``, with no error. Those are file
-  contents, not row changes: an update of one row comes back as its whole file, deleted
-  and re-inserted. The reader checks the property at every version it reads and
-  raises :class:`ChangeFeedUnavailable`.
+  delta-rs before 1.8 then returns every row of each file the commit removed as a
+  ``delete`` and every row of each file it added as an ``insert``, with no error. Those
+  are file contents, not row changes: an update of one row comes back as its whole file,
+  deleted and re-inserted. From 1.8 delta-rs raises. The reader checks the property at
+  every version it reads and raises :class:`ChangeFeedUnavailable` on either.
 * **A range past the latest version is refused.** delta-rs silently accepts an end
   beyond the table's latest version.
 * **History that is gone is refused, and only that.** After ``VACUUM`` the change

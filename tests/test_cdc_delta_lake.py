@@ -226,19 +226,27 @@ def test_an_update_that_changes_the_key_reports_the_old_key_first(tmp_path):
     ]
 
 
-def test_delta_rs_alone_returns_file_contents_for_a_feed_off_version(tmp_path):
-    # Why the reader refuses these versions: with no change files, delta-rs reports
-    # every row of each removed file as a delete and of each added file as an insert.
+def test_a_feed_off_version_is_refused_whatever_delta_rs_does(tmp_path):
+    # Why the reader checks the property itself: with no change files, delta-rs before 1.8
+    # reports every row of each removed file as a delete and of each added file as an
+    # insert. From 1.8 it raises, but r2g also supports the versions that do not.
     path = str(tmp_path / "plain")
     deltalake.write_deltalake(path, _rows([1, 2, 3], ["a", "b", "c"]))  # v0, feed off
     deltalake.write_deltalake(path, _rows([9], ["z"]), mode="append")  # v1
     deltalake.DeltaTable(path).update(updates={"name": "'a2'"}, predicate="id = 1")  # v2
-    stream = deltalake.DeltaTable(path).load_cdf(starting_version=2, ending_version=2)
-    raw = pa.RecordBatchReader.from_stream(stream).read_all().to_pylist()
-    assert sorted((r["_change_type"], r["id"], r["name"]) for r in raw) == [
-        ("delete", 1, "a"), ("delete", 2, "b"), ("delete", 3, "c"),
-        ("insert", 1, "a2"), ("insert", 2, "b"), ("insert", 3, "c"),
-    ]
+
+    def raw():
+        stream = deltalake.DeltaTable(path).load_cdf(starting_version=2, ending_version=2)
+        return pa.RecordBatchReader.from_stream(stream).read_all().to_pylist()
+
+    if tuple(int(part) for part in deltalake.__version__.split(".")[:2]) < (1, 8):
+        assert sorted((r["_change_type"], r["id"], r["name"]) for r in raw()) == [
+            ("delete", 1, "a"), ("delete", 2, "b"), ("delete", 3, "c"),
+            ("insert", 1, "a2"), ("insert", 2, "b"), ("insert", 3, "c"),
+        ]
+    else:
+        with pytest.raises(deltalake.exceptions.DeltaError, match="change data"):
+            raw()
     with pytest.raises(ChangeFeedUnavailable, match="file contents, not row changes"):
         list(DeltaRsReader().read_changes(path, 2, 2))
 
