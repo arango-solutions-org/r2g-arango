@@ -95,13 +95,17 @@ class Table(_RsaTable):
     constraint / index enrichment and the ``extra`` passthrough) for byte-stable
     snapshots. ``is_view`` is written only when true so curated ontology
     reconciliation can distinguish a view from a table after reload without
-    changing old table-only snapshots. ``schema_name`` is kept only outside
+    changing old table-only snapshots; ``None`` means unknown (nothing recorded
+    whether the object is a table or a view). ``schema_name`` is kept only outside
     :data:`DEFAULT_SQL_SCHEMA` (see :meth:`qualified_name`).
     """
 
     # Narrowing the inherited RSA field to r2g's Column subclass (safe: every
     # r2g Column is an RSA Column; the invariance warning does not apply at runtime).
     columns: List[Column]  # type: ignore[assignment]
+    # True for a view, False for a confirmed base table, None when nothing recorded
+    # which. RSA's bool cannot say "unknown"; its readers only test truthiness.
+    is_view: Optional[bool] = None  # type: ignore[assignment]
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: Any) -> dict[str, Any]:
@@ -127,6 +131,8 @@ class Table(_RsaTable):
         # snapshot persisted before this -- stays byte-identical.
         if full.get("schema_name") not in (None, DEFAULT_SQL_SCHEMA):
             out["schema_name"] = full["schema_name"]
+        # Written last and only when true, so every snapshot without a view,
+        # including every one persisted before this, stays byte-identical.
         if full.get("is_view"):
             out["is_view"] = True
         return out
