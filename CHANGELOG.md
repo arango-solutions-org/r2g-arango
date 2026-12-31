@@ -7,6 +7,14 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The package states its license in the current format.** Its metadata now has
+  `License-Expression: Apache-2.0` in place of the `License` field and the license classifier, so a tool
+  that reads only those finds nothing there. The license is the same. setuptools stops accepting the
+  old setting in February 2027. Building r2g from source needs setuptools 77 or later, which pip fetches
+  by itself.
+
 ## [0.29.2] — 2026-12-31
 
 ### Upgrading
