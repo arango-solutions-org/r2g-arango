@@ -37,7 +37,9 @@ from .csi_identities import (
     publish_identities,
     refuse_collapsed_mappings,
 )
+from .expressions import expression_columns
 from .types import (
+    DEFAULT_SQL_SCHEMA,
     CollectionMapping,
     MappingConfig,
     Schema,
@@ -668,6 +670,76 @@ def _entity_property_names(cm: CollectionMapping, table: Optional[Table]) -> Lis
     return names
 
 
+def _relational_mapping(
+    cm: CollectionMapping, table: Table, physical_properties: Dict[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    """The ``relation`` and ``columns`` (ASA #81) of one entity mapping.
+
+    ``physical_properties`` is the entity's final ``properties`` block — keyed by
+    the conceptual name after curated labels and collision resolution, each value
+    naming the stored ``field``. A column's ``property`` is found by following the
+    mapping's own load rules (column → stored field → final key), never by
+    comparing names. ASA #81 lets at most one column name a property, so a field
+    two columns feed (a concat, say) is named by none of them; a column names the
+    one field it alone feeds, even when it is also read into such a multi-source
+    value, and names nothing when it alone feeds two fields. An expression whose
+    columns cannot be read from its text feeds no column: the CSI says what is known.
+
+    Columns listed: those the mapping keeps (include/exclude), plus any column an
+    expression reads, in the table's own order.
+    """
+    include = set(cm.include_fields) if cm.include_fields is not None else None
+    exclude = set(cm.exclude_fields)
+    present = {col.name for col in table.columns}
+    kept = {
+        name for name in present if (include is None or name in include) and name not in exclude
+    }
+
+    # Stored field → the columns that write it. An expression replaces whatever a
+    # column of the same name would have written, so its target is fed by the
+    # expression's columns only; one whose text names no column (KSQL, Python
+    # with no ``sources``) is fed by none.
+    fed_by: Dict[str, set] = {}
+    for name in kept:
+        fed_by.setdefault(cm.field_mappings.get(name, name), set()).add(name)
+    read_by_expression: set = set()
+    for fe in cm.field_expressions:
+        columns = [c for c in expression_columns(fe) if c in present]
+        read_by_expression.update(columns)
+        fed_by[fe.target] = set(columns)
+    # Column → the fields it alone feeds; a field several columns feed is left out.
+    sole: Dict[str, set] = {}
+    for field, writers in fed_by.items():
+        if len(writers) == 1:
+            (column,) = writers
+            sole.setdefault(column, set()).add(field)
+
+    key_of_field = {spec["field"]: key for key, spec in physical_properties.items()}
+    columns_out: List[Dict[str, Any]] = []
+    for col in table.columns:
+        if col.name not in kept and col.name not in read_by_expression:
+            continue
+        entry: Dict[str, Any] = {
+            "name": col.name,
+            "sqlType": col.data_type,
+            "nullable": col.is_nullable,
+        }
+        fields = sole.get(col.name, set())
+        if len(fields) == 1:
+            (field,) = fields
+            key = key_of_field.get(field)
+            if key is not None:
+                entry["property"] = key
+        columns_out.append(entry)
+
+    relation: Dict[str, Any] = {"kind": "view" if table.is_view else "table", "name": table.name}
+    # Recorded as a snapshot records it (``Table``'s serializer, ``qualified_name``):
+    # only outside the default schema, so a live capture and its reload export alike.
+    if table.schema_name not in (None, DEFAULT_SQL_SCHEMA):
+        relation["schema"] = table.schema_name
+    return {"relation": relation, "columns": columns_out}
+
+
 def _join_key_labels(config: MappingConfig, *, join_tables: bool = True) -> set:
     """Generated conceptual labels that are declared cross-source join keys (P6.7).
 
@@ -942,6 +1014,9 @@ def mapping_to_csi(
     conceptual_entities: List[Dict[str, Any]] = []
     physical_entities: Dict[str, Dict[str, Any]] = {}
     entity_name_by_collection: Dict[str, str] = {}
+    # Each entity's mapping, source table and physical spec, so its relational
+    # source (ASA #81) can be added once its property names are final.
+    relational_sources: List[Tuple[CollectionMapping, Table, Dict[str, Any]]] = []
     generated_names, entity_naming = entity_names_for_mapping(config, schema)
     # {(entity, label): "pk"|"fk"|"plain"} — the structural role of the column
     # behind each conceptual property, used by the "roles" label policy.
@@ -1016,6 +1091,9 @@ def mapping_to_csi(
                 typeValue=cm.target_collection,
             )
         physical_entities[name] = entity_physical
+        source_table = tables.get(cm.source_table)
+        if source_table is not None:
+            relational_sources.append((cm, source_table, entity_physical))
 
     # Conceptual labels that are declared cross-source join keys (P6.7). A join
     # key is deliberately shared across entities, so the collision resolver must
@@ -1057,6 +1135,18 @@ def mapping_to_csi(
         label_policy,
         join_key_labels=join_key_labels,
     )
+
+    # --- Relational source of each entity (ASA #81). ---
+    # Added only now, after curated labels and collision resolution, so each
+    # column's ``property`` is the final key in ``properties`` — the one
+    # ``propertyIds`` is minted from. Each spec gets its own mapping's source, so a
+    # spec a collapsed mapping overwrote, no longer in the document, lends nothing
+    # to the one that replaced it. Without a schema nothing is known of the
+    # source's columns, and the mapping stays as it was.
+    for cm, source_table, entity_physical in relational_sources:
+        entity_physical.update(
+            _relational_mapping(cm, source_table, entity_physical["properties"])
+        )
 
     # --- Conceptual + physical relationships: one per edge definition. ---
     # EdgeDefinition.from_collection / to_collection reference *source-table*

@@ -7,6 +7,18 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CSI exports record each entity's relational source (r2g-arango#91, PRD P12.18).** Each entity mapping
+  in `arangoPhysicalMapping` (and `physicalMapping`) now carries `relation` (the table or view, and its SQL
+  schema when it is recorded and is not the default `public`, matching how snapshots record it, so a live
+  capture and its reload export alike) and `columns[]` (each kept or expression-read column with its SQL type and
+  nullability), following arangodb-schema-analyzer #81. A column's `property` names the final property it
+  alone feeds, so a reader can follow a renamed column to its property and, with a publisher, to its
+  `propertyIds` entry; a value several columns feed, such as a concat, is named by none. The fields are
+  additive and on by default: documents validate as before and mapping identities are unchanged, but a
+  consumer that compares CSI files byte for byte will see them.
+
 ## [0.29.1] — 2026-12-30
 
 ### Upgrading

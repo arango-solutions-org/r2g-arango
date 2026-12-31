@@ -22,12 +22,12 @@ from r2g.catalog import Catalog, CatalogManager, Project, validate_project_name
 from r2g.config import AmbiguousEdgeEndError, ConfigManager, edge_end_mapping
 from r2g.csi import is_entity_collection, validate_csi
 from r2g.curated_labels import load_curated_labels
-from r2g.expressions import extract_bind_references
+from r2g.expressions import expression_columns
 from r2g.governed import _write_atomically
 from r2g.log import get_logger
 from r2g.r2rml import R2RMLError, summarize_r2rml
 from r2g.security import ENC_PREFIX, SECRET_ENV, SECRET_FILENAME
-from r2g.types import CollectionMapping, EdgeDefinition, FieldExpression, MappingConfig, Schema
+from r2g.types import CollectionMapping, EdgeDefinition, MappingConfig, Schema
 
 #: export kind -> (its file, its receipt), fixed names in the project's directory.
 ARTIFACTS = {
@@ -136,7 +136,7 @@ def check_mapping_coverage(config: MappingConfig, schema: Schema, source_name: s
                 problems[f"{where}: column {table}.{column}"] = None
 
     for key, cm in config.collections.items():
-        computed = [c for fx in cm.field_expressions for c in _expression_columns(fx)]
+        computed = [c for fx in cm.field_expressions for c in expression_columns(fx)]
         need(cm.source_table, [*cm.field_mappings, *(cm.include_fields or []), *computed],
              f"collection {key}")
     for edge in config.edges:
@@ -149,16 +149,6 @@ def check_mapping_coverage(config: MappingConfig, schema: Schema, source_name: s
             if binding.source == source_name:
                 need(binding.table, [binding.column], f"shared key {shared.key}")
     return list(problems)
-
-
-def _expression_columns(fx: FieldExpression) -> list[str]:
-    """The source columns an expression can be shown to read: its declared ``sources``, the
-    target of a pass-through that declares none (what the transformer reads), and AQL's
-    ``@column`` references. KSQL and Python text is opaque, so a column named only there is
-    not checked."""
-    if not fx.expression.strip():
-        return fx.sources or [fx.target]
-    return [*fx.sources, *(extract_bind_references(fx.expression) if fx.engine == "aql" else [])]
 
 
 def prepare_export_directory(export: ProjectExport) -> None:
