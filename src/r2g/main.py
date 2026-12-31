@@ -9,29 +9,48 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import typer
+import typer.core
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
 from rich.table import Table as RichTable
 
+from r2g.bundle_cli import bundle_app
 from r2g.config import (
     ConfigManager,
     edge_end_collection,
     refuse_unreachable_edges,
     selected_keys,
 )
+from r2g.env_refs import EnvRefError
 from r2g.freshness import clear_stamps, write_load_stamps
 from r2g.generators.arangoimport import ArangoImportGenerator, CsvImportGenerator
 from r2g.generators.visualizer import MappingVisualizer
 from r2g.input.dump_reader import DumpReader
 from r2g.keys import UnkeyableRowError
-from r2g.log import get_logger, setup_logging
+from r2g.log import get_logger, log_to, scrub_root_handlers, setup_logging
+from r2g.security import redact_connection_string, refuse_system_database
+from r2g.soft_delete import SoftDeletes
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
-from r2g.types import EdgeDefinition, Schema
+from r2g.types import EdgeDefinition, MappingConfig, Schema
 
-app = typer.Typer(help="R2G-ETL: Relational to Graph Pipeline")
+
+class _Commands(typer.core.TyperGroup):
+    """Every command, with one answer to a ``$VAR`` the operator has not listed."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except EnvRefError as err:
+            console.print(f"[red]{escape(str(err))}[/red]")
+            raise typer.Exit(code=1) from None
+
+
+app = typer.Typer(
+    help="R2G-ETL: Relational to Graph Pipeline", cls=_Commands, pretty_exceptions_show_locals=False
+)
 source_app = typer.Typer(help="Manage data sources")
 project_app = typer.Typer(help="Manage projects")
 catalog_app = typer.Typer(help="Connect to external data catalogs (discovery)")
@@ -48,8 +67,38 @@ app.add_typer(entitlements_app, name="entitlements")
 app.add_typer(ontology_app, name="ontology")
 app.add_typer(shared_keys_app, name="shared-keys")
 app.add_typer(forge_app, name="forge")
+app.add_typer(bundle_app, name="bundle")
 console = Console()
 log = get_logger(__name__)
+
+
+def _not_system_database(value: str) -> str:
+    """Every ``--database`` option's check, wherever the name came from."""
+    try:
+        return refuse_system_database(value)
+    except ValueError as err:
+        raise typer.BadParameter(str(err)) from err
+
+
+def _null_marker(value: Optional[str]) -> Optional[str]:
+    """Every ``--null-value`` option's check."""
+    from r2g.connectors.base import check_null_marker
+
+    try:
+        return None if value is None else check_null_marker(value)
+    except ValueError as err:
+        raise typer.BadParameter(str(err)) from err
+
+
+_WRITE_NULL_AS: Any = typer.Option(
+    None, "--null-value", callback=_null_marker, metavar="TEXT",
+    help="Write NULL as this text, such as __NULL__, instead of an empty field. Whatever reads "
+    "the files needs the same value; arangoimport cannot. A table holding the text is refused.",
+)
+_READ_NULL_AS: Any = typer.Option(
+    None, "--null-value", callback=_null_marker, metavar="TEXT",
+    help="The --null-value the CSV files were dumped with, if any",
+)
 
 
 def _version_callback(value: bool) -> None:
@@ -106,6 +155,7 @@ def validate_data_cmd(
     dumps_dir: str = typer.Option(..., "--data-dir", help="Directory containing CSV dump files"),
     file_pattern: str = typer.Option("*.csv", "--file-pattern", help="Glob pattern for dump files"),
     max_issues: int = typer.Option(100, "--max-issues", help="Max issues to report per FK relationship"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Validate referential integrity of dump data before import.
 
@@ -119,7 +169,7 @@ def validate_data_cmd(
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
-        report = validate_data(schema, mapping, dumps_dir, file_pattern, max_issues)
+        report = validate_data(schema, mapping, dumps_dir, file_pattern, max_issues, null_value)
 
         console.print(
             f"[dim]Scanned {report.rows_scanned:,} rows across "
@@ -169,7 +219,7 @@ def validate_config_cmd(
     references valid collections and columns, and field lists only name
     columns that exist in the source table.
     """
-    from r2g.config import validate_config
+    from r2g.config import unloaded_tables, validate_config
 
     try:
         schema = Schema.load_from_file(schema_file)
@@ -186,6 +236,8 @@ def validate_config_cmd(
             f"[green]Config valid![/green] "
             f"{n_coll} collections, {n_edge} edges — all references resolve."
         )
+        for warning in unloaded_tables(mapping):
+            console.print(f"[yellow]Exports only; a load refuses it:[/yellow] {warning}")
     except typer.Exit:
         raise
     except Exception as e:
@@ -244,6 +296,15 @@ def visualize_mapping(
         raise typer.Exit(code=1)
 
 
+#: Printed by the transform commands when they leave out rows flagged deleted (P6.20).
+#: They write files, not ArangoDB, so they cannot remove what an earlier load wrote.
+SOFT_DELETED_NOTE = (
+    "rows flagged deleted at the source (soft_delete) left out. Loading these files "
+    "onto an existing copy does not remove documents loaded for those rows earlier; "
+    "r2g stream does."
+)
+
+
 @app.command("transform-edges")
 def transform_edges(
     schema_file: str = typer.Option(..., "--schema", "-s", help="Path to schema.json"),
@@ -252,6 +313,7 @@ def transform_edges(
     dump_file: str = typer.Option(..., "--input", "-i", help="Input dump file"),
     output_file: str = typer.Option(..., "--output", "-o", help="Output JSONL file (base name if multiple edges)"),
     limit: Optional[int] = typer.Option(None, help="Max rows to process"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform a table dump into ArangoDB edge documents (JSONL)."""
     try:
@@ -268,7 +330,8 @@ def transform_edges(
                 f"No edge definitions with from_collection='{table_name}' in mapping config."
             )
 
-        reader = DumpReader(dump_file, table=table_def)
+        soft_deletes = SoftDeletes(mapping)
+        reader = DumpReader(dump_file, table=table_def, null_marker=null_value)
         out_path = Path(output_file)
         transformers = [
             (
@@ -304,13 +367,19 @@ def transform_edges(
             handle_map = {e.edge_collection: h for e, h in handles}
             counts: dict[str, int] = {e.edge_collection: 0 for e in matching}
             row_num = 0
+            flagged = 0
             for row in reader.read_rows():
+                row_num += 1
+                if soft_deletes.drops(table_name, row):
+                    flagged += 1
+                    if limit is not None and row_num >= limit:
+                        break
+                    continue
                 for edge_def, transformer in transformers:
                     doc = transformer.transform_row(row)
                     if doc is not None:
                         handle_map[edge_def.edge_collection].write(json.dumps(doc) + "\n")
                         counts[edge_def.edge_collection] += 1
-                row_num += 1
                 if limit is not None and row_num >= limit:
                     break
         finally:
@@ -322,6 +391,8 @@ def transform_edges(
                 f"[green]Wrote[/green] [bold]{counts[e.edge_collection]}[/bold] edges "
                 f"to [bold]{path}[/bold] ([cyan]{e.edge_collection}[/cyan])."
             )
+        if flagged:
+            console.print(f"[yellow]{flagged:,} {SOFT_DELETED_NOTE}[/yellow]")
     except Exception as e:
         log.exception("transform_edges_failed", table=table_name)
         console.print(f"[red]Edge transformation failed:[/red] {e}")
@@ -335,16 +406,20 @@ def transform_all(
     input_dir: str = typer.Option(..., "--input-dir", help="Directory of dump files (one per table)"),
     output_dir: str = typer.Option("./output", "--output-dir", help="Output directory for JSONL files"),
     file_pattern: str = typer.Option("*.csv", "--file-pattern", help="Glob pattern for input files"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform an entire dataset: node JSONL per table, then edge JSONL per edge definition."""
     summary: list[tuple[str, str, int]] = []
     #: Rows a selected identity (#157) could not key, per collection: reported, not written.
     unkeyed: dict[str, list[str]] = {}
+    #: Rows left out per collection because they are flagged deleted (P6.20).
+    flagged: dict[str, int] = {}
 
     try:
         schema = Schema.load_from_file(schema_file)
         mapping = ConfigManager.load_config(config_path)
         refuse_unreachable_edges(schema, mapping)  # #154: no edge to no document
+        soft_deletes = SoftDeletes(mapping)
         in_dir = Path(input_dir)
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -417,10 +492,13 @@ def transform_all(
                     key_separator=mapping.key_separator,
                     type_overrides=mapping.type_overrides,
                 )
-                reader = DumpReader(str(dump_path), table=table_def)
+                reader = DumpReader(str(dump_path), table=table_def, null_marker=null_value)
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
+                        if soft_deletes.drops(table_name, row):
+                            flagged[target_coll] = flagged.get(target_coll, 0) + 1
+                            continue
                         try:
                             doc = transformer.transform_row(row)
                         except UnkeyableRowError as exc:  # a NULL identity (#157)
@@ -442,10 +520,13 @@ def transform_all(
                     from_name=edge_end_collection(mapping, edge, "from"),
                     to_name=edge_end_collection(mapping, edge, "to"),
                 )
-                reader = DumpReader(str(dump_path), table=table_def)
+                reader = DumpReader(str(dump_path), table=table_def, null_marker=null_value)
                 n = 0
                 with _open_out(out_file) as f_out:
                     for row in reader.read_rows():
+                        if soft_deletes.drops(edge.from_collection, row):
+                            flagged[edge.edge_collection] = flagged.get(edge.edge_collection, 0) + 1
+                            continue
                         edge_doc = et.transform_row(row)
                         if edge_doc is not None:
                             f_out.write(json.dumps(edge_doc) + "\n")
@@ -460,6 +541,9 @@ def transform_all(
         for name, kind, rows in summary:
             table.add_row(name, kind, str(rows))
         console.print(table)
+        if flagged:
+            counts = ", ".join(f"{name} {n:,}" for name, n in sorted(flagged.items()))
+            console.print(f"[yellow]{counts}: {SOFT_DELETED_NOTE}[/yellow]")
         if unkeyed:
             for coll, errors in unkeyed.items():
                 console.print(
@@ -475,6 +559,15 @@ def transform_all(
         raise typer.Exit(code=1)
 
 
+_SCRIPT_PASSWORD = typer.Option(
+    "", "--password", "-p", envvar="ARANGO_PASSWORD",
+    help="Never written to the script, which reads ARANGO_PASSWORD when it runs",
+)
+_PASSWORD_NOT_WRITTEN = (
+    "The password is not in the script: set ARANGO_PASSWORD where you run it."
+)
+
+
 @app.command("generate-import")
 def generate_import(
     config_path: str = typer.Option(..., "--config", "-c", help="Mapping config YAML"),
@@ -483,15 +576,33 @@ def generate_import(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="Database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="Database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
-    password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
+    password: str = _SCRIPT_PASSWORD,
     on_duplicate: str = typer.Option("ignore", "--on-duplicate", help="arangoimport --on-duplicate value"),
-    graph_name: Optional[str] = typer.Option(None, "--graph-name", help="If set, also write a graph creation AQL file"),
+    graph_name: Optional[str] = typer.Option(
+        None,
+        "--graph-name",
+        help="If set, also write a graph creation script (with --loader arangox, "
+        "the graph step goes in the import script instead)",
+    ),
+    loader: str = typer.Option(
+        "arangoimport",
+        "--loader",
+        help="Tool the script calls: arangoimport (default) or arangox "
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.5 or later)",
+    ),
 ) -> None:
     """Generate an arangoimport shell script (and optional arangosh graph creation script)."""
+    from r2g.config import unloaded_tables
+
     try:
         mapping = ConfigManager.load_config(config_path)
+        if left_out := unloaded_tables(mapping):
+            raise ValueError("; ".join(left_out))
         gen = ArangoImportGenerator(
             mapping,
             endpoint,
@@ -500,10 +611,18 @@ def generate_import(
             password,
             data_dir,
             on_duplicate,
+            loader=loader,
         )
-        gen.generate_script(output, overwrite_on_initial=True)
+        # arangox needs no ArangoDB client tools, so its script creates the
+        # graph itself rather than leaving an arangosh file to run.
+        script_graph = graph_name if loader == "arangox" else None
+        gen.generate_script(output, overwrite_on_initial=True, graph_name=script_graph)
         console.print(f"[green]Wrote import script:[/green] [bold]{output}[/bold]")
-        if graph_name:
+        if password:
+            console.print(f"  [dim]{_PASSWORD_NOT_WRITTEN}[/dim]")
+        if script_graph:
+            console.print(f"  [dim]Named graph '{script_graph}' will be created after import[/dim]")
+        elif graph_name:
             graph_script = gen.generate_create_graph_aql(graph_name)
             out_p = Path(output)
             graph_path = out_p.with_name(f"{out_p.stem}_graph_{graph_name}.js")
@@ -526,12 +645,26 @@ def generate_csv_import(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="Database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="Database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
-    password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
+    password: str = _SCRIPT_PASSWORD,
     on_duplicate: str = typer.Option("replace", "--on-duplicate", help="arangoimport --on-duplicate value"),
     graph_name: Optional[str] = typer.Option(
         None, "--graph-name", help="Create a named graph after import via Gharial API"
+    ),
+    loader: str = typer.Option(
+        "arangoimport",
+        "--loader",
+        help="Tool the script calls: arangoimport (default) or arangox "
+        "(arango-solutions-org/arangodb-data-tools-rs, v0.1.5 or later)",
+    ),
+    null_value: Optional[str] = typer.Option(
+        None, "--null-value", callback=_null_marker, metavar="TEXT",
+        help="The --null-value the CSV files were dumped with. Loads nullable text columns "
+        "exactly; needs --loader arangox",
     ),
 ) -> None:
     """Generate an arangoimport script that imports PG CSV dumps directly.
@@ -554,9 +687,13 @@ def generate_csv_import(
             password,
             data_dir,
             on_duplicate,
+            loader=loader,
+            null_value=null_value,
         )
         gen.generate_csv_script(output, overwrite_on_initial=True, graph_name=graph_name)
         console.print(f"[green]Wrote CSV import script:[/green] [bold]{output}[/bold]")
+        if password:
+            console.print(f"  [dim]{_PASSWORD_NOT_WRITTEN}[/dim]")
         for warning in gen.text_conversion_warnings():
             console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
         console.print(
@@ -1021,6 +1158,7 @@ def transform_nodes(
         None, "--config", "-c", help="Mapping config YAML (enables type coercion)"
     ),
     limit: Optional[int] = typer.Option(None, help="Max rows to process"),
+    null_value: Optional[str] = _READ_NULL_AS,
 ) -> None:
     """Transform a table dump into ArangoDB node documents (JSONL)."""
     try:
@@ -1033,15 +1171,21 @@ def transform_nodes(
         col_mapping = None
         key_sep = "_"
         type_ovr: dict[str, str] = {}
+        soft_deletes = SoftDeletes(MappingConfig())
         if config_path:
             mapping = ConfigManager.load_config(config_path)
             # By source table when the mapping names the collection otherwise, so the
             # documents get the mapping's identity (#157) and renames, as in transform-all.
-            from r2g.config import UnreachableEdgeError, key_field_issues
+            from r2g.config import UnreachableEdgeError, engine_issues, key_field_issues
+            from r2g.soft_delete import soft_delete_issues
 
-            unapproved = key_field_issues(schema, mapping)
-            if unapproved:  # #157: an identity the table cannot be keyed by
+            # #157: an identity the table cannot be keyed by; P6.20: a flag it cannot read;
+            # P5c.1.4: an expression no load can run.
+            unapproved = (key_field_issues(schema, mapping) + soft_delete_issues(schema, mapping)
+                          + engine_issues(mapping))
+            if unapproved:
                 raise UnreachableEdgeError("; ".join(unapproved))
+            soft_deletes = SoftDeletes(mapping)
             col_mapping = mapping.collections.get(table_name) or next(
                 (cm for cm in mapping.collections.values()
                  if cm.source_table == table_name and cm.collection_type == "document"), None)
@@ -1054,14 +1198,18 @@ def transform_nodes(
             key_separator=key_sep,
             type_overrides=type_ovr,
         )
-        reader = DumpReader(dump_file, table=table_def)
+        reader = DumpReader(dump_file, table=table_def, null_marker=null_value)
 
         console.print(f"[green]Transforming nodes for table '{table_name}'...[/green]")
 
         count = 0
+        flagged = 0
         skipped: list[str] = []
         with open(output_file, "w", encoding="utf-8") as f_out:
             for row in reader.read_rows():
+                if soft_deletes.drops(table_name, row):
+                    flagged += 1
+                    continue
                 try:
                     doc = transformer.transform_row(row)
                 except UnkeyableRowError as exc:  # a NULL in the selected identity (#157)
@@ -1075,6 +1223,8 @@ def transform_nodes(
                     break
 
         console.print(f"Successfully wrote {count} documents to [bold]{output_file}[/bold]")
+        if flagged:
+            console.print(f"[yellow]{flagged:,} {SOFT_DELETED_NOTE}[/yellow]")
         if skipped:
             console.print(
                 f"[red]{len(skipped)} row(s) not written:[/red] their identity holds a NULL, "
@@ -1137,6 +1287,8 @@ def ingest_schema(
         schema.save_to_file(output)
         console.print(f"Schema metadata saved to [bold]{output}[/bold]")
 
+    except EnvRefError:
+        raise
     except Exception as e:
         log.exception("ingest_schema_failed")
         console.print(f"[red]Error:[/red] {e}")
@@ -1187,7 +1339,10 @@ def stream(
     endpoint: str = typer.Option(
         "http://127.0.0.1:8529", "--endpoint", help="ArangoDB endpoint URL", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="ArangoDB database name", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="ArangoDB database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     batch_size: int = typer.Option(10000, "--batch-size", "-b", help="Rows per batch"),
@@ -1342,7 +1497,7 @@ def stream(
             source_connector = create_source_connector(
                 "postgresql", pg_conn, schema_name=namespace
             )
-            source_label = pg_conn.split("@")[-1] if "@" in pg_conn else pg_conn
+            source_label = redact_connection_string(pg_conn, source_type="postgresql")
 
         pipeline = StreamingPipeline(
             source_connector=source_connector,
@@ -1371,7 +1526,7 @@ def stream(
         console.print(
             f"{mode_label}[green]Streaming from source → ArangoDB[/green]\n"
             f"  Source: {source_label}\n"
-            f"  ArangoDB: {endpoint}/{database}\n"
+            f"  ArangoDB: {redact_connection_string(endpoint)}/{database}\n"
             f"  Batch size: {batch_size:,}"
         )
 
@@ -1449,6 +1604,12 @@ def stream(
                 f"[yellow]Skipped {len(skipped)} existing collection(s):[/yellow] "
                 + ", ".join(skipped)
             )
+        soft_deleted = results.get("soft_deleted", {})
+        if soft_deleted:
+            console.print(
+                "Left out rows flagged deleted at the source: "
+                + ", ".join(f"{name} {n:,}" for name, n in sorted(soft_deleted.items()))
+            )
 
         import_errors = results.get("errors", {})
         if import_errors:
@@ -1508,6 +1669,8 @@ def stream(
                 raise typer.Exit(code=1)
 
     except typer.Exit:
+        raise
+    except EnvRefError:
         raise
     except Exception as e:
         from r2g.mapping_provenance import MappingProvenanceError
@@ -1782,6 +1945,7 @@ def dump_tables(
     output_dir: str = typer.Option("./dumps", "--output-dir", "-o", help="Directory to write CSV files"),
     schema_filter: Optional[str] = typer.Option("public", "--schema", help="PostgreSQL schema to dump"),
     tables: Optional[str] = typer.Option(None, "--tables", "-t", help="Comma-separated list of tables (default: all)"),
+    null_value: Optional[str] = _WRITE_NULL_AS,
 ) -> None:
     """Connect to PostgreSQL and dump each table to a CSV file.
 
@@ -1789,14 +1953,16 @@ def dump_tables(
     (or a subset if --tables is specified). Output files are named <table>.csv.
     """
     import psycopg
-    from psycopg import sql as pg_sql
 
-    from r2g.connectors.base import create_source_connector, table_output_file
+    from r2g.connectors.base import create_source_connector, refuse_marker_in_copy, table_output_file
+    from r2g.connectors.postgres import copy_csv_sql, pg_connect
+    from r2g.env_refs import expand_env_vars
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     try:
+        connection_string = expand_env_vars(connection_string)
         pg_schema_name = schema_filter or "public"
         connector = create_source_connector(
             "postgresql", connection_string, schema_name=pg_schema_name
@@ -1817,20 +1983,30 @@ def dump_tables(
 
         console.print(f"[green]Dumping {len(table_names)} tables from PostgreSQL to {output_dir}/[/green]")
 
-        with psycopg.connect(connection_string) as conn:
+        try:
+            conn = pg_connect(connection_string)
+        except psycopg.Error as err:
+            from r2g.security import connection_error, secrets_in
+
+            raise connection_error(
+                "Failed to connect to PostgreSQL", err, secrets_in(connection_string, source_type="postgresql")
+            ) from None
+        with conn:
             for tbl in table_names:
                 csv_path = table_output_file(out, tbl)
-                copy_sql = pg_sql.SQL("COPY {} TO STDOUT WITH CSV HEADER").format(
-                    pg_sql.Identifier(pg_schema_name, tbl)
-                )
+                copy_sql = copy_csv_sql(pg_schema_name, tbl, null_value=null_value)
                 with csv_path.open("wb") as f:
                     with conn.cursor().copy(copy_sql) as copy:
                         for chunk in copy:
                             f.write(chunk)
+                if null_value is not None:
+                    refuse_marker_in_copy(csv_path, null_value)
                 row_count = sum(1 for _ in csv_path.open("r")) - 1
                 console.print(f"  [cyan]{tbl}[/cyan] → {csv_path} ({row_count} rows)")
 
         console.print(f"[green]Done. {len(table_names)} CSV files written to {output_dir}/[/green]")
+    except EnvRefError:
+        raise
     except Exception as e:
         log.exception("dump_tables_failed")
         console.print(f"[red]Failed to dump tables:[/red] {e}")
@@ -2087,9 +2263,12 @@ def _settle_cdc_fingerprints(listener, r2rml, *, source_type: str = "snowflake")
 def _run_snowflake_cdc(
     connection_string, handler, schema, mapping, *,
     namespace, stream_schema, stream_prefix, create_streams,
-    poll_interval, batch_size, once, recover_streams=True, r2rml=None,
+    poll_interval, batch_size, once, recover_streams=True, r2rml=None, changes=(),
+    include_tables=None, exclude_tables=None,
 ) -> None:
-    """Drive the Snowflake stream listener for ``cdc-start --source``."""
+    """Drive the Snowflake stream listener for ``cdc-start --source``; the objects in
+    *changes* are read with a ``CHANGES`` query instead of a stream, and the tables the
+    filters leave out are not read at all."""
     from r2g.cdc.snowflake_streams import SnowflakeStreamListener
 
     listener = SnowflakeStreamListener(
@@ -2097,19 +2276,24 @@ def _run_snowflake_cdc(
         source_schema=namespace, stream_schema=stream_schema,
         stream_prefix=stream_prefix, poll_interval=poll_interval,
         fetch_size=batch_size, recover_streams=recover_streams,
-        r2rml=r2rml,
+        r2rml=r2rml, changes_objects=changes,
+        include_tables=include_tables, exclude_tables=exclude_tables,
     )
     _settle_cdc_fingerprints(listener, r2rml)
     targets = listener.discover()
     outcome = listener.setup(create=create_streams)
     for t in targets:
+        reader = "CHANGES query" if t.changes else f"stream {t.stream_name}"
         console.print(
-            f"  {t.kind.lower()} {t.source_object} -> stream {t.stream_name} "
+            f"  {t.kind.lower()} {t.source_object} -> {reader} "
             f"[dim]({outcome.get(t.stream_name, '?')})[/dim]"
         )
+    streams = sum(1 for t in targets if not t.changes)
+    queried = len(targets) - streams
     console.print(
         f"[green]Snowflake CDC {'cycle' if once else 'listener'} starting[/green] "
-        f"({len(targets)} stream(s) in {listener.database}.{listener.stream_schema}"
+        f"({streams} stream(s) in {listener.database}.{listener.stream_schema}"
+        + (f", {queried} object(s) read with CHANGES" if queried else "")
         + ("" if once else f", poll={poll_interval}s") + ")"
     )
     if not once:
@@ -2120,6 +2304,7 @@ def _run_snowflake_cdc(
 def _run_delta_cdc(
     root, handler, schema, mapping, *,
     poll_interval, batch_size, once, recover=True, r2rml=None,
+    include_tables=None, exclude_tables=None,
 ) -> None:
     """Drive the Delta Lake listener for ``cdc-start --source`` (PRD P6.19).
 
@@ -2127,12 +2312,14 @@ def _run_delta_cdc(
     from ``<root>/T``. Object-store credentials come from the environment variables
     delta-rs reads (``AWS_*`` for S3, ``AZURE_STORAGE_*`` for Azure), never the catalog.
     """
+    from r2g.cdc.delta_lake import shown_location
     from r2g.cdc.delta_listener import DeltaLakeListener
 
     listener = DeltaLakeListener(
         root, handler, schema, mapping,
         poll_interval=poll_interval, batch_size=batch_size,
         recover=recover, r2rml=r2rml,
+        include_tables=include_tables, exclude_tables=exclude_tables,
     )
     try:
         # Discovery reads no rows and writes nothing, so a run it refuses leaves every
@@ -2143,10 +2330,10 @@ def _run_delta_cdc(
         listener.close()  # run() closes the reader; a refusal before it must too
         raise
     for t in targets:
-        console.print(f"  delta table {t.source_object} -> {t.location}")
+        console.print(f"  delta table {t.source_object} -> {t.shown}")
     console.print(
         f"[green]Delta Lake CDC {'cycle' if once else 'listener'} starting[/green] "
-        f"({len(targets)} table(s) under {listener.root}"
+        f"({len(targets)} table(s) under {shown_location(listener.root)}"
         + ("" if once else f", poll={poll_interval}s") + ")"
     )
     if not once:
@@ -2162,10 +2349,47 @@ def _run_delta_cdc(
             )
 
 
+def _table_filter(option: str, value: str | None) -> set[str] | None:
+    """The table names of a comma-separated ``cdc-start`` filter; None when not given.
+
+    A filter that names no table (``--include-tables "$TABLES"`` with TABLES unset) is
+    refused: read as "every table", it would capture what it was meant to leave out.
+    """
+    if value is None:
+        return None
+    names = {name for part in value.split(",") if (name := part.strip())}
+    if not names:
+        console.print(f"[red]{option} names no table.[/red] Leave it out to read them all.")
+        raise typer.Exit(code=1)
+    return names
+
+
 #: ``cdc-start`` options for Snowflake streams or a PostgreSQL slot, refused with a delta source.
+def _conflict_policy(value: str, *, temporal: bool) -> Any:
+    """The policy ``--conflict-policy`` names, if ``--temporal`` can apply it."""
+    from r2g.cdc.conflict import ConflictPolicy
+
+    try:
+        policy = ConflictPolicy(value)
+    except ValueError:
+        console.print(
+            f"[red]Invalid conflict policy:[/red] '{value}'. "
+            "Choose from: source_wins, last_write_wins, log_and_skip, fail"
+        )
+        raise typer.Exit(code=1)
+    if temporal and policy == ConflictPolicy.LAST_WRITE_WINS:
+        console.print(
+            "[red]--conflict-policy last_write_wins cannot be used with --temporal:[/red] "
+            "temporal mode writes versions in the order changes arrive and does not compare "
+            "their positions. Use source_wins (the default)."
+        )
+        raise typer.Exit(code=1)
+    return policy
+
+
 _NOT_FOR_DELTA = frozenset({
     "namespace", "stream_schema", "stream_prefix", "create_streams",
-    "slot_name", "plugin", "create_slot",
+    "slot_name", "plugin", "create_slot", "changes",
 })
 
 
@@ -2188,8 +2412,8 @@ def cdc_start(
         help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT",
     ),
     database: str = typer.Option(
-        "_system", "--database",
-        help="ArangoDB database name", envvar="ARANGO_DB",
+        ..., "--database",
+        help="ArangoDB database name", envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option(
         "root", "--username",
@@ -2233,7 +2457,7 @@ def cdc_start(
     ),
     smart_field: str = typer.Option(
         "", "--smart-field",
-        help="Shard-key attribute for SmartGraph key prefixes (temporal mode, P5.8)",
+        help="Column, such as a tenant, whose value starts every key (temporal mode, P5.8)",
     ),
     govern: bool = typer.Option(
         False, "--govern/--no-govern",
@@ -2262,6 +2486,22 @@ def cdc_start(
     create_streams: bool = typer.Option(
         True, "--create-streams/--no-create-streams",
         help="Snowflake: create missing streams before reading",
+    ),
+    changes: list[str] = typer.Option(
+        [], "--changes",
+        help="Snowflake: read this mapped object with a CHANGES query from a stored "
+        "high-water mark instead of a stream, for a role that may not create streams; "
+        "its change tracking must be on. Repeat for each object",
+    ),
+    include_tables: Optional[str] = typer.Option(
+        None, "--include-tables",
+        help="Snowflake and Delta Lake: comma-separated list of tables to read changes from "
+        "(default: every mapped table), for a copy that `r2g stream --include-tables` "
+        "loaded. Refused when a table left out also writes a collection this run writes",
+    ),
+    exclude_tables: Optional[str] = typer.Option(
+        None, "--exclude-tables",
+        help="Snowflake and Delta Lake: comma-separated list of tables to leave out",
     ),
     recover_streams: bool = typer.Option(
         True, "--recover-streams/--no-recover-streams",
@@ -2311,7 +2551,7 @@ def cdc_start(
 
     Conflict policies:
       source_wins     - PG is truth; upsert on duplicate, insert on missing (default)
-      last_write_wins - compare LSN; reject stale writes
+      last_write_wins - compare LSN; reject stale writes (not with --temporal)
       log_and_skip    - log conflicts, skip writes
       fail            - raise on any conflict
 
@@ -2328,14 +2568,7 @@ def cdc_start(
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
 
-    try:
-        policy = ConflictPolicy(conflict_policy)
-    except ValueError:
-        console.print(
-            f"[red]Invalid conflict policy:[/red] '{conflict_policy}'. "
-            f"Choose from: source_wins, last_write_wins, log_and_skip, fail"
-        )
-        raise typer.Exit(code=1)
+    policy = _conflict_policy(conflict_policy, temporal=temporal)
 
     if source_name and pg_conn and (
         # By name: Typer may bundle its own click, whose enum is a different class.
@@ -2354,9 +2587,9 @@ def cdc_start(
             raise typer.Exit(code=1)
         _refuse_offline(source, "cdc-start")
         source_type = (source.source_type or "postgresql").lower()
-        from r2g.connectors.base import expand_env_vars
+        from r2g.env_refs import expand_env_vars
 
-        # As loading reads the same catalog entry: $VAR / ${VAR} from the environment.
+        # As loading reads the same catalog entry: the $VAR / ${VAR} R2G_ENV_REFS lists.
         source_conn = expand_env_vars(source.connection_string)
         if source_type not in ("postgresql", "snowflake", "delta"):
             console.print(
@@ -2380,6 +2613,21 @@ def cdc_start(
                 "stream or replication slot."
             )
             raise typer.Exit(code=1)
+    if changes and not is_snowflake:
+        console.print(
+            "[red]--changes reads a Snowflake object with a CHANGES query;[/red] a "
+            "PostgreSQL source is read through its replication slot."
+        )
+        raise typer.Exit(code=1)
+    included = _table_filter("--include-tables", include_tables)
+    excluded = _table_filter("--exclude-tables", exclude_tables)
+    if not polled and (included is not None or excluded is not None):
+        console.print(
+            "[red]--include-tables and --exclude-tables need a Snowflake or Delta Lake "
+            "--source:[/red] a PostgreSQL replication slot carries every table's changes "
+            "and reading it uses them up, so the changes of a table left out would be lost."
+        )
+        raise typer.Exit(code=1)
     if polled and policy == ConflictPolicy.LAST_WRITE_WINS:
         console.print(
             "[red]last_write_wins needs a per-change position to compare, and "
@@ -2432,8 +2680,14 @@ def cdc_start(
             threshold=sensitivity_threshold,
         )
 
+        # These checks are pure, so a refusal leaves ArangoDB untouched; the listener
+        # runs them again.
+        objects = None
+        if polled:
+            from r2g.cdc.polled_capture import captured_objects
+
+            objects = captured_objects(schema, mapping, include=included, exclude=excluded)
         if r2rml_ref is not None:
-            # Pure, so a refusal leaves ArangoDB untouched; the listener runs it again.
             from r2g.cdc.delta_listener import LOG_PREFIX as DELTA_LOG_PREFIX
             from r2g.cdc.polled_capture import plan_r2rml
             from r2g.cdc.snowflake_streams import LOG_PREFIX as SNOWFLAKE_LOG_PREFIX
@@ -2441,6 +2695,7 @@ def cdc_start(
             plan_r2rml(
                 schema, mapping, r2rml_ref,
                 log_prefix=DELTA_LOG_PREFIX if is_delta else SNOWFLAKE_LOG_PREFIX,
+                objects=objects,
             )
 
         if not polled:
@@ -2481,6 +2736,9 @@ def cdc_start(
                 f"(versioned writes, ttl={ttl_seconds}s"
                 + (f", smart_field={smart_field}" if smart_field else "") + ")"
             )
+            reloaded = handler.adopt_reloaded()
+            if reloaded:
+                console.print(f"  Brought {reloaded} row(s) that were loaded again up to date")
         if is_snowflake:
             _run_snowflake_cdc(
                 source_conn, handler, schema, mapping,
@@ -2488,7 +2746,8 @@ def cdc_start(
                 stream_prefix=stream_prefix, create_streams=create_streams,
                 recover_streams=recover_streams,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
-                r2rml=r2rml_ref,
+                r2rml=r2rml_ref, changes=changes,
+                include_tables=included, exclude_tables=excluded,
             )
             _print_cdc_session(handler, policy)
             writer.close()
@@ -2498,6 +2757,7 @@ def cdc_start(
                 source_conn, handler, schema, mapping,
                 poll_interval=poll_interval, batch_size=batch_size, once=once,
                 recover=recover_streams, r2rml=r2rml_ref,
+                include_tables=included, exclude_tables=excluded,
             )
             _print_cdc_session(handler, policy)
             writer.close()
@@ -2596,8 +2856,8 @@ def kafka_start(
         help="ArangoDB endpoint URL",
     ),
     database: str = typer.Option(
-        "_system", "--database",
-        help="ArangoDB database name",
+        ..., "--database",
+        help="ArangoDB database name", envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option("root", "--username", help="ArangoDB username"),
     password: str = typer.Option("", "--password", help="ArangoDB password"),
@@ -2615,7 +2875,7 @@ def kafka_start(
     ),
     smart_field: str = typer.Option(
         "", "--smart-field",
-        help="Shard-key attribute for SmartGraph key prefixes (temporal mode, P5.8)",
+        help="Column, such as a tenant, whose value starts every key (temporal mode, P5.8)",
     ),
     govern: bool = typer.Option(
         False, "--govern/--no-govern",
@@ -2643,19 +2903,11 @@ def kafka_start(
 
     Press Ctrl+C to stop gracefully.
     """
-    from r2g.cdc.conflict import ConflictPolicy
     from r2g.cdc.handler import CDCHandler
     from r2g.connectors.arango_writer import ArangoWriter
     from r2g.temporal.models import TemporalConfig
 
-    try:
-        policy = ConflictPolicy(conflict_policy)
-    except ValueError:
-        console.print(
-            f"[red]Invalid conflict policy:[/red] '{conflict_policy}'. "
-            "Choose from: source_wins, last_write_wins, log_and_skip, fail"
-        )
-        raise typer.Exit(code=1)
+    policy = _conflict_policy(conflict_policy, temporal=temporal)
 
     temporal_config = (
         TemporalConfig(ttl_retain_seconds=ttl_seconds, smart_field=smart_field or None)
@@ -2699,6 +2951,9 @@ def kafka_start(
                 f"(versioned writes, ttl={ttl_seconds}s"
                 + (f", smart_field={smart_field}" if smart_field else "") + ")"
             )
+            reloaded = handler.adopt_reloaded()
+            if reloaded:
+                console.print(f"  Brought {reloaded} row(s) that were loaded again up to date")
 
         topic_list = [t.strip() for t in topics.split(",") if t.strip()]
         if not topic_list:
@@ -2728,7 +2983,7 @@ def kafka_start(
 
         console.print(
             f"[green]Kafka consumer starting[/green] -- "
-            f"brokers={brokers}, topics={topic_list}, "
+            f"brokers={redact_connection_string(brokers)}, topics={topic_list}, "
             f"group={group_id}, format={message_format}"
         )
         consumer.run()
@@ -2823,7 +3078,10 @@ def selective_reload_cmd(
     endpoint: str = typer.Option(
         "http://localhost:8529", "--endpoint", help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT"
     ),
-    database: str = typer.Option("_system", "--database", "-d", help="ArangoDB database", envvar="ARANGO_DB"),
+    database: str = typer.Option(
+        ..., "--database", "-d", help="ArangoDB database",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
     username: str = typer.Option("root", "--username", "-u", help="ArangoDB username", envvar="ARANGO_USER"),
     password: str = typer.Option("", "--password", "-p", help="ArangoDB password", envvar="ARANGO_PASSWORD"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without executing"),
@@ -2971,6 +3229,9 @@ def ui_cmd(
     uvicorn.run(app_instance, host=host, port=port, log_level="info")
 
 
+_MCP_LOCAL_NAMES = ("127.0.0.1", "localhost", "[::1]")
+
+
 @app.command("mcp")
 def mcp_cmd(
     transport: str = typer.Option("stdio", "--transport", "-t", help="Transport: stdio or sse"),
@@ -3004,13 +3265,16 @@ def mcp_cmd(
         )
         raise typer.Exit(code=1)
 
+    scrub_root_handlers()  # this process is r2g's own; FastMCP() has set logging up
     if transport != "sse":
+        log_to("stderr")  # stdout carries the protocol
         mcp_app.run(transport="stdio")
         return
 
     import secrets
 
     import uvicorn
+    from mcp.server.transport_security import TransportSecuritySettings
 
     from r2g.security import LOOPBACK_HOSTS
 
@@ -3021,6 +3285,14 @@ def mcp_cmd(
 
     mcp_app.settings.host = host
     mcp_app.settings.port = port
+    # A web page can rebind its own host name to 127.0.0.1, so without a token only
+    # requests addressed to a local name are answered. The token already stops such a page,
+    # and the names other machines and proxies use for this one are not known here.
+    mcp_app.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=not require_auth,
+        allowed_hosts=[f"{name}:*" for name in _MCP_LOCAL_NAMES],
+        allowed_origins=[f"http://{name}:*" for name in _MCP_LOCAL_NAMES],
+    )
     sse_app = mcp_app.sse_app()
     if require_auth:
         sse_app = _bearer_guard(sse_app, token)
@@ -3271,6 +3543,8 @@ def source_snapshot(
                     console.print(f"[yellow]Modified tables:[/yellow] {', '.join(diff['modified_tables'].keys())}")
         elif compare_last and previous is None:
             console.print("[dim]No previous snapshot to compare against.[/dim]")
+    except EnvRefError:
+        raise
     except Exception as e:
         log.exception("source_snapshot_failed")
         console.print(f"[red]Snapshot failed:[/red] {e}")
@@ -3295,6 +3569,7 @@ def source_dump(
         "-t",
         help="Comma-separated list of tables (default: latest snapshot's tables)",
     ),
+    null_value: Optional[str] = _WRITE_NULL_AS,
 ) -> None:
     """Dump every table in a cataloged source to CSV files.
 
@@ -3352,6 +3627,8 @@ def source_dump(
         f"{source.source_type} source '{name}' → {output_dir}/[/green]"
     )
 
+    # Passed only when asked for: the shared session protocol does not name it.
+    marked: dict[str, Any] = {} if null_value is None else {"null_value": null_value}
     session = connector.open_session()
     failed: list[str] = []
     try:
@@ -3359,7 +3636,7 @@ def source_dump(
         for tbl in table_names:
             try:
                 csv_path = table_output_file(out, tbl)
-                rows = session.dump_table_to_csv(tbl, csv_path)
+                rows = session.dump_table_to_csv(tbl, csv_path, **marked)
             except Exception as err:  # noqa: BLE001
                 log.exception("source_dump_table_failed", source=name, table=tbl)
                 console.print(f"  [red]{tbl}[/red] → failed: {err}")
@@ -3383,13 +3660,25 @@ def source_dump(
         raise typer.Exit(code=1)
 
 
+_ALLOW_SENSITIVE_SAMPLING = typer.Option(
+    False, "--allow-sensitive",
+    help="Value-sample above-threshold classified columns anyway (explicit opt-out)",
+)
+_SAMPLING_THRESHOLD = typer.Option(
+    "confidential", "--sensitivity-threshold",
+    help="Classification level at/above which columns are excluded from sampling",
+)
+
+
 def _key_probe_sampler(kind: str, connection_string: str, **governed: Any) -> Any:
     """A governed key-profiling sampler for ``kind`` (one of ``r2g.keys.KEY_PROBE_SOURCES``)."""
     from r2g.connectors.base import expand_env_vars
 
     url = expand_env_vars(connection_string)
     if kind == "snowflake":
-        from relational_schema_analyzer.fk_inference import SnowflakeValueSampler
+        # From r2g's module, which installs r2g's masking of sampler warnings: not
+        # relying on some other module having imported it first.
+        from r2g.fk_inference import SnowflakeValueSampler
 
         return SnowflakeValueSampler(url, **governed)
     from r2g.fk_inference import PostgresValueSampler
@@ -3419,6 +3708,8 @@ def source_suggest_keys(
     ),
     min_pk_score: float = typer.Option(0.3, "--min-pk-score", help="Withhold weaker key proposals"),
     min_fk_confidence: float = typer.Option(0.6, "--min-fk-confidence", help="Withhold weaker reference proposals"),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
 ) -> None:
     """Propose primary and foreign keys from data, as a DRAFT overlay for review.
 
@@ -3452,6 +3743,9 @@ def source_suggest_keys(
 
     from relational_schema_analyzer.key_profiling import draft_key_overlay
 
+    from r2g.classification import annotate_schema
+    from r2g.fk_inference import gated_sampler
+
     try:
         connector = create_source_connector(
             source.source_type,
@@ -3460,6 +3754,9 @@ def source_suggest_keys(
             source_params=source.source_params,
         )
         schema = connector.get_schema()
+        # Read from the source, not a snapshot, so the classifications come from the catalog.
+        classified = Schema.model_validate(schema.model_dump())
+        annotate_schema(classified, source.classifications or {})
         with _key_probe_sampler(
             kind,
             source.connection_string,
@@ -3469,14 +3766,24 @@ def source_suggest_keys(
             statement_timeout_s=timeout_s,
             query_tag=f"r2g-suggest-keys:{name}",
         ) as probe:
+            gated = gated_sampler(
+                probe, classified, allow_sensitive=allow_sensitive, threshold=sensitivity_threshold
+            )
+            if gated is not probe:
+                console.print(
+                    "[dim]Phase 9: classified columns are not read, so no key that needs one is "
+                    "proposed (use --allow-sensitive to include).[/dim]"
+                )
             draft = draft_key_overlay(
                 schema,
-                probe,
-                sampler=probe,
+                gated,
+                sampler=gated,
                 min_pk_score=min_pk_score,
                 min_fk_confidence=min_fk_confidence,
             )
             stats = probe.stats
+    except EnvRefError:
+        raise
     except Exception as e:  # noqa: BLE001
         log.exception("source_suggest_keys_failed")
         console.print(f"[red]Key suggestion failed:[/red] {e}")
@@ -3636,14 +3943,8 @@ def source_infer_fks(
         "--min-confidence",
         help="Drop candidates below this confidence (0..1)",
     ),
-    allow_sensitive: bool = typer.Option(
-        False, "--allow-sensitive",
-        help="Value-sample above-threshold classified columns anyway (explicit opt-out)",
-    ),
-    sensitivity_threshold: str = typer.Option(
-        "confidential", "--sensitivity-threshold",
-        help="Classification level at/above which columns are excluded from sampling",
-    ),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
     accept: bool = typer.Option(
         False,
         "--accept",
@@ -3665,6 +3966,7 @@ def source_infer_fks(
 
     from r2g.connectors.base import normalize_source_type
     from r2g.fk_inference import (
+        GatedSampler,
         InferenceOptions,
         closing_samplers,
         infer_foreign_keys,
@@ -3686,28 +3988,24 @@ def source_infer_fks(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+        sampler = source_value_sampler(
+            source, snap, sample_limit,
+            allow_sensitive=allow_sensitive, threshold=sensitivity_threshold,
+        )
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV sources (got "
                 f"'{normalize_source_type(source.source_type)}'); falling back to name-only inference.[/yellow]"
             )
 
-    # Phase-9 gate: wrap the sampler so classified columns are never probed.
-    # The overlap statistic never leaves the process, but reading a Restricted /
-    # PII column is a policy decision r2g already answers one way at load time.
-    if sampler is not None and not allow_sensitive:
-        from r2g.fk_inference import gated_sampler
-
-        gated = gated_sampler(
-            sampler, snap.schema_data, threshold=sensitivity_threshold
+    # Said when the Phase-9 gate in source_value_sampler applies: the overlap statistic
+    # never leaves the process, but reading a Restricted / PII column is a policy
+    # decision r2g already answers one way at load time.
+    if isinstance(sampler, GatedSampler):
+        console.print(
+            "[dim]Phase 9: classified columns excluded from value-overlap "
+            "sampling (use --allow-sensitive to include).[/dim]"
         )
-        if gated is not sampler:
-            console.print(
-                "[dim]Phase 9: classified columns excluded from value-overlap "
-                "sampling (use --allow-sensitive to include).[/dim]"
-            )
-        sampler = gated
 
     opts = InferenceOptions(min_confidence=min_confidence, sample_overlap=bool(sampler))
     with closing_samplers(sampler):
@@ -3795,6 +4093,8 @@ def shared_keys_infer(
     sample_limit: int = typer.Option(
         1_000, "--sample-limit", help="Distinct values pulled per side when sampling"
     ),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
     min_confidence: float = typer.Option(
         0.4, "--min-confidence", help="Drop candidates below this confidence (0..1)"
     ),
@@ -3849,13 +4149,18 @@ def shared_keys_infer(
 
     samplers = {}
     if sample:
-        from r2g.fk_inference import source_value_sampler
+        from r2g.fk_inference import GatedSampler, source_value_sampler
 
         for source_name in schemas:
             source = mgr.get_source(source_name)
             snap = mgr.get_latest_snapshot(source_name)
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+                sampler = source_value_sampler(
+                    source, snap, sample_limit,
+                    allow_sensitive=allow_sensitive, threshold=sensitivity_threshold,
+                )
+            except EnvRefError:
+                raise
             except Exception as err:  # noqa: BLE001
                 console.print(f"[yellow]Sampler init failed for '{source_name}': {err}[/yellow]")
                 sampler = None
@@ -3865,6 +4170,11 @@ def shared_keys_infer(
                     f"({source.source_type}); using name/type evidence only.[/yellow]"
                 )
             samplers[source_name] = sampler
+        if any(isinstance(s, GatedSampler) for s in samplers.values()):
+            console.print(
+                "[dim]Phase 9: classified columns excluded from sampling "
+                "(use --allow-sensitive to include).[/dim]"
+            )
 
     opts = SharedKeyOptions(
         min_confidence=min_confidence, sample_overlap=sample, sample_limit=sample_limit
@@ -3955,14 +4265,8 @@ def source_analyze_denorm(
             "'table.col'). Additional to the automatic Phase-9 gate below."
         ),
     ),
-    allow_sensitive: bool = typer.Option(
-        False, "--allow-sensitive",
-        help="Value-sample above-threshold classified columns anyway (explicit opt-out)",
-    ),
-    sensitivity_threshold: str = typer.Option(
-        "confidential", "--sensitivity-threshold",
-        help="Classification level at/above which columns are excluded from sampling",
-    ),
+    allow_sensitive: bool = _ALLOW_SENSITIVE_SAMPLING,
+    sensitivity_threshold: str = _SAMPLING_THRESHOLD,
     as_json: bool = typer.Option(False, "--json", help="Emit findings as JSON"),
 ) -> None:
     """Detect denormalization smells in a source's latest snapshot.
@@ -3994,7 +4298,10 @@ def source_analyze_denorm(
     sampler = None
     if sample:
         _refuse_offline(source, "--sample")
-        sampler = source_value_sampler(source, snap.pg_schema, sample_limit)
+        sampler = source_value_sampler(
+            source, snap, sample_limit,
+            allow_sensitive=allow_sensitive, threshold=sensitivity_threshold,
+        )
         if sampler is None:
             console.print(
                 f"[yellow]--sample is only supported for PostgreSQL, MySQL, SQL Server, and CSV "
@@ -4013,7 +4320,7 @@ def source_analyze_denorm(
         auto = sensitive_columns(snap.schema_data, threshold=sensitivity_threshold)
         if auto:
             console.print(
-                f"[dim]Phase 9: {len(auto) // 2} classified column(s) excluded from "
+                f"[dim]Phase 9: {len(auto)} classified column(s) excluded from "
                 f"sampling (use --allow-sensitive to include).[/dim]"
             )
         excluded = excluded | auto
@@ -4060,13 +4367,13 @@ def source_analyze_denorm(
 def _get_catalog_provider(mgr, name: str):
     """Build a live catalog provider from a registered catalog config, or exit."""
     from r2g.catalogs.base import create_catalog_provider
-    from r2g.security import resolve_env_ref
+    from r2g.env_refs import resolve_token
 
     cfg = mgr.get_catalog(name)
     if cfg is None:
         console.print(f"[red]Catalog '{name}' not found.[/red] Register it with `r2g catalog add`.")
         raise typer.Exit(code=1)
-    token = resolve_env_ref(cfg.token) if cfg.token else None
+    token = resolve_token(cfg.token) if cfg.token else None
     return create_catalog_provider(
         cfg.provider_type,
         cfg.endpoint,
@@ -4082,7 +4389,7 @@ def catalog_add(
     provider_type: str = typer.Option("openmetadata", "--type", help="Catalog type: openmetadata"),
     endpoint: str = typer.Option(..., "--endpoint", help="Catalog base URL, e.g. http://localhost:8585"),
     token: str = typer.Option(
-        "", "--token", help="API token (or $ENV_VAR reference); stored encrypted"
+        "", "--token", help="API token, or a $ENV_VAR reference that R2G_ENV_REFS lists; stored encrypted"
     ),
     description: str = typer.Option("", "--description", help="Description"),
 ) -> None:
@@ -4117,7 +4424,8 @@ def catalog_list() -> None:
     table.add_column("Endpoint")
     table.add_column("Description")
     for c in catalogs:
-        table.add_row(c.name, c.provider_type, c.endpoint, c.description)
+        table.add_row(c.name, c.provider_type, redact_connection_string(c.endpoint),
+                      c.description)
     console.print(table)
 
 
@@ -4172,7 +4480,7 @@ def catalog_import_source(
 
     Credentials are NOT taken from the catalog: the generated connection string
     uses ``$R2G_DB_USER`` / ``$R2G_DB_PASSWORD`` placeholders that r2g resolves
-    from the environment at connect time.
+    from the environment at connect time; list both in ``R2G_ENV_REFS``.
     """
     mgr = _get_catalog()
     provider = _get_catalog_provider(mgr, name)
@@ -4215,7 +4523,7 @@ def catalog_import_source(
         f"[green]Source '{source_name}' imported[/green] "
         f"({resolved.source_type}) from catalog '{name}'."
     )
-    console.print(f"  Connection: [dim]{resolved.connection_string}[/dim]")
+    console.print(f"  Connection: [dim]{redact_connection_string(resolved.connection_string)}[/dim]")
     classified_cols = sum(len(cols) for cols in resolved.column_classifications.values())
     if classified_cols:
         console.print(
@@ -4364,7 +4672,10 @@ def project_create(
     source: str = typer.Option(..., "--source", help="Source name"),
     mapping: str = typer.Option(..., "--mapping", help="Path to mapping config"),
     endpoint: str = typer.Option("http://localhost:8529", "--endpoint", help="ArangoDB endpoint URL"),
-    database: str = typer.Option("_system", "--database", help="ArangoDB database name"),
+    database: str = typer.Option(
+        ..., "--database", help="ArangoDB database name",
+        envvar="ARANGO_DB", callback=_not_system_database,
+    ),
 ) -> None:
     """Create a new project."""
     try:
@@ -4395,7 +4706,8 @@ def project_list() -> None:
     table.add_column("ArangoDB Endpoint")
     table.add_column("Database")
     for p in projects:
-        table.add_row(p.name, p.source_name, p.mapping_config_path, p.arango_endpoint, p.arango_database)
+        table.add_row(p.name, p.source_name, p.mapping_config_path,
+                      redact_connection_string(p.arango_endpoint), p.arango_database)
     console.print(table)
 
 
@@ -4415,7 +4727,7 @@ def project_status(
     table.add_column("Value")
     table.add_row("Source", project.source_name)
     table.add_row("Mapping Config", project.mapping_config_path)
-    table.add_row("ArangoDB Endpoint", project.arango_endpoint)
+    table.add_row("ArangoDB Endpoint", redact_connection_string(project.arango_endpoint))
     table.add_row("ArangoDB Database", project.arango_database)
     table.add_row("Schema Snapshot ID", project.schema_snapshot_id or "[dim]none[/dim]")
 
@@ -5013,7 +5325,7 @@ def target_add(
         "http://localhost:8529", "--endpoint", help="ArangoDB endpoint", envvar="ARANGO_ENDPOINT",
     ),
     database: str = typer.Option(
-        ..., "--database", help="ArangoDB database name", envvar="ARANGO_DB",
+        ..., "--database", help="ArangoDB database name", envvar="ARANGO_DB", callback=_not_system_database,
     ),
     username: str = typer.Option(
         "root", "--username", help="ArangoDB username", envvar="ARANGO_USER",
@@ -5040,7 +5352,8 @@ def target_add(
     except ValueError as err:
         console.print(f"[red]{err}[/red]")
         raise typer.Exit(code=1)
-    console.print(f"[green]Target '{name}' registered ({endpoint}, database {database}).[/green]")
+    console.print(f"[green]Target '{name}' registered ({redact_connection_string(endpoint)}, "
+                  f"database {database}).[/green]")
 
 
 @target_app.command("list")
@@ -5054,7 +5367,8 @@ def target_list() -> None:
     for col in ("Name", "Endpoint", "Database", "Username", "Project", "Description"):
         table.add_column(col)
     for t in targets:
-        table.add_row(t.name, t.endpoint, t.database, t.username, t.project or "",
+        table.add_row(t.name, redact_connection_string(t.endpoint), t.database, t.username,
+                      t.project or "",
                       t.description)
     console.print(table)
 
@@ -5174,7 +5488,7 @@ def forge_generate(
         None,
         "--scale",
         help="Volume knobs as JSON: {\"rows\": {Entity: n}, \"relationships\": "
-        "{type: {\"distribution\": \"uniform\"|\"zipf\", \"exponent\": s, "
+        "{type: {\"distribution\": \"uniform\"|\"zipf\"|\"clustered\", \"exponent\": s, \"width\": w, "
         "\"nullRate\": p}}} (PLAN F-10)",
     ),
     bulk: bool = typer.Option(

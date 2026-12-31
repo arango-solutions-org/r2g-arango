@@ -34,7 +34,7 @@ r2g answers both.
 ## 1 · Derive a baseline ontology (deterministic)
 
 - **Table → document collection**, PK → `_key`
-- **Foreign key → edge**; **join table → edge**
+- **Foreign key → edge**; **join tables** detected and flagged
 - **50+ type coercions**, composite keys, multi-schema, partitions, PK-less safety
 
 One function turns an introspected schema into a default mapping — a reproducible baseline everything else builds on.
@@ -59,7 +59,7 @@ Every edit is a **draft**. Nothing hits the database without an explicit save.
 
 1. **Batch** — generate `arangoimport` scripts (topological order)
 2. **Stream** — direct HTTP bulk load, server-side cursors, parallel workers, `--dry-run`
-3. **CDC** — logical replication + Kafka/Debezium, configurable conflict policies
+3. **CDC** — PostgreSQL logical replication, Snowflake streams, Delta Lake change feed, Kafka/Debezium; configurable conflict policies
 
 Plus retry/backoff, progress + throughput, per-row error reporting, incremental `--since`.
 
@@ -68,7 +68,7 @@ Plus retry/backoff, progress + throughput, per-row error reporting, incremental 
 ## 4 · Govern what you migrate
 
 - **Catalog classifications** (OpenMetadata) pulled at snapshot time
-- **Sensitivity gate** at load — above-threshold fields excluded by default
+- **Sensitivity gate** — Studio loads leave above-threshold fields out by default; CDC does with `--govern`; `r2g stream` has no gate
 - **Transform-at-load masking** — hash / tokenize / redact / nullify
 - **Emitted enforcement artifacts** — classification manifest, RBAC grants, OPA/Rego stub
 
@@ -136,7 +136,7 @@ A single conceptual query fans out, joins on a **declared** cross-source key, an
 
 ```bash
 pipx install 'r2g-arango[postgres,ui]'
-r2g source add shop postgresql "$PG_CONN"
+r2g source add --name shop --type postgresql --conn "$PG_CONN"
 r2g source snapshot shop
 r2g ui        # open the Mapping Studio
 
@@ -145,6 +145,6 @@ r2g export-csi   --config mapping.yaml --schema schema.json --output shop.csi.js
 r2g export-r2rml --config mapping.yaml --schema schema.json --output shop.r2rml.ttl
 ```
 
-**GitHub** `ArthurKeen/r2g-arango` · **PyPI** `r2g-arango` · **License** Apache 2.0
+**GitHub** `arango-solutions-org/r2g-arango` · **PyPI** `r2g-arango` · **License** Apache 2.0
 
 > An educational, experimental reference implementation — not production-hardened software.

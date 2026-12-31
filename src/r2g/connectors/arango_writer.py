@@ -7,7 +7,7 @@ without writing intermediate files to disk.
 from __future__ import annotations
 
 import time
-from typing import Any, Sequence, cast
+from typing import Any, Mapping, Sequence, cast
 
 from arango import ArangoClient
 from arango.cursor import Cursor
@@ -17,7 +17,9 @@ from arango.exceptions import (
     ServerConnectionError,
 )
 
+from r2g.connectors.arango_client import open_client
 from r2g.log import get_logger
+from r2g.security import redact_connection_string, require_database
 
 logger = get_logger(__name__)
 
@@ -54,13 +56,13 @@ class ArangoWriter:
     def __init__(
         self,
         endpoint: str = "http://localhost:8529",
-        database: str = "_system",
+        database: str | None = None,
         username: str = "root",
         password: str = "",
         max_retries: int = 3,
     ) -> None:
         self.endpoint = endpoint
-        self.database_name = database
+        self.database_name = require_database(database)
         self.username = username
         self.password = password
         self.max_retries = max_retries
@@ -74,9 +76,9 @@ class ArangoWriter:
         check for and, if necessary, create the target database. No-op when
         the target is ``_system`` itself (which always exists).
         """
-        if not self.database_name or self.database_name == "_system":
+        if self.database_name == "_system":
             return
-        client = ArangoClient(hosts=self.endpoint)
+        client = open_client(ArangoClient, self.endpoint, self.password)
         try:
             sys_db = client.db(
                 "_system",
@@ -90,7 +92,7 @@ class ArangoWriter:
             client.close()
 
     def connect(self) -> StandardDatabase:
-        self._client = ArangoClient(hosts=self.endpoint)
+        self._client = open_client(ArangoClient, self.endpoint, self.password)
         self._db = self._client.db(
             self.database_name,
             username=self.username,
@@ -98,7 +100,7 @@ class ArangoWriter:
         )
         logger.info(
             "arango_connected",
-            endpoint=self.endpoint,
+            endpoint=redact_connection_string(self.endpoint),
             database=self.database_name,
         )
         return self._db
@@ -207,76 +209,169 @@ class ArangoWriter:
         document: dict[str, Any],
     ) -> dict[str, Any]:
         """Insert a single document. Retries on transient errors."""
-        return self._single_doc_op(collection_name, document, "insert")
+        return self._insert_with_retry(collection_name, document)
 
     def replace_document(
         self,
         collection_name: str,
         document: dict[str, Any],
+        *,
+        keep_fields: Sequence[str] = (),
     ) -> dict[str, Any]:
-        """Replace a single document (by _key). Retries on transient errors."""
-        return self._single_doc_op(collection_name, document, "replace")
+        """Replace a single document (by _key). Retries on transient errors.
+
+        *keep_fields* are fields *document* does not have: the stored values stay.
+
+        Raises when no document has that key, as python-arango's replace does
+        (ERR 1202, "document not found"), and returns the same metadata.
+
+        The key travels in an AQL bind variable, not the URL. This works around
+        python-arango putting the key into the URL path unescaped, which the
+        server then decodes: a key holding a percent-escape, as
+        :func:`r2g.keys.sanitize_key_component` writes for a space, ``/`` or
+        any non-ASCII character, names a different document there
+        (r2g-arango#103; python-arango#100, arangodb/arangodb#5885).
+        """
+        returning = "RETURN { _id: NEW._id, _key: NEW._key, _rev: NEW._rev, _old_rev: OLD._rev }"
+        rows: list[Any] = []
+        if keep_fields:
+            rows = self._aql_with_retry(
+                "FOR d IN @@c FILTER d._key == @doc._key "
+                f"REPLACE d WITH MERGE(KEEP(d, @keep), @doc) IN @@c {returning}",
+                {"@c": collection_name, "doc": document, "keep": list(keep_fields)},
+                "replace",
+                collection_name,
+            )
+        if not rows:  # with nothing to keep it from, this raises ERR 1202
+            rows = self._aql_with_retry(
+                f"REPLACE @doc IN @@c {returning}",
+                {"@c": collection_name, "doc": document},
+                "replace",
+                collection_name,
+            )
+        logger.debug("arango_doc_replace", collection=collection_name)
+        return cast("dict[str, Any]", rows[0])
+
+    def get_document(
+        self,
+        collection_name: str,
+        key: str,
+    ) -> dict[str, Any] | None:
+        """Return the document with this key, or None if there is none.
+
+        Read through AQL with the key in a bind variable, for the reason
+        :meth:`replace_document` gives.
+        """
+        rows = self._aql_with_retry(
+            "FOR d IN @@c FILTER d._key == @key LIMIT 1 RETURN d",
+            {"@c": collection_name, "key": key},
+            "get",
+            collection_name,
+        )
+        return cast("dict[str, Any]", rows[0]) if rows else None
+
+    def edge_keys_from(
+        self,
+        collection_name: str,
+        from_ref: str,
+        *,
+        keep: Sequence[str] = (),
+        match: Mapping[str, str] | None = None,
+    ) -> list[str]:
+        """The keys of the edges whose ``_from`` is *from_ref* and whose fields equal
+        *match*, except those in *keep*. The edge index answers it."""
+        return cast("list[str]", self._aql_with_retry(
+            "FOR e IN @@c FILTER e._from == @from AND e._key NOT IN @keep "
+            "FILTER MATCHES(e, @match) RETURN e._key",
+            {"@c": collection_name, "from": from_ref, "keep": list(keep),
+             "match": dict(match or {})},
+            "edge_keys_from",
+            collection_name,
+        ))
 
     def delete_document(
         self,
         collection_name: str,
         key: str,
     ) -> bool:
-        """Delete a single document by _key. Returns True if deleted."""
+        """Delete a single document by _key.
+
+        Returns True if a document was deleted and False if none had that key.
+        Deletes through :meth:`delete_keys`, so the key travels in a bind
+        variable, for the reason :meth:`replace_document` gives.
+        """
+        deleted = self.delete_keys(collection_name, [key]) > 0
+        logger.debug("arango_doc_deleted", collection=collection_name, deleted=deleted)
+        return deleted
+
+    def delete_keys(self, collection_name: str, keys: Sequence[str]) -> int:
+        """Delete the documents with these keys, ignoring any that are missing.
+
+        Returns how many were deleted. Retries on transient errors; deleting is
+        idempotent, so a retry after a partial success is harmless.
+        """
+        if not keys:
+            return 0
+        rows = self._aql_with_retry(
+            "FOR k IN @keys REMOVE k IN @@c OPTIONS { ignoreErrors: true } "
+            "RETURN OLD._key",
+            {"@c": collection_name, "keys": list(keys)},
+            "delete_keys",
+            collection_name,
+        )
+        deleted = sum(1 for k in rows if k is not None)
+        logger.debug("arango_keys_deleted", collection=collection_name,
+                     requested=len(keys), deleted=deleted)
+        return deleted
+
+    def _aql_with_retry(
+        self,
+        query: str,
+        bind_vars: dict[str, Any],
+        op: str,
+        collection_name: str,
+    ) -> list[Any]:
+        """Run one AQL statement and return its results, retrying transient errors."""
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                coll = self.db.collection(collection_name)
-                coll.delete(key, ignore_missing=True)
-                logger.debug(
-                    "arango_doc_deleted",
-                    collection=collection_name,
-                    key=key,
-                )
-                return True
+                cursor = self.db.aql.execute(query, bind_vars=bind_vars)
+                return list(cast("Cursor", cursor))
             except Exception as exc:
                 last_exc = exc
                 if attempt < self.max_retries and self._is_retryable(exc):
                     wait = 2**attempt
-                    logger.warning(
-                        "arango_delete_retry",
-                        collection=collection_name,
-                        key=key,
-                        attempt=attempt + 1,
-                        wait_seconds=wait,
-                    )
+                    logger.warning(f"arango_{op}_retry", collection=collection_name,
+                                   attempt=attempt + 1, wait_seconds=wait)
                     time.sleep(wait)
                 else:
                     raise
         raise last_exc  # type: ignore[misc]
 
-    def _single_doc_op(
+    def _insert_with_retry(
         self,
         collection_name: str,
         document: dict[str, Any],
-        op: str,
     ) -> dict[str, Any]:
-        """Execute a single-document insert or replace with retry."""
+        """Insert a single document, retrying transient errors.
+
+        Insert sends the key in the request body, so it reaches any key; replace
+        and delete go through AQL instead (see :meth:`replace_document`).
+        """
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 coll = self.db.collection(collection_name)
-                if op == "insert":
-                    result = coll.insert(document, overwrite=False, silent=False)
-                else:
-                    result = coll.replace(document, silent=False)
-                logger.debug(
-                    f"arango_doc_{op}",
-                    collection=collection_name,
-                    key=document.get("_key"),
-                )
+                result = coll.insert(document, overwrite=False, silent=False)
+                # Without the key, which for a table with no identity is the whole row.
+                logger.debug("arango_doc_insert", collection=collection_name)
                 return result  # type: ignore[return-value]
             except Exception as exc:
                 last_exc = exc
                 if attempt < self.max_retries and self._is_retryable(exc):
                     wait = 2**attempt
                     logger.warning(
-                        f"arango_{op}_retry",
+                        "arango_insert_retry",
                         collection=collection_name,
                         attempt=attempt + 1,
                         wait_seconds=wait,
@@ -302,7 +397,7 @@ class ArangoWriter:
         if delta.operation == ArangoOperation.INSERT:
             self.insert_document(delta.collection, delta.document)
         elif delta.operation == ArangoOperation.REPLACE:
-            self.replace_document(delta.collection, delta.document)
+            self.replace_document(delta.collection, delta.document, keep_fields=delta.keep_fields)
         elif delta.operation == ArangoOperation.DELETE:
             if delta.effective_key:
                 self.delete_document(delta.collection, delta.effective_key)

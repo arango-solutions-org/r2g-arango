@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
+
+import pytest
 
 from r2g.cdc.models import ChangeOperation
 from r2g.cdc.parsers import TestDecodingParser, Wal2JsonParser
@@ -35,7 +38,7 @@ class TestTestDecodingInsert:
         evt = p.parse_message(msg)
         assert evt is not None
         assert evt.new_row["id"] == 42
-        assert evt.new_row["price"] == 19.99
+        assert evt.new_row["price"] == Decimal("19.99")  # exact, as a load reads it
         assert evt.new_row["active"] is True
         assert evt.new_row["name"] == "Widget"
 
@@ -162,6 +165,64 @@ class TestTestDecodingEdgeCases:
         assert evt.schema_name == "myschema"
 
 
+class TestTestDecodingQuotesAndTypes:
+    """Lines as PostgreSQL 16 prints them (tests/integration/test_pg_capture_live.py runs it)."""
+
+    def _row(self, columns: str) -> dict:
+        evt = TestDecodingParser().parse_message(f"table public.t: INSERT: {columns}")
+        assert evt is not None and evt.new_row is not None
+        return evt.new_row
+
+    @pytest.mark.parametrize("printed, name", [
+        ('"Order"', "Order"),
+        ('"order"', "order"),
+        ('"two words"', "two words"),
+        ('"dot.ted"', "dot.ted"),
+        ('"say ""hi"""', 'say "hi"'),
+    ])
+    def test_a_quoted_table_name_is_the_name_without_quotes(self, printed, name):
+        evt = TestDecodingParser().parse_message(f'table "My Schema".{printed}: DELETE: id[integer]:1')
+        assert evt is not None
+        assert (evt.schema_name, evt.table_name, evt.old_row) == ("My Schema", name, {"id": 1})
+
+    def test_quoted_column_names(self):
+        assert self._row('"Name"[text]:\'a\' "br[a]c]:k"[text]:\'b\' "q""q"[integer]:3') == {
+            "Name": "a", "br[a]c]:k": "b", 'q"q': 3}
+
+    def test_arrays_keep_their_element_type(self):
+        assert self._row("tags[text[]]:'{a,\"b,c\",NULL}' nums[integer[]]:'{1,2}' id[integer]:7") == {
+            "tags": ["a", "b,c", None], "nums": [1, 2], "id": 7}
+
+    def test_text_that_looks_like_an_array_stays_text(self):
+        assert self._row("note[text]:'{a,b}'") == {"note": "{a,b}"}
+
+    def test_bits(self):
+        assert self._row("b[bit]:B'0101' v[bit varying]:B'' id[integer]:1") == {
+            "b": "0101", "v": "", "id": 1}
+
+    def test_a_value_holding_new_tuple_does_not_split_the_rows(self):
+        evt = TestDecodingParser().parse_message(
+            "table public.t: UPDATE: old-key: id[integer]:1 note[text]:'new-tuple: id[integer]:9' "
+            "new-tuple: id[integer]:1 note[text]:'x'")
+        assert evt is not None
+        assert evt.old_row == {"id": 1, "note": "new-tuple: id[integer]:9"}
+        assert evt.new_row == {"id": 1, "note": "x"}
+
+    def test_no_tuple_data(self):
+        evt = TestDecodingParser().parse_message("table public.t: DELETE: (no-tuple-data)")
+        assert evt is not None and evt.old_row == {}
+
+    def test_a_truncate_is_reported(self, monkeypatch):
+        warned = []
+        monkeypatch.setattr("r2g.cdc.parsers.logger.warning", lambda event, **k: warned.append((event, k["table"])))
+        assert TestDecodingParser().parse_message('table public."Order": TRUNCATE: (no-flags)') is None
+        assert warned == [("cdc_truncate_not_carried", "Order")]
+        warned.clear()
+        several = 'table public.a, public."b, c: d", s.e: TRUNCATE: restart_seqs cascade'
+        assert TestDecodingParser().parse_message(several) is None
+        assert warned == [("cdc_truncate_not_carried", t) for t in ("a", "b, c: d", "e")]
+
+
 # ======================================================================
 # wal2json parser
 # ======================================================================
@@ -188,6 +249,18 @@ class TestWal2JsonInsert:
         assert evt.new_row == {"id": 1, "name": "Alice"}
         assert evt.transaction_id == 42
         assert evt.lsn == "0/100"
+
+
+class TestWal2JsonArrays:
+    def test_arrays_keep_their_element_type(self):
+        part = {"names": ["id", "nums"], "types": ["integer", "integer[]"], "values": [1, "{1,NULL}"]}
+        msg = json.dumps({"change": [{
+            "kind": "update", "schema": "public", "table": "t",
+            **{f"column{k}": v for k, v in part.items()},
+            "oldkeys": {f"key{k}": v for k, v in part.items()},
+        }]})
+        (evt,) = Wal2JsonParser().parse_message(msg)
+        assert evt.new_row == evt.old_row == {"id": 1, "nums": [1, None]}
 
 
 class TestWal2JsonUpdate:
@@ -279,7 +352,7 @@ class TestWal2JsonEdgeCases:
     def test_unknown_kind_skipped(self):
         p = Wal2JsonParser()
         data = json.dumps({
-            "change": [{"kind": "truncate", "schema": "public", "table": "users"}],
+            "change": [{"kind": "message", "transactional": True, "prefix": "p", "content": "hello"}],
         })
         events = p.parse_message(data)
         assert events == []
@@ -289,3 +362,39 @@ class TestWal2JsonEdgeCases:
         data = json.dumps({"change": []})
         events = p.parse_message(data)
         assert events == []
+
+
+class TestWal2JsonFormat2:
+    """Messages wal2json 2.7 sent from PostgreSQL 16, shortened."""
+
+    COLUMNS = (
+        '{"name":"id","type":"integer","value":1},{"name":"n","type":"numeric(10,2)","value":12.50},'
+        '{"name":"by","type":"bytea","value":"00ff"},{"name":"a","type":"integer[]","value":"{1,NULL}"},'
+        '{"name":"Weird \\"N","type":"text","value":"w"},{"name":"nn","type":"text","value":null}')
+    ROW = {"id": 1, "n": Decimal("12.50"), "by": b"\x00\xff", "a": [1, None], 'Weird "N': "w", "nn": None}
+    IDENTITY = '"identity":[{"name":"id","type":"integer","value":1}]'
+
+    @pytest.mark.parametrize("message, operation, new, old", [
+        (f'{{"action":"I","schema":"public","table":"ty","columns":[{COLUMNS}]}}',
+         ChangeOperation.INSERT, ROW, None),
+        (f'{{"action":"U","schema":"public","table":"ty","columns":[{COLUMNS}],{IDENTITY}}}',
+         ChangeOperation.UPDATE, ROW, {"id": 1}),
+        (f'{{"action":"D","schema":"public","table":"ty",{IDENTITY}}}',
+         ChangeOperation.DELETE, None, {"id": 1}),
+    ], ids=["insert", "update", "delete"])
+    def test_a_change(self, message, operation, new, old):
+        (evt,) = Wal2JsonParser().parse_message(message, lsn="0/1")
+        assert (evt.operation, evt.table_name, evt.schema_name, evt.lsn) == (operation, "ty", "public", "0/1")
+        assert repr(evt.new_row) == repr(new) and evt.old_row == old
+
+    @pytest.mark.parametrize("message, warned", [
+        ('{"action":"T","schema":"public","table":"a"}', [("cdc_truncate_not_carried", "a")]),
+        ('{"action":"B"}', []),
+        ('{"action":"C"}', []),
+        ('{"action":"M","transactional":true,"prefix":"p","content":"hello"}', []),
+    ], ids=["truncate", "begin", "commit", "message"])
+    def test_what_is_not_a_row(self, monkeypatch, message, warned):
+        seen: list[tuple[str, str]] = []
+        monkeypatch.setattr("r2g.cdc.parsers.logger.warning", lambda event, **k: seen.append((event, k["table"])))
+        assert Wal2JsonParser().parse_message(message) == []
+        assert seen == warned

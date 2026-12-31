@@ -318,6 +318,8 @@ CHANGED: dict[str, Any] = {
     "CollectionMapping.term": LIB + "Volume",
     "CollectionMapping.field_terms": {"title": LIB + "title"},
     "CollectionMapping.key_fields": ["isbn"],
+    "CollectionMapping.soft_delete": {"column": "withdrawn", "action": "keep"},
+    "CollectionMapping.insert_only": True,
     "EdgeDefinition.edge_collection": "authored",
     "EdgeDefinition.from_collection": "loans",
     "EdgeDefinition.to_collection": "members",
@@ -1062,7 +1064,7 @@ def test_creating_reads_no_mapping_from_another_projects_folder(cp, tmp_path):
     other = catalog_dir / "projects" / "payroll" / "mapping.yaml"
     other.parent.mkdir(parents=True)
     other.write_text(yaml.safe_dump(library()))
-    catalog.create_project("payroll", "library-csv", str(other))
+    catalog.create_project("payroll", "library-csv", str(other), arango_database="graphdb")
     client = TestClient(create_app(catalog_dir=str(catalog_dir), host="0.0.0.0"))
     body = {"name": "library-catalog", "source_name": "library-csv",
             "mapping_config_path": str(other), "arango_database": "library"}
@@ -1209,7 +1211,7 @@ class _Client:
     def __init__(self, fails: Exception | None, graph: list[dict[str, Any]] | None):
         self.fails, self.graph, self.closed = fails, graph, False
 
-    def __call__(self, hosts: str) -> "_Client":
+    def __call__(self, hosts: str, http_client: Any = None) -> "_Client":
         return self
 
     def db(self, *args: Any, **kwargs: Any) -> Any:

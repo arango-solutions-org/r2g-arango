@@ -23,6 +23,8 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -37,14 +39,22 @@ from r2g.catalog import (
     OntologyDependencyError,
     validate_project_name,
 )
-from r2g.config import ConfigManager, validate_config
+from r2g.config import ConfigManager, unloaded_tables, validate_config
 from r2g.connectors.arango_writer import ArangoWriter
+from r2g.env_refs import (
+    ENV_REFS_ENV,
+    EnvRefError,
+    arango_password_for,
+    expand_env_vars,
+    may_read,
+    resolve_token,
+)
 from r2g.generators.arangoimport import (
     ArangoImportGenerator,
     CsvImportGenerator,
     ImportCommandSpec,
 )
-from r2g.log import get_logger
+from r2g.log import ensure_logging, get_logger
 from r2g.ontology_import import (
     MAX_ONTOLOGY_FILE_BYTES,
     OntologyImportError,
@@ -54,7 +64,15 @@ from r2g.ontology_import import (
     load_normalized_ontology,
     remove_ontology_bundle,
 )
-from r2g.security import LOOPBACK_HOSTS, resolve_env_ref
+from r2g.security import (
+    LOOPBACK_HOSTS,
+    is_system_database,
+    redact,
+    redact_asset_dump,
+    redact_project_dump,
+    resolve_env_ref,
+    secrets_in,
+)
 from r2g.security import redact_source_dump as _redact_source
 from r2g.security import redact_target_dump as _redact_target
 from r2g.streaming.pipeline import StreamingPipeline
@@ -85,9 +103,14 @@ def _graph_state(endpoint: str, database: str, username: str, password: str,
     from arango import ArangoClient
     from arango.exceptions import ArangoServerError
 
+    from r2g.connectors.arango_client import open_client
     from r2g.mapping_changes import GraphState
 
-    client = ArangoClient(hosts=endpoint)
+    try:
+        client = open_client(ArangoClient, endpoint, password)
+    except Exception as exc:
+        logger.warning("load_target_unreadable", error_type=type(exc).__name__)
+        return None
     try:
         db = client.db(database, username=username, password=password)
         try:
@@ -110,9 +133,14 @@ def _redact_dlq_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """Mask source-row VALUES in a DLQ entry returned to API clients.
 
     Failed rows can contain PII; expose only which fields were present (and the
-    error/collection metadata needed to debug), not their values.
+    error/collection metadata needed to debug), not their values. ArangoDB's own error
+    quotes the whole document it rejected, so that part is left out too.
     """
-    out = dict(entry)
+    from r2g.dlq import without_document
+
+    out = {k: v for k, v in entry.items() if k != "detail"}
+    if isinstance(out.get("error"), str):
+        out["error"] = without_document(out["error"])
     row = out.get("row")
     if isinstance(row, dict):
         out["row_fields"] = sorted(row.keys())
@@ -334,7 +362,20 @@ def create_app(
     token is required on all ``/api`` routes (except ``/api/health`` and the SSE
     ``/stream`` endpoints, which are gated by their unguessable load id).
     """
+    ensure_logging()
     app = FastAPI(title="Relational-to-Graph Studio", version="0.1.0")
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI's own handler repeats the request body it refused (``"input"``),
+        # connection strings and passwords included.
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @app.exception_handler(EnvRefError)
+    async def _env_ref_error(request: Request, exc: EnvRefError):
+        # Names a variable and the setting that lists it, never a value.
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     # ── CORS: same-origin only by default (the bundled UI is same-origin). ──
     cors_origins = [o.strip() for o in os.environ.get("R2G_CORS_ORIGINS", "").split(",") if o.strip()]
@@ -402,11 +443,12 @@ def create_app(
     if require_auth:
         @app.middleware("http")
         async def _require_token(request: Request, call_next):
-            path = request.url.path
+            # The path the router will match, as in the control-plane check above.
+            path = get_route_path(request.scope)
             protected = (
                 path.startswith("/api/")
                 and path != "/api/health"
-                and not path.endswith("/stream")
+                and not _STREAM_ROUTE.match(path)
             )
             if protected and request.method != "OPTIONS":
                 if request.headers.get("authorization", "") != f"Bearer {token}":
@@ -448,7 +490,7 @@ def create_app(
         entry = _running_loads.get(load_id)
         return entry if entry is not None and entry.get("project") == name else None
 
-    def _target_at(endpoint: str, database: str) -> Any:
+    def _target_at(endpoint: str, database: str | None) -> Any:
         """The registered target at ``endpoint`` and ``database``, if any."""
         for _tgt in catalog.list_targets():
             if (_tgt.endpoint.rstrip("/") == (endpoint or "").rstrip("/")
@@ -456,14 +498,16 @@ def create_app(
                 return _tgt
         return None
 
-    def _resolve_target(project: Any) -> tuple[str, str, str, str]:
+    def _resolve_target(project: Any, *, connect: bool = True) -> tuple[str, str, str, str]:
         """Resolve (endpoint, database, username, password) for a project's target.
 
         Prefers an explicitly linked target, then a target matching the project's
         endpoint+database. Outside a control plane it falls back to the project fields +
-        the server's env credentials, which are the local user's own. Under one it never
-        does: a request does not get to send the server's credentials anywhere, so a
-        project with no registered target cannot write.
+        the server's env credentials, the password only for the server's own
+        ``ARANGO_ENDPOINT`` (or raises EnvRefError, unless ``connect`` is false: the caller
+        uses no password). Under one it never does: a request does not get
+        to send the server's credentials anywhere, so a project with no registered target
+        cannot write.
         """
         target = _project_target(catalog, project)
         if governed and target is not None and target.project not in (None, project.name):
@@ -480,11 +524,12 @@ def create_app(
             project.arango_endpoint,
             project.arango_database,
             os.environ.get("ARANGO_USER", "root"),
-            os.environ.get("ARANGO_PASSWORD", ""),
+            arango_password_for(project.arango_endpoint or "") if connect else "",
         )
 
     def _snapshot_for_project(project: Any) -> Any:
-        """Return the exact source snapshot a project was reviewed against."""
+        """The source snapshot a project was reviewed against, with the classifications
+        its source has been given since (:meth:`CatalogManager.get_project_snapshot`)."""
         snapshot_id = str(getattr(project, "schema_snapshot_id", "") or "")
         if not snapshot_id:
             raise HTTPException(
@@ -494,8 +539,8 @@ def create_app(
                     "the latest snapshot before continuing"
                 ),
             )
-        snapshot = catalog.get_snapshot(snapshot_id)
-        if snapshot is None or snapshot.source_name != project.source_name:
+        snapshot = catalog.get_project_snapshot(project)
+        if snapshot is None:
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -664,6 +709,19 @@ def create_app(
                 },
             )
 
+        optional = "SNOWFLAKE_PRIVATE_KEY_FILE_PWD"
+        named = [*required, *([optional] if os.environ.get(optional) else [])]
+        unlisted = [name for name in named if not may_read(name)]
+        if unlisted:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "snowflake_environment_unlisted",
+                    "unlisted": unlisted,
+                    "message": f"Add {','.join(unlisted)} to {ENV_REFS_ENV} and restart Studio.",
+                },
+            )
+
         project = catalog.get_project(PROJECT_NAME)
         target = None
         if body.target_name:
@@ -688,7 +746,7 @@ def create_app(
                     "targets": [t.name for t in catalog.list_targets()],
                 },
             )
-        if target.database.strip().lower() == "_system":
+        if is_system_database(target.database):
             raise HTTPException(
                 status_code=400,
                 detail="The Customer 360 demo requires a dedicated ArangoDB database, not _system.",
@@ -1024,7 +1082,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                sampler = source_value_sampler(source, snap, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
@@ -1032,6 +1090,8 @@ def create_app(
                         source_type=normalize_source_type(source.source_type),
                         note="value-overlap sampling supports PostgreSQL and CSV; name heuristic still runs",
                     )
+            except EnvRefError:
+                raise
             except Exception as err:  # noqa: BLE001
                 logger.warning("fk_infer_sampler_init_failed", error=str(err))
 
@@ -1109,7 +1169,9 @@ def create_app(
                     )
                     continue
                 try:
-                    sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                    sampler = source_value_sampler(source, snap, req.sample_limit)
+                except EnvRefError:
+                    raise
                 except Exception as err:  # noqa: BLE001
                     logger.warning(
                         "xsk_sampler_init_failed", source=source_name, error=str(err)
@@ -1166,7 +1228,7 @@ def create_app(
         sampler_used = False
         if req.sample:
             try:
-                sampler = source_value_sampler(source, snap.pg_schema, req.sample_limit)
+                sampler = source_value_sampler(source, snap, req.sample_limit)
                 sampler_used = sampler is not None
                 if sampler is None:
                     logger.info(
@@ -1174,6 +1236,8 @@ def create_app(
                         source_type=normalize_source_type(source.source_type),
                         note="value sampling supports PG/MySQL/SQL Server/CSV; structural detectors still run",
                     )
+            except EnvRefError:
+                raise
             except Exception as err:  # noqa: BLE001
                 logger.warning("denorm_sampler_init_failed", error=str(err))
 
@@ -1226,7 +1290,8 @@ def create_app(
             from r2g.connectors.postgres import preview_table_rows
 
             schema_name = snap.pg_schema or "public"
-            rows = preview_table_rows(source.connection_string, schema_name, table, limit)
+            rows = preview_table_rows(
+                expand_env_vars(source.connection_string), schema_name, table, limit)
             return {"table": table, "rows": rows, "count": len(rows)}
         except HTTPException:
             raise
@@ -1412,14 +1477,14 @@ def create_app(
         if governed:  # only the one the control-plane project opens here
             opens = request.state.cp_project.opens
             projects = [p for p in projects if p.name == opens]
-        return [p.model_dump() for p in projects]
+        return [redact_project_dump(p.model_dump()) for p in projects]
 
     @app.get("/api/projects/{name}")
     async def get_project(name: str):
         project = catalog.get_project(name)
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
-        return project.model_dump()
+        return redact_project_dump(project.model_dump())
 
     @app.post("/api/projects/{name}/rebase-snapshot")
     async def rebase_project_snapshot(
@@ -1643,7 +1708,7 @@ def create_app(
                                            safe_path.read_text(encoding="utf-8"))
             for item in seed_items:
                 seeded.record(item, after=after, background=background)
-        return project.model_dump()
+        return redact_project_dump(project.model_dump())
 
     @app.patch("/api/projects/{name}")
     async def update_project_metadata(name: str, body: ProjectUpdateRequest, request: Request,
@@ -1665,7 +1730,7 @@ def create_app(
                     status_code=404,
                     detail=f"Target '{fields['target_name']}' not found",
                 )
-            if target.database.lower() == "_system":
+            if is_system_database(target.database):
                 raise HTTPException(
                     status_code=400,
                     detail="Projects require a dedicated target database, not '_system'",
@@ -1684,7 +1749,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(e))
         if g is not None:
             g.record(details, background=background)
-        return project.model_dump()
+        return redact_project_dump(project.model_dump())
 
     @app.delete("/api/projects/{name}")
     async def delete_project(name: str):
@@ -1801,7 +1866,7 @@ def create_app(
                 config = body.mapping
                 mapping_source = "draft"
 
-            issues = validate_config(snap.schema_data, config)
+            issues = validate_config(snap.schema_data, config, for_load=True)
             if issues:
                 raise HTTPException(
                     status_code=422,
@@ -1811,7 +1876,7 @@ def create_app(
                     },
                 )
 
-            endpoint, database, username, _password = _resolve_target(project)
+            endpoint, database, username, _ = _resolve_target(project, connect=False)
             generator: ArangoImportGenerator | CsvImportGenerator
             if body.mode == "jsonl":
                 generator = ArangoImportGenerator(
@@ -1821,6 +1886,7 @@ def create_app(
                     username=username,
                     password="",
                     data_dir=body.artifact_dir or "./output",
+                    loader=body.loader,
                 )
             else:
                 generator = CsvImportGenerator(
@@ -1831,6 +1897,7 @@ def create_app(
                     username=username,
                     password="",
                     data_dir=body.artifact_dir or "./dumps",
+                    loader=body.loader,
                 )
             plan = generator.build_plan(
                 graph_name=name,
@@ -1910,7 +1977,8 @@ def create_app(
         try:
             config = ConfigManager.load_config(project.mapping_config_path)
             issues = validate_config(snap.schema_data, config)
-            return {"valid": len(issues) == 0, "issues": issues}
+            return {"valid": len(issues) == 0, "issues": issues,
+                    "warnings": unloaded_tables(config)}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -1927,7 +1995,8 @@ def create_app(
         try:
             draft_config = MappingConfig.model_validate(body)
             issues = validate_config(snap.schema_data, draft_config)
-            return {"valid": len(issues) == 0, "issues": issues}
+            return {"valid": len(issues) == 0, "issues": issues,
+                    "warnings": unloaded_tables(draft_config)}
         except Exception as e:
             # Surface the exception as a validation issue rather than a 500
             return {"valid": False, "issues": [f"Draft parse error: {e}"]}
@@ -2012,7 +2081,7 @@ def create_app(
         new_config = ConfigManager.load_config(project.mapping_config_path)
         # Checked as a load checks it: an expression that cannot be evaluated here would
         # otherwise be sent to ArangoDB as AQL, unchecked by the gate or the policy.
-        issues = validate_config(snap.schema_data, new_config)
+        issues = validate_config(snap.schema_data, new_config, for_load=True)
         if issues:
             raise HTTPException(status_code=400, detail={"validation_errors": issues})
         # The same gate as a load: what was loaded is the gated mapping, so the saved one
@@ -2040,8 +2109,9 @@ def create_app(
             written = migration_items(plan.actions, old_config, new_config)
             g = await _govern(request, name, "data.migrate", written)
 
-        arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(project)
-        if (arango_database or "").strip().lower() == "_system":
+        arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(
+            project, connect=not body.dry_run)
+        if is_system_database(arango_database):
             raise HTTPException(status_code=400, detail="Refusing to migrate the '_system' database.")
 
         writer = ArangoWriter(
@@ -2065,6 +2135,8 @@ def create_app(
                     schema_name=snap.pg_schema,
                     source_params=source.source_params,
                 )
+            except EnvRefError:
+                raise
             except Exception as e:
                 logger.warning("migrate_source_unavailable", error=str(e))
 
@@ -2490,7 +2562,7 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to load mapping config: {e}")
 
-        issues = validate_config(snap.schema_data, config)
+        issues = validate_config(snap.schema_data, config, for_load=True)
         if issues:
             raise HTTPException(status_code=400, detail={"validation_errors": issues})
 
@@ -2568,14 +2640,10 @@ def create_app(
         except OSError as e:
             logger.warning("lineage_manifest_write_failed", project=name, error=str(e))
 
-        load_record = catalog.start_load(project_name=name, load_type="streaming")
-        load_id = load_record.id
-
         arango_endpoint, arango_database, arango_username, arango_password = _resolve_target(project)
 
         # Never load into the ArangoDB system database; it is not a data graph.
-        if (arango_database or "").strip().lower() == "_system":
-            catalog.complete_load(load_id, 0, 0, [], "failed")
+        if is_system_database(arango_database):
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -2605,21 +2673,27 @@ def create_app(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=_safe_detail(e))
 
-        pipeline = StreamingPipeline(
-            source_connector=source_connector,
-            arango_writer=writer,
-            schema=snap.schema_data,
-            config=config,
-            batch_size=body.batch_size,
-            on_duplicate=body.on_duplicate,
-            pg_schema=snap.pg_schema,
-            dry_run=body.dry_run,
-            drop_collections=body.drop_collections,
-            workers=body.workers,
-            include_tables=set(body.include_tables) if body.include_tables else None,
-            exclude_tables=set(body.exclude_tables) if body.exclude_tables else None,
-            dlq=_dead_letters(name, load_id),
-        )
+        # Recorded once nothing above can refuse it: a refused load is not a running one.
+        load_id = catalog.start_load(project_name=name, load_type="streaming").id
+        try:
+            pipeline = StreamingPipeline(
+                source_connector=source_connector,
+                arango_writer=writer,
+                schema=snap.schema_data,
+                config=config,
+                batch_size=body.batch_size,
+                on_duplicate=body.on_duplicate,
+                pg_schema=snap.pg_schema,
+                dry_run=body.dry_run,
+                drop_collections=body.drop_collections,
+                workers=body.workers,
+                include_tables=set(body.include_tables) if body.include_tables else None,
+                exclude_tables=set(body.exclude_tables) if body.exclude_tables else None,
+                dlq=_dead_letters(name, load_id),
+            )
+        except Exception as e:  # its dead-letter folder cannot be made, say
+            catalog.complete_load(load_id, 0, 0, [], "failed", error_message=_safe_detail(e))
+            raise
 
         progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
 
@@ -2646,15 +2720,24 @@ def create_app(
                 import traceback as _tb
 
                 err_type = type(exc).__name__
-                err_msg = str(exc) or err_type
-                # Keep the full traceback server-side only; never stream it to
-                # clients (it leaks paths/internals). Clients get type + message.
+                # Shown to clients and kept in the load history: the endpoint and the
+                # source's connection string stay out of it.
+                err_msg = redact(str(exc), [
+                    *secrets_in(arango_endpoint, {"password": arango_password}),
+                    *secrets_in(source.connection_string,
+                                # with its $VAR references filled in
+                                getattr(source_connector, "connection_string", None),
+                                source_type=source.source_type or "postgresql"),
+                ]) or err_type
+                # Keep the call stack server-side only; never stream it to clients (it
+                # leaks paths/internals), who get type + message. The stack alone, not
+                # format_exc(): that repeats every chained exception's message unmasked.
                 logger.error(
                     "load_pipeline_failed",
                     load_id=load_id,
                     error_type=err_type,
                     error=err_msg,
-                    traceback=_tb.format_exc(),
+                    traceback="".join(_tb.format_tb(exc.__traceback__)),
                 )
                 progress_queue.put(
                     {
@@ -2807,10 +2890,18 @@ def create_app(
 
     @app.post("/api/targets", status_code=201)
     async def add_target(body: TargetCreateRequest):
+        endpoint = body.endpoint
+        if body.endpoint_from:
+            # The form shows another target's endpoint masked, so it names that target.
+            other = catalog.get_target(body.endpoint_from)
+            if other is None:
+                raise HTTPException(status_code=404,
+                                    detail=f"Target '{body.endpoint_from}' not found")
+            endpoint = other.endpoint
         try:
             target = catalog.add_target(
                 name=body.name,
-                endpoint=body.endpoint,
+                endpoint=endpoint,
                 database=body.database,
                 username=body.username,
                 password=body.password,
@@ -2847,11 +2938,9 @@ def create_app(
     # ── External data catalogs (Phase 8b) ──────────────────────────────
 
     def _redact_catalog(dump: dict) -> dict:
-        from r2g.security import redact_for_display
+        from r2g.security import redact_catalog_dump
 
-        out = dict(dump)
-        out["token"] = redact_for_display(out.get("token") or "")
-        return out
+        return redact_catalog_dump(dump)
 
     def _build_catalog_provider(name: str):
         from r2g.catalogs.base import create_catalog_provider
@@ -2859,7 +2948,7 @@ def create_app(
         cfg = catalog.get_catalog(name)
         if cfg is None:
             raise HTTPException(status_code=404, detail=f"Catalog '{name}' not found")
-        token = resolve_env_ref(cfg.token) if cfg.token else None
+        token = resolve_token(cfg.token) if cfg.token else None
         return create_catalog_provider(
             cfg.provider_type, cfg.endpoint, name=cfg.name, token=token, params=cfg.params
         )
@@ -2908,7 +2997,7 @@ def create_app(
             raise
         except Exception as e:
             raise HTTPException(status_code=502, detail=_safe_detail(e))
-        return [a.model_dump() for a in assets]
+        return [redact_asset_dump(a.model_dump()) for a in assets]
 
     @app.post("/api/catalogs/{name}/import-source", status_code=201)
     async def import_catalog_source(name: str, body: CatalogImportRequest):
@@ -2977,7 +3066,8 @@ class ProjectCreateRequest(BaseModel):
     # imported. The persisted location is always derived server-side.
     mapping_config_path: str = ""
     arango_endpoint: str = "http://localhost:8529"
-    arango_database: str = "_system"
+    #: Required unless ``target_name`` supplies it.
+    arango_database: str | None = None
     mapping_name: str = ""
     mapping_description: str = ""
     #: A registered target to write to; its endpoint and database replace the two above.
@@ -3004,6 +3094,7 @@ class ArangoImportPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["jsonl", "csv"] = "jsonl"
+    loader: Literal["arangoimport", "arangox"] = "arangoimport"
     scope: Literal["all", "collection", "edge"] = "all"
     mapping_id: str | None = None
     mapping: MappingConfig | None = None
@@ -3079,7 +3170,9 @@ class ApplyOntologyRequest(BaseModel):
 class TargetCreateRequest(BaseModel):
     name: str
     endpoint: str = "http://localhost:8529"
-    database: str = "_system"
+    #: A registered target to take the endpoint from, in place of ``endpoint``.
+    endpoint_from: str | None = None
+    database: str = Field(pattern=r"\S")
     username: str = "root"
     password: str = ""
     description: str = ""

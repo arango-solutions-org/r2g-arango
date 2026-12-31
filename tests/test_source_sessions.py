@@ -275,6 +275,18 @@ class TestPostgresSessionSmoke:
         assert table.schema_name == "sales"
         assert table.qualified_name() == '"sales"."orders"'
 
+    def test_process_table_drops_a_key_with_a_column_the_login_cannot_read(self):
+        # pg_catalog names the whole key; information_schema.columns lists only what is granted.
+        cur = MagicMock()
+        cur.fetchall.side_effect = [
+            [{"column_name": "line", "data_type": "integer", "is_nullable": "NO"}],
+            [{"column_name": "orderid"}, {"column_name": "line"}],
+            [],
+        ]
+        table = PostgresConnector("postgresql://localhost/x")._process_table(cur, "lines")
+        assert table.primary_key == []
+        assert not table.columns[0].is_primary_key
+
     def test_open_session_on_connector_returns_postgres_session(self):
         c = PostgresConnector("postgresql://localhost/x", schema_name="foo")
         s = c.open_session()

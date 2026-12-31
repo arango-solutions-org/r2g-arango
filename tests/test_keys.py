@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from r2g.keys import sanitize_key_component
+import pytest
+
+from r2g.keys import row_key, sanitize_key_component
 from r2g.transformers.edge_transformer import EdgeTransformer
 from r2g.transformers.node_transformer import NodeTransformer
 from r2g.types import Column, EdgeDefinition, Table
@@ -130,3 +132,15 @@ class TestKeylessTableGetsEdges:
         )
         nt = NodeTransformer(table)
         assert nt.transform_row({"a": "x_y", "b": "z"})["_key"] == nt.transform_row({"a": "x", "b": "y_z"})["_key"]
+
+
+@pytest.mark.parametrize("key_fields", [None, ["email"]])
+def test_a_missing_key_error_names_the_column_and_no_value(key_fields):
+    """The text reaches logs, load history and the API; the row holds columns the mapping
+    or the sensitivity gate leaves out."""
+    table = Table(name="people", primary_key=["id"], columns=[
+        Column(name="id", data_type="integer"), Column(name="email", data_type="text"),
+        Column(name="ssn", data_type="text")])
+    with pytest.raises(ValueError) as err:
+        row_key(table, {"id": None, "email": None, "ssn": "999-88-7777"}, "_", key_fields=key_fields)
+    assert str(err.value) == f"Row missing key value for column '{(key_fields or ['id'])[0]}'"

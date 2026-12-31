@@ -12,6 +12,11 @@ set the fabric's scale program turns, and the only one:
   ``exponent`` ``s > 0``, under which the parent of rank ``k`` is picked with
   probability proportional to ``1 / k**s``. Rank ``k`` is parent ``id`` ``k``,
   so parent 1 is the busiest. The mean fan-out is unchanged; its spread is not.
+  Or ``clustered`` with a ``width`` in ``(0, 1]``, a share of the parent's
+  rows: child ``i`` of ``C`` picks uniformly among the ``round(width * P)``
+  parents (at least one) centred on parent ``ceil(i * P / C)``, so a range of
+  child keys points at a narrow range of parent keys (#194). Refused on a
+  self-link.
 - ``relationships[<type>].nullRate`` — the share of children with no parent at
   all (a NULL foreign key). A relationship with a positive rate gets a
   nullable foreign-key column, so the knob is part of the schema, not only of
@@ -22,7 +27,8 @@ set draws exactly the rows the skeleton drew for the same seed. That is what
 keeps every committed suite generated before the knobs existed byte-identical.
 
 Unknown entity or relationship names, a ``zipf`` without an exponent, an
-exponent on ``uniform``, a rate outside ``[0, 1)`` and a row count below one
+exponent on anything but ``zipf``, a ``clustered`` without a width in
+``(0, 1]``, a width on anything but ``clustered``, a rate outside ``[0, 1)`` and a row count below one
 are refused by name at generate time (:meth:`ForgeScale.check_against`), never
 quietly ignored: a knob that silently did nothing would make a benchmark
 measure a shape nobody asked for.
@@ -41,7 +47,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .core import SchemaPlan
 
 #: The fan-out distributions a relationship may declare.
-DISTRIBUTIONS = ("uniform", "zipf")
+DISTRIBUTIONS = ("uniform", "zipf", "clustered")
 
 
 class RelationshipScale(BaseModel):
@@ -49,8 +55,9 @@ class RelationshipScale(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid", frozen=True)
 
-    distribution: Literal["uniform", "zipf"] = "uniform"
+    distribution: Literal["uniform", "zipf", "clustered"] = "uniform"
     exponent: Optional[float] = None
+    width: Optional[float] = None
     null_rate: float = Field(0.0, alias="nullRate")
 
     def check(self, relationship: str) -> None:
@@ -70,6 +77,17 @@ class RelationshipScale(BaseModel):
                 f"relationship {relationship!r}: an exponent only applies to "
                 f"distribution 'zipf', not {self.distribution!r}"
             )
+        if self.distribution == "clustered":
+            if self.width is None or not (math.isfinite(self.width) and 0.0 < self.width <= 1.0):
+                raise ForgeError(
+                    f"relationship {relationship!r}: distribution 'clustered' needs a width "
+                    f"in (0, 1], the share of parents a child picks from, got {self.width!r}"
+                )
+        elif self.width is not None:
+            raise ForgeError(
+                f"relationship {relationship!r}: a width only applies to distribution "
+                f"'clustered', not {self.distribution!r}"
+            )
         if not (math.isfinite(self.null_rate) and 0.0 <= self.null_rate < 1.0):
             raise ForgeError(
                 f"relationship {relationship!r}: nullRate must be in [0, 1), got "
@@ -83,6 +101,8 @@ class RelationshipScale(BaseModel):
             out["distribution"] = self.distribution
         if self.exponent is not None:
             out["exponent"] = self.exponent
+        if self.width is not None:
+            out["width"] = self.width
         if self.null_rate:
             out["nullRate"] = self.null_rate
         return out

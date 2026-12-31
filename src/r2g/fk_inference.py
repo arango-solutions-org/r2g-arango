@@ -39,6 +39,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, Optional, Sequence
 
+import relational_schema_analyzer.fk_inference as _rsa_fk_module
+
 # The heuristic engine, options, the InferredForeignKey model, and the concrete
 # value samplers are shared with ``relational-schema-analyzer`` (RSA extracted them
 # from r2g). r2g keeps only: a thin InferredForeignKey subclass that adds the
@@ -53,13 +55,37 @@ from relational_schema_analyzer.fk_inference import MySQLValueSampler as _RsaMyS
 from relational_schema_analyzer.fk_inference import PostgresValueSampler as _RsaPostgresValueSampler
 from relational_schema_analyzer.fk_inference import Sampler as Sampler  # noqa: F401
 from relational_schema_analyzer.fk_inference import SamplerResult as SamplerResult  # noqa: F401
+from relational_schema_analyzer.fk_inference import (  # noqa: F401
+    SnowflakeValueSampler as SnowflakeValueSampler,
+)
 from relational_schema_analyzer.fk_inference import SQLServerValueSampler as _RsaSQLServerValueSampler
 from relational_schema_analyzer.fk_inference import infer_foreign_keys as _rsa_infer_foreign_keys
 from relational_schema_analyzer.overlay import OVERLAY_CONSTRAINT_PREFIX as OVERLAY_CONSTRAINT_PREFIX
 
+from r2g.env_refs import EnvRefError, expand_env_vars
 from r2g.log import get_logger
 from r2g.naming import edge_collection_name as _edge_name
-from r2g.types import EdgeDefinition, ForeignKey, Schema
+from r2g.types import Classification, EdgeDefinition, ForeignKey, Schema
+
+
+def _masked(sampler: Any, err: BaseException) -> str:
+    """``str(err)`` with the sampler's credentials masked as r2g masks a connection error.
+
+    A workaround: relational-schema-analyzer's samplers mask their connect and query errors
+    with its own ``_masked``, which finds the password only as RSA parses the connection
+    string, so a malformed one's password reaches the warning. RSA's module function is
+    replaced with this one; remove it when RSA masks as r2g does.
+    """
+    from r2g.security import redact, secrets_in
+
+    return redact(str(err), secrets_in(
+        getattr(sampler, "connection_string", None), getattr(sampler, "_connect_params", None),
+        source_type="csv" if isinstance(sampler, _RsaCsvValueSampler) else "postgresql",
+    ))
+
+
+_rsa_fk_module._masked = _masked
+
 
 #: Name prefix for a foreign key a person accepted from inference
 #: (``source infer-fks --accept``). Kept beside RSA's overlay prefix because the two
@@ -234,10 +260,26 @@ class GatedSampler:
             return []
         return self._inner.sample_values(table, column, limit)
 
+    def column_stats(self, table: str, columns: Sequence[str], *, sample: bool):
+        allowed = [c for c in columns if not self._blocked(table, c)]
+        if len(allowed) == len(columns):
+            return self._inner.column_stats(table, columns, sample=sample)
+        read = self._inner.column_stats(table, allowed, sample=sample) if allowed else None
+        if read is None:
+            return None
+        # One answer covers the whole table, so a classified column is reported as
+        # holding nothing, which no key may, and the others are still judged.
+        rows = next(iter(read.values()))[0]
+        return {c: read.get(c, (rows, 0, 0)) for c in columns}
+
+    def combo_stats(self, table: str, columns: Sequence[str], *, sample: bool):
+        if self._blocked(table, *columns):
+            return None
+        return self._inner.combo_stats(table, columns, sample=sample)
+
     def __getattr__(self, name: str) -> Any:
-        # Anything not explicitly gated passes through, so the wrapper cannot
-        # silently drop a probe added later — but a NEW value probe would then
-        # be ungated, which is why every known probe is listed above.
+        # Anything not explicitly gated passes through, so a value probe added later
+        # would be ungated: test_every_probe_is_gated fails until it is listed above.
         return getattr(self._inner, name)
 
 
@@ -247,12 +289,20 @@ def gated_sampler(
     *,
     allow_sensitive: bool = False,
     threshold: str = "confidential",
+    classifications: Optional[dict[str, dict[str, Classification]]] = None,
 ) -> Any:
-    """Wrap ``sampler`` with the Phase-9 gate unless explicitly allowed."""
+    """Wrap ``sampler`` with the Phase-9 gate unless explicitly allowed.
+
+    ``classifications`` are the source's own, where they may be newer than ``schema``'s; a
+    column is taken at the higher of the two.
+    """
     if sampler is None or allow_sensitive or schema is None:
         return sampler
-    from r2g.classification import sensitive_columns
+    from r2g.classification import annotate_schema, sensitive_columns
 
+    if classifications:
+        schema = schema.model_copy(deep=True)
+        annotate_schema(schema, classifications, keep_higher=True)
     excluded = sensitive_columns(schema, threshold=threshold)
     if not excluded:
         return sampler
@@ -272,6 +322,13 @@ def gated_sampler(
 class PostgresValueSampler(_RsaPostgresValueSampler):
     """RSA's PostgreSQL FK/denorm sampler plus r2g's ``sample_values`` probe."""
 
+    def _conn_lazy(self):
+        if self._conn is None:  # RSA's own connect would let libpq read PGPASSWORD
+            from r2g.connectors.postgres import pg_connect
+
+            self._conn = pg_connect(self.connection_string)
+        return super()._conn_lazy()
+
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""
         n = max(1, int(limit))
@@ -287,7 +344,9 @@ class PostgresValueSampler(_RsaPostgresValueSampler):
                 cur.execute(q, (n,))
                 return [r[0] for r in cur.fetchall()]
         except Exception as err:  # noqa: BLE001
-            logger.warning("sample_values_failed", table=table, column=column, error=str(err))
+            logger.warning(
+                "sample_values_failed", table=table, column=column, error=_masked(self, err)
+            )
             try:
                 if self._conn is not None:
                     self._conn.rollback()
@@ -315,7 +374,9 @@ class MySQLValueSampler(_RsaMySQLValueSampler):
                 cur.execute(q, (n,))
                 return [r[0] for r in cur.fetchall()]
         except Exception as err:  # noqa: BLE001
-            logger.warning("sample_values_failed", table=table, column=column, error=str(err))
+            logger.warning(
+                "sample_values_failed", table=table, column=column, error=_masked(self, err)
+            )
             return []
 
 
@@ -340,17 +401,17 @@ class SQLServerValueSampler(_RsaSQLServerValueSampler):
             finally:
                 cur.close()
         except Exception as err:  # noqa: BLE001
-            logger.warning("sample_values_failed", table=table, column=column, error=str(err))
+            logger.warning(
+                "sample_values_failed", table=table, column=column, error=_masked(self, err)
+            )
             return []
 
 
 class CsvValueSampler(_RsaCsvValueSampler):
     """RSA's CSV FK/denorm sampler plus r2g's ``sample_values`` probe.
 
-    ``sample_values`` leaves out the source's null markers (``\\N`` by default),
-    as the CSV source reads them. RSA's own overlap and denormalisation probes
-    still read them as values, so a column of ``\\N`` can veto a valid key:
-    arango-solutions-org/relational-schema-analyzer#47.
+    Every probe leaves out the source's null markers (``\\N`` by default), as the CSV
+    source reads them; RSA did not before arango-solutions-org/relational-schema-analyzer#47.
     """
 
     def __init__(self, *args: Any, null_values: Optional[Sequence[str]] = None, **kwargs: Any):
@@ -358,6 +419,42 @@ class CsvValueSampler(_RsaCsvValueSampler):
 
         super().__init__(*args, **kwargs)
         self.null_values = tuple(DEFAULT_NULL_VALUES if null_values is None else null_values)
+
+    def _read_columns(self, table: str, columns: list[str], *, bounded: bool = True):
+        """RSA's column read, done here for two reasons; ``None`` if unreadable.
+
+        r2g reads the file itself, so that a problem with it is logged by r2g and in
+        ``polars_problem``'s words. And r2g names a column from a header with a
+        doubled quote as the file means it (``odd "name"``, #216); RSA before
+        arango-solutions-org/relational-schema-analyzer#133 reads it under Polars's
+        name (``odd ""name""``). So ask for Polars's name and rename the result.
+        """
+        import polars as pl
+
+        from r2g.input.dump_reader import header_renames, polars_problem
+
+        path = self._resolve(table)
+        if path is None:
+            return None
+        renames = header_renames(path, self.delimiter, self.has_header)
+        to_polars = {real: name for name, real in renames.items()}
+        try:
+            frame = pl.read_csv(
+                str(path),
+                separator=self.delimiter,
+                has_header=self.has_header,
+                columns=[to_polars.get(c, c) for c in columns],
+                n_rows=self.limit if bounded else None,
+                infer_schema_length=0,  # every column as its raw text
+                null_values=list(self.null_values) or None,
+            )
+        except Exception as err:  # noqa: BLE001 - no measurement, as for any other source
+            logger.warning("csv_sampler_read_failed", table=table, columns=columns,
+                           error=polars_problem(err, columns))
+            return None
+        if not frame.columns:
+            return None
+        return frame.rename({to_polars[c]: c for c in columns if c in to_polars})
 
     def sample_values(self, table: str, column: str, limit: int = 5) -> list:
         """Return up to ``limit`` distinct non-null values from a column (or [])."""
@@ -396,7 +493,6 @@ def create_value_sampler(
     whether to log-and-continue.
     """
     from r2g.connectors.base import (
-        expand_env_vars,
         is_mysql,
         is_postgresql,
         is_sqlserver,
@@ -427,18 +523,43 @@ def create_value_sampler(
     return None
 
 
-def source_value_sampler(source: Any, pg_schema: str, limit: int):
+def source_value_sampler(
+    source: Any,
+    snapshot: Any,
+    limit: int,
+    *,
+    allow_sensitive: bool = False,
+    threshold: str = "confidential",
+):
     """:func:`create_value_sampler` for a catalog source (its type, connection and params).
 
-    ``pg_schema`` is the snapshot's namespace, so probes read the tables it describes.
+    ``snapshot`` gives the namespace whose tables the probes read, and with the source the
+    columns' classifications: the sampler never reads one at or above ``threshold`` unless
+    ``allow_sensitive``. The gate is here, so no caller can leave it out.
     """
-    return create_value_sampler(
-        source.source_type,
-        source.connection_string,
-        pg_schema=pg_schema,
-        source_params=source.source_params,
-        limit=limit,
-    )
+    try:
+        sampler = create_value_sampler(
+            source.source_type,
+            source.connection_string,
+            pg_schema=snapshot.pg_schema,
+            source_params=source.source_params,
+            limit=limit,
+        )
+        return gated_sampler(
+            sampler, snapshot.schema_data, allow_sensitive=allow_sensitive, threshold=threshold,
+            classifications=getattr(source, "classifications", None),
+        )
+    except EnvRefError:  # names a variable, never a value
+        raise
+    except Exception as err:
+        # Building a sampler parses the connection string, and a parser repeats what it
+        # cannot read; the caller logs the message.
+        from r2g.security import redact, secrets_in
+
+        raise RuntimeError(redact(str(err), secrets_in(
+            source.connection_string, expand_env_vars(source.connection_string),
+            source_type=source.source_type or "postgresql",
+        ))) from None
 
 
 @contextmanager

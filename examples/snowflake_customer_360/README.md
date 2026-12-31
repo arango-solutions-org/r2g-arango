@@ -17,6 +17,14 @@ SNOWFLAKE_WAREHOUSE
 SNOWFLAKE_ROLE                  # read-only runtime role (for example CDF_RO)
 ```
 
+The source names these variables instead of holding their values, and r2g reads only the variables
+you list where the Studio runs:
+
+```bash
+export R2G_ENV_REFS='SNOWFLAKE_USER,SNOWFLAKE_ACCOUNT,SNOWFLAKE_WAREHOUSE,SNOWFLAKE_ROLE,SNOWFLAKE_PRIVATE_KEY_FILE'
+# with an encrypted key, add SNOWFLAKE_PRIVATE_KEY_FILE_PWD
+```
+
 Bootstrap additionally requires an explicitly named setup role:
 
 ```text

@@ -12,7 +12,7 @@ Byte-compatible with the skeleton. With no knobs set, every draw is the one
 the skeleton made, in the order it made it: ``rng.choice`` over the parent's
 ids (``rng.choice(range(1, n + 1))`` consumes the generator exactly as
 ``rng.choice([1, …, n])`` did), then each property's value. A knob only adds
-draws where it is set — a ``nullRate`` coin, a Zipf variate — so the rows of a
+draws where it is set — a ``nullRate`` coin, a Zipf variate, a clustered pick — so the rows of a
 scale-free generation, and every suite committed from one, do not move.
 """
 
@@ -127,6 +127,7 @@ class _ForeignKeyDraw:
 
     column: str
     parent_rows: int
+    child_rows: int
     self_link: bool
     knobs: RelationshipScale
     sampler: Optional[ZipfSampler]
@@ -150,6 +151,15 @@ class _ForeignKeyDraw:
             if sampler is None or sampler.n != candidates:
                 sampler = ZipfSampler(candidates, self.knobs.exponent)
             return sampler.sample(rng)
+        if self.knobs.distribution == "clustered":
+            assert self.knobs.width is not None
+            # Line the child up with the parents, then pick within a window of
+            # ``width`` of them, shifted (not clipped) at the ends so every
+            # window holds the same number of parents.
+            window = max(1, round(self.knobs.width * candidates))
+            centre = -(-row_id * candidates // self.child_rows)
+            low = min(max(1, centre - window // 2), candidates - window + 1)
+            return rng.randrange(low, low + window)
         # The skeleton drew ``rng.choice(parent_ids)`` over ``[1, …, n]``; a
         # range is the same sequence to ``choice`` (one ``_randbelow(n)``), so
         # the draw is unchanged and holds no list.
@@ -178,6 +188,11 @@ def _foreign_key_draws(
         edge = edges.get((table.table, fk.name))
         knobs = scale.relationship(edge.relationship) if edge is not None else DEFAULT_RELATIONSHIP
         self_link = fk.references == table.table
+        if knobs.distribution == "clustered" and self_link:
+            raise ForgeError(
+                f"{table.table}.{fk.name}: distribution 'clustered' does not apply to a "
+                "self-link, whose candidates are the rows before each child"
+            )
         sampler = None
         if knobs.distribution == "zipf" and not self_link:
             assert knobs.exponent is not None
@@ -186,6 +201,7 @@ def _foreign_key_draws(
             _ForeignKeyDraw(
                 column=fk.name,
                 parent_rows=counts[parent.table],
+                child_rows=counts[table.table],
                 self_link=self_link,
                 knobs=knobs,
                 sampler=sampler,

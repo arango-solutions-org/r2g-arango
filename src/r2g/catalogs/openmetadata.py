@@ -12,8 +12,8 @@ database / schema / topic into a connectable :class:`~r2g.catalogs.base.Resolved
 
 Credentials are intentionally NOT read from the catalog (OpenMetadata encrypts
 them on read). ``resolve_source`` emits ``$R2G_DB_USER`` / ``$R2G_DB_PASSWORD``
-placeholders that r2g resolves from the environment / ``r2g secrets`` at connect
-time.
+placeholders that r2g resolves from the environment at connect time, once both are
+listed in ``R2G_ENV_REFS``.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from r2g.catalogs.base import (
     ResolvedSource,
 )
 from r2g.log import get_logger
+from r2g.security import connection_error, header_secret, secrets_in, without_userinfo
 from r2g.types import Classification
 
 logger = get_logger(__name__)
@@ -188,15 +189,28 @@ class OpenMetadataProvider:
     def _http(self) -> Any:
         if self._client is None:
             httpx = _load_httpx()
-            headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-            self._client = httpx.Client(base_url=self._api, headers=headers, timeout=30.0)
+            token = header_secret(self.token, "the catalog's token")
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            # httpx logs the URL of every request, so an endpoint's user:pass@ goes beside it.
+            base_url, auth = without_userinfo(self._api)
+            self._client = httpx.Client(
+                base_url=base_url, headers=headers, auth=auth, timeout=30.0
+            )
         return self._client
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """GET ``path`` (relative to the API base) and return parsed JSON."""
-        resp = self._http().get(path, params=params or {})
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = self._http().get(path, params=params or {})
+            resp.raise_for_status()
+            return resp.json()
+        except ImportError:
+            raise
+        except Exception as err:
+            raise connection_error(
+                "OpenMetadata request failed", err,
+                secrets_in(self.endpoint, {"token": self.token or ""}),
+            ) from None
 
     def _get_all(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         """Every entity of a list endpoint, following ``paging.after`` past the first page."""
@@ -375,7 +389,7 @@ class OpenMetadataProvider:
             database = asset.name
         notes = (
             "Credentials are not read from the catalog; set $R2G_DB_USER / "
-            "$R2G_DB_PASSWORD (or edit the connection string / use r2g secrets)."
+            "$R2G_DB_PASSWORD and list both in R2G_ENV_REFS (or edit the connection string)."
         )
         complete, capture_error = True, None
         try:

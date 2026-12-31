@@ -16,6 +16,8 @@ from unittest.mock import create_autospec, patch
 import pytest
 from arango.exceptions import DocumentInsertError
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 pa = pytest.importorskip("pyarrow")
 deltalake = pytest.importorskip("deltalake")
 
@@ -357,6 +359,14 @@ class TestChangesToEvents:
     def test_an_unknown_change_type_is_refused(self):
         with pytest.raises(DeltaCaptureError, match="'truncate'"):
             changes_to_events([self._change("truncate", id=1)], "orders")
+
+    def test_an_insert_only_table_carries_its_inserts_alone(self):
+        """P6.21: an update is a preimage and a postimage; neither is carried."""
+        changes = [self._change(CHANGE_INSERT, id=3), self._change(CHANGE_POSTIMAGE, id=11),
+                   self._change(CHANGE_DELETE, id=2), self._change(CHANGE_PREIMAGE, id=1)]
+        events = changes_to_events(changes, "orders", insert_only=True)
+        assert [(e.operation, e.new_row) for e in events] == [(ChangeOperation.INSERT, {"id": 3})]
+        assert len(changes_to_events(changes, "orders")) == 4
 
 
 # ── first sync ──────────────────────────────────────────────────────────────
@@ -794,6 +804,62 @@ class TestGrantOnlyWhatAResyncReplaces:
         assert {"x1", "x2"} <= set(db.docs[lpg.lpg.node_collection])
         assert lst.recorder.granted == frozenset()
         assert all("mapping_sha256" not in d for d in db.docs[FRESHNESS_COLLECTION].values())
+
+
+class TestInsertOnly:
+    """A table whose rows never change once written (P6.21)."""
+
+    @pytest.fixture
+    def insert_only(self, root, schema, mapping):
+        mapping.collections["orders"].insert_only = True
+        db = MemoryDB()
+        lst = _listener(root, schema, mapping, db)
+        lst.poll_once()
+        return lst, db
+
+    def test_updates_and_deletes_are_not_carried_and_inserts_are(self, root, insert_only):
+        lst, db = insert_only
+        orders = _table(root, "orders")
+        orders.update(updates={"status": "'shipped'"}, predicate="id = 10")   # v1
+        orders.delete("id = 20")                                              # v2
+        _append(root, "orders", _orders([30], [2], ["open"]))                 # v3
+
+        result = lst.poll_once()
+
+        assert _copy(db, "Order") == {
+            "10": {"id": 10, "customer_id": 1, "status": "open"},
+            "20": {"id": 20, "customer_id": 2, "status": "open"},
+            "30": {"id": 30, "customer_id": 2, "status": "open"},
+        }
+        assert ("Order/20", "Customer/2") in _edges(db)
+        assert lst.handler.stats.insert_only_skipped == 2  # one update, one delete
+        assert _state(db, root, "orders")[CURSOR_FIELD] == 3
+        assert result.watermarks[table_location(root, "orders")].rows_read == 4
+
+    def test_another_table_is_unaffected(self, root, insert_only):
+        lst, db = insert_only
+        _table(root, "customers").update(updates={"name": "'Ann B'"}, predicate="id = 1")
+        lst.poll_once()
+        assert _copy(db, "Customer")["1"]["name"] == "Ann B"
+        assert lst.handler.stats.insert_only_skipped == 0
+
+    def test_a_resync_sweeps_nothing_and_grants_nothing_it_writes(
+        self, tmp_path, root, schema, mapping,
+    ):
+        mapping.collections["orders"].insert_only = True
+        ref = TestGrantOnlyWhatAResyncReplaces._ref(tmp_path, schema, mapping)
+        db = MemoryDB()
+        db.docs["Order"] = {"99": {"_key": "99", "id": 99, "customer_id": 1, "status": "x"}}
+        lst = _listener(root, schema, mapping, db, r2rml=ref)
+        result = lst.poll_once()
+        assert "99" in db.docs["Order"]  # a row gone at the source keeps its document
+        wm = result.watermarks[table_location(root, "orders")]
+        assert (wm.resynced, wm.swept) == (True, 0)
+        assert wm.not_swept == [
+            "Order: orders is insert-only, so rows deleted at the source keep their documents",
+            "placedBy: orders is insert-only, so rows deleted at the source keep their documents",
+        ]
+        assert lst.recorder.granted == {"Customer"}
 
 
 class TestLostHistory:
@@ -1316,3 +1382,43 @@ class TestCdcStart:
         assert set(_copy(db, "Customer")) == {"1", "2", "3"}
         assert db.docs[FRESHNESS_COLLECTION]["Customer"]["ingested_at"] > stamp
         assert _state(db, root, "orders")[CURSOR_FIELD] == 0
+
+
+# ── a table filter (P6.23) ──────────────────────────────────────────────────
+
+
+def test_a_table_left_out_is_not_opened_written_or_recorded(root, schema, mapping):
+    shutil.rmtree(os.path.join(root, "orders"))  # opening it would fail
+    db = MemoryDB()
+    lst = _listener(root, schema, mapping, db, include_tables=["customers"])
+    lst.discover()
+    lst.poll_once()
+    assert set(_copy(db, "Customer")) == {"1", "2"}
+    assert set(db.docs) == {"Customer", STREAM_STATE_COLLECTION, FRESHNESS_COLLECTION}
+    assert set(db.docs[FRESHNESS_COLLECTION]) == {"Customer"}
+    assert set(db.docs[STREAM_STATE_COLLECTION]) == {
+        state_key(table_location(resolve_root(root), "customers"))}
+
+
+def test_excluding_a_table_is_the_same_as_including_the_rest(root, schema, mapping):
+    assert _listener(root, schema, mapping, exclude_tables=["orders"]).objects == ["customers"]
+
+
+def test_a_first_sync_grants_the_fingerprint_to_the_chosen_tables_only(
+    root, schema, mapping, tmp_path,
+):
+    from r2g.mapping_provenance import MappingProvenanceError, read_r2rml
+    from r2g.r2rml import mapping_to_r2rml
+
+    # The file maps customers only, so a run that also read orders is refused.
+    only = MappingConfig(collections={"customers": mapping.collections["customers"]})
+    path = tmp_path / "m.ttl"
+    path.write_text(mapping_to_r2rml(only, schema), encoding="utf-8")
+    ref = read_r2rml(path)
+    db = MemoryDB()
+    with pytest.raises(MappingProvenanceError, match="orders"):
+        _listener(root, schema, mapping, r2rml=ref)
+    lst = _listener(root, schema, mapping, db, r2rml=ref, include_tables=["customers"])
+    lst.poll_once()
+    assert {k: d["mapping_sha256"] for k, d in db.docs[FRESHNESS_COLLECTION].items()} == {
+        "Customer": ref.sha256}

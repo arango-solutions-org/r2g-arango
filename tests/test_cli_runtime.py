@@ -17,6 +17,8 @@ from r2g.config import ConfigManager
 from r2g.main import app
 from r2g.types import Column, ForeignKey, Schema, Table
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 runner = CliRunner()
 
 
@@ -264,6 +266,24 @@ class TestCdcStart:
         assert "Temporal mode enabled" in out
         assert "ttl=60s" in out
 
+    @pytest.mark.parametrize("command", [
+        CDC_ARGS, ["kafka-start", "--topics", "cdc.users"]], ids=lambda c: c[0])
+    @pytest.mark.parametrize("temporal", [False, True])
+    def test_rows_loaded_again_are_brought_up_to_date_first(
+        self, schema_file, config_file, command, temporal
+    ):
+        calls = MagicMock()
+        calls.handler.adopt_reloaded.return_value = 3
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler", return_value=calls.handler), \
+             patch("r2g.cdc.pg_listener.PGReplicationListener", return_value=calls.capture), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer", return_value=calls.capture):
+            result = runner.invoke(
+                app, [*command, schema_file, config_file, *(["--temporal"] if temporal else [])])
+        order = [c[0] for c in calls.mock_calls if c[0] in ("handler.adopt_reloaded", "capture.run")]
+        assert order == ["handler.adopt_reloaded"] * temporal + ["capture.run"]
+        assert ("3 row(s) that were loaded again" in plain_output(result)) == temporal
+
     def test_writer_failure_exits_1(self, schema_file, config_file):
         with patch("r2g.main.log"), \
              patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
@@ -509,6 +529,104 @@ class TestCdcStartFromCatalogSource:
         assert kwargs["poll_interval"] == 60.0
         assert kwargs["recover_streams"] is True
 
+    def test_snowflake_reads_the_objects_named_with_changes(self, schema_file, config_file, catalog):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.main._run_snowflake_cdc") as run_sf:
+            handler_cls.return_value.stats.as_dict.return_value = {}
+            handler_cls.return_value.resolver.log.summary.return_value = {"total_conflicts": 0}
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--changes", "ACCOUNT", "--changes", "CASES",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        assert run_sf.call_args.kwargs["changes"] == ["ACCOUNT", "CASES"]
+
+    def test_changes_is_refused_with_postgresql(self, schema_file, config_file):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, [
+                "cdc-start", "--pg-conn", "postgresql://u:p@h/db", schema_file, config_file,
+                "--changes", "users",
+            ])
+        assert result.exit_code == 1
+        assert "--changes reads a Snowflake object with a CHANGES query" in plain_output(result)
+        writer_cls.assert_not_called()
+
+    @pytest.mark.parametrize(("source", "runner_name"), [
+        ("sf", "_run_snowflake_cdc"), ("dl", "_run_delta_cdc"),
+    ])
+    def test_table_filters_reach_the_listener(
+        self, schema_file, config_file, catalog, source, runner_name,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch(f"r2g.main.{runner_name}") as run:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", source, schema_file, config_file, "--once",
+                "--include-tables", "users, orders,", "--exclude-tables", "orders",
+            ])
+        assert result.exit_code == 0, plain_output(result)
+        assert run.call_args.kwargs["include_tables"] == {"users", "orders"}
+        assert run.call_args.kwargs["exclude_tables"] == {"orders"}
+
+    @pytest.mark.parametrize(("args", "said"), [
+        (["--include-tables", "user"], "--include-tables names 'user', which is not mapped"),
+        (["--exclude-tables", " , "], "--exclude-tables names no table"),
+        (["--include-tables", ""], "--include-tables names no table"),
+        (["--include-tables", "users", "--exclude-tables", "users"], "leave no table"),
+    ])
+    def test_a_table_filter_is_refused_before_arangodb_is_touched(
+        self, schema_file, config_file, catalog, args, said,
+    ):
+        # log: a structlog proxy first used inside CliRunner keeps its closed stream.
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.main.log"), patch("r2g.main._run_snowflake_cdc") as run_sf:
+            result = runner.invoke(app, ["cdc-start", "--source", "sf", schema_file, config_file, *args])
+        assert result.exit_code == 1
+        assert said in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+        run_sf.assert_not_called()
+
+    @pytest.mark.parametrize(("tables", "exit_code"), [([], 1), (["--include-tables", "users"], 0)])
+    def test_an_r2rml_need_only_cover_the_chosen_tables(
+        self, schema_file, config_file, catalog, tmp_path, tables, exit_code,
+    ):
+        from r2g.config import ConfigManager
+        from r2g.r2rml import mapping_to_r2rml
+
+        config = ConfigManager.load_config(config_file)
+        users = config.model_copy(update={
+            "collections": {k: c for k, c in config.collections.items() if c.source_table == "users"},
+            "edges": [],
+        })
+        path = tmp_path / "users.ttl"
+        path.write_text(mapping_to_r2rml(users, Schema.load_from_file(schema_file)), encoding="utf-8")
+        with patch("r2g.connectors.arango_writer.ArangoWriter"), \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.cdc.polled_capture.logger"), patch("r2g.main.log"), \
+             patch("r2g.main._run_snowflake_cdc") as run:
+            self._handler(handler_cls)
+            result = runner.invoke(app, [
+                "cdc-start", "--source", "sf", schema_file, config_file, "--once",
+                "--r2rml", str(path), *tables,
+            ])
+        assert result.exit_code == exit_code, plain_output(result)
+        assert run.called == (exit_code == 0)
+
+    @pytest.mark.parametrize("option", ["--include-tables", "--exclude-tables"])
+    @pytest.mark.parametrize("conn", [
+        ["--pg-conn", "postgresql://u:p@h/db"], ["--source", "pg"],
+    ])
+    def test_a_table_filter_is_refused_with_postgresql(
+        self, schema_file, config_file, catalog, conn, option,
+    ):
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls:
+            result = runner.invoke(app, ["cdc-start", *conn, schema_file, config_file, option, "users"])
+        assert result.exit_code == 1
+        assert "would be lost" in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+
     def test_snowflake_recovery_can_be_turned_off(self, schema_file, config_file, catalog):
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
              patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
@@ -630,9 +748,10 @@ class TestCdcStartFromCatalogSource:
             _run_snowflake_cdc(
                 "snowflake://svc:pw@acct/CRM/CORE?warehouse=WH", MagicMock(), MagicMock(), MagicMock(),
                 namespace=None, stream_schema=None, stream_prefix="R2G_", create_streams=True,
-                poll_interval=60.0, batch_size=100, once=True, r2rml=ref,
+                poll_interval=60.0, batch_size=100, once=True, r2rml=ref, changes=["CASES"],
             )
         assert listener_cls.call_args.kwargs["r2rml"] is ref
+        assert listener_cls.call_args.kwargs["changes_objects"] == ["CASES"]
         listener.recorder.settle_mapping_hashes.assert_called_once()
 
     # ── Delta Lake (P6.19) ──────────────────────────────────────────────────
@@ -665,7 +784,8 @@ class TestCdcStartFromCatalogSource:
         assert args[0] == "s3://bucket/lake"
         assert args[1] is handler_cls.return_value
         assert kwargs == {"poll_interval": 60.0, "batch_size": 250, "once": True,
-                          "recover": True, "r2rml": None}
+                          "recover": True, "r2rml": None,
+                          "include_tables": None, "exclude_tables": None}
         writer_cls.return_value.close.assert_called_once()
 
     def test_delta_skips_the_postgresql_replica_identity_check(
@@ -773,6 +893,7 @@ class TestCdcStartFromCatalogSource:
         listener.coverage.unchecked = ()
         listener.hashed = frozenset()
         listener.discover.return_value = []
+        listener.root = "/lake"
         return listener
 
     def test_the_delta_listener_receives_the_root_and_the_r2rml(
@@ -796,7 +917,8 @@ class TestCdcStartFromCatalogSource:
             )
         args, kwargs = listener_cls.call_args
         assert args[0] == "/lake" and args[1] is handler
-        assert kwargs == {"poll_interval": 60.0, "batch_size": 100, "recover": False, "r2rml": ref}
+        assert kwargs == {"poll_interval": 60.0, "batch_size": 100, "recover": False, "r2rml": ref,
+                          "include_tables": None, "exclude_tables": None}
         # Discovery reads no rows, so a run it refuses leaves the fingerprints alone.
         assert order == ["discover", "settle", "run once=True"]
 
@@ -831,6 +953,7 @@ class TestCdcStartFromCatalogSource:
         # As loading reads the same catalog entry (review 1 of #192, item 3).
         monkeypatch.setenv("LAKE_ROOT", "/data/lake")
         monkeypatch.setenv("SF_PASSWORD", "pw2")
+        monkeypatch.setenv("R2G_ENV_REFS", "LAKE_ROOT,SF_PASSWORD")
         conn = {"dl": "${LAKE_ROOT}/crm", "sf": "snowflake://svc:$SF_PASSWORD@acct/CRM/CORE"}
         catalog.update_source(source, connection_string=conn[source])
         with patch("r2g.connectors.arango_writer.ArangoWriter"), \
@@ -846,7 +969,7 @@ class TestCdcStartFromCatalogSource:
     @pytest.mark.parametrize("option", [
         ["--namespace", "sales"], ["--stream-schema", "S"], ["--stream-prefix", "p_"],
         ["--no-create-streams"], ["--create-streams"], ["--slot", "x"],
-        ["--plugin", "wal2json"], ["--no-create-slot"],
+        ["--plugin", "wal2json"], ["--no-create-slot"], ["--changes", "orders"],
     ])
     def test_an_option_for_streams_or_slots_is_refused_with_a_delta_source(
         self, schema_file, config_file, catalog, option,
@@ -1033,6 +1156,43 @@ class TestUncheckedWritersClearFingerprints:
         clear.assert_not_called()
 
 
+class TestLastWriteWinsWithTemporal:
+    """Temporal mode compares no positions, so the policy did nothing there, silently."""
+
+    COMMANDS = [
+        ["cdc-start", "--pg-conn", "postgresql://u:p@h/db"],
+        ["kafka-start", "--topics", "cdc.users"],
+    ]
+
+    def _run(self, command, schema_file, config_file, *options):
+        # log: a structlog proxy first used inside CliRunner keeps its closed stream.
+        with patch("r2g.connectors.arango_writer.ArangoWriter") as writer_cls, \
+             patch("r2g.cdc.handler.CDCHandler") as handler_cls, \
+             patch("r2g.cdc.pg_listener.PGReplicationListener"), \
+             patch("r2g.cdc.kafka_consumer.KafkaConsumer"), patch("r2g.main.log"):
+            result = runner.invoke(app, [*command, schema_file, config_file, *options])
+        return result, writer_cls, handler_cls
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: c[0])
+    def test_it_is_refused_before_arangodb_is_touched(self, schema_file, config_file, command):
+        result, writer_cls, _ = self._run(
+            command, schema_file, config_file, "--temporal", "--conflict-policy", "last_write_wins")
+        assert result.exit_code == 1
+        assert "last_write_wins cannot be used with --temporal" in " ".join(plain_output(result).split())
+        writer_cls.assert_not_called()
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: c[0])
+    @pytest.mark.parametrize("options", [
+        ["--conflict-policy", "last_write_wins"],
+        ["--temporal"],
+        ["--temporal", "--conflict-policy", "fail"],
+    ], ids=" ".join)
+    def test_either_alone_is_accepted(self, schema_file, config_file, command, options):
+        result, _, handler_cls = self._run(command, schema_file, config_file, *options)
+        assert "cannot be used with --temporal" not in plain_output(result)
+        handler_cls.assert_called_once()
+
+
 class TestKafkaStart:
     def test_invalid_conflict_policy_exits_1(self, schema_file, config_file):
         with patch("r2g.cdc.kafka_consumer.KafkaConsumer"):
@@ -1137,6 +1297,38 @@ class TestMcpCommand:
         assert "using R2G_API_TOKEN" in out
         # the raw token is not echoed when supplied via env
         assert "supersecret" not in out
+
+
+class TestMcpSseHosts:
+    """Which names the real SSE app answers to. A web page can rebind its own to 127.0.0.1."""
+
+    def _status(self, args, host, headers=None):
+        from starlette.testclient import TestClient
+
+        fake_uvicorn = MagicMock()
+        with patch.dict("sys.modules", {"uvicorn": fake_uvicorn}):
+            result = runner.invoke(app, ["mcp", "--transport", "sse", *args])
+        assert result.exit_code == 0, plain_output(result)
+        client = TestClient(fake_uvicorn.run.call_args.args[0], base_url=f"http://{host}")
+        # No session is given, so a request that is let in gets 400.
+        return client.post("/messages/", json={}, headers=headers).status_code
+
+    @pytest.mark.parametrize("host, status", [
+        ("localhost:8502", 400), ("127.0.0.1:8502", 400), ("[::1]:8502", 400),
+        ("rebound.example.test:8502", 421)])
+    def test_without_a_token_only_a_local_name(self, monkeypatch, host, status):
+        monkeypatch.delenv("R2G_API_TOKEN", raising=False)
+        assert self._status([], host) == status
+
+    def test_without_a_token_no_page_of_another_site(self, monkeypatch):
+        monkeypatch.delenv("R2G_API_TOKEN", raising=False)
+        assert self._status([], "localhost:8502", {"Origin": "http://evil.example.test"}) == 403
+
+    def test_with_a_token_any_name_but_not_without_it(self, monkeypatch):
+        monkeypatch.setenv("R2G_API_TOKEN", "tok")
+        for args in (["--host", "0.0.0.0"], []):
+            assert self._status(args, "r2g.example.test") == 401
+            assert self._status(args, "r2g.example.test", {"Authorization": "Bearer tok"}) == 400
 
 
 class TestBearerGuard:

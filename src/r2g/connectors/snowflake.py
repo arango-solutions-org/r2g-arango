@@ -74,7 +74,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from r2g.connectors.base import execute_since, fetch_in_batches, quote_double, write_rows_csv
 from r2g.log import get_logger
-from r2g.security import connection_error, secrets_in
+from r2g.security import connection_error, redact_connection_string, secrets_in
 from r2g.types import Column, ForeignKey, Schema, Table
 
 logger = get_logger(__name__)
@@ -175,14 +175,9 @@ class SnowflakeConnector:
         connect_kwargs = dict(self._connect_params)
         connect_kwargs.setdefault("schema", self.schema_name)
 
-        logger.info(
-            "snowflake_connect",
-            account=connect_kwargs.get("account"),
-            database=self._database,
-            schema=self.schema_name,
-            warehouse=connect_kwargs.get("warehouse"),
-            role=connect_kwargs.get("role"),
-        )
+        # The source as callers see it, not the parsed account and database: a mistyped
+        # password lands in those.
+        logger.info("snowflake_connect", source=redact_connection_string(self.connection_string))
 
         try:
             conn = snowflake.connect(**connect_kwargs)
@@ -190,7 +185,7 @@ class SnowflakeConnector:
             raise connection_error(
                 "Failed to connect to Snowflake",
                 err,
-                secrets_in(connect_kwargs, self.connection_string),
+                secrets_in(connect_kwargs, self.connection_string, source_type="snowflake"),
             ) from None
 
         try:
@@ -511,7 +506,7 @@ class SnowflakeSession:
                 raise connection_error(
                     "Failed to connect to Snowflake",
                     err,
-                    secrets_in(self._connect_params, self.connection_string),
+                    secrets_in(self._connect_params, self.connection_string, source_type="snowflake"),
                 ) from None
             try:
                 cur = self._conn.cursor()
@@ -603,6 +598,7 @@ class SnowflakeSession:
         out_path: Path,
         *,
         header: bool = True,
+        null_value: str | None = None,
     ) -> int:
         """Export *table* as CSV through the Snowflake cursor.
 
@@ -616,6 +612,8 @@ class SnowflakeSession:
         try:
             cur.execute(f"SELECT * FROM {self._qualified(table)}")  # noqa: S608
             columns = [d[0] for d in (cur.description or [])]
-            return write_rows_csv(out_path, columns, fetch_in_batches(cur, 10_000), header=header)
+            return write_rows_csv(
+                out_path, columns, fetch_in_batches(cur, 10_000), header=header, null_value=null_value
+            )
         finally:
             cur.close()

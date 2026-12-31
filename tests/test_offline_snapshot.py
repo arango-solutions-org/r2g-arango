@@ -29,6 +29,8 @@ from r2g.snapshot import (
 )
 from r2g.types import Classification, Column, Schema, Table
 
+pytestmark = pytest.mark.usefixtures("named_database")
+
 runner = CliRunner()
 
 

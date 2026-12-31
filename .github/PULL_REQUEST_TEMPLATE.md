@@ -39,3 +39,4 @@ Paste relevant output if it helps reviewers.
 - [ ] I have updated `README.md` / `docs/PRD.md` as needed.
 - [ ] I have added an entry under *Unreleased* in [CHANGELOG.md](../CHANGELOG.md).
 - [ ] I have not committed any credentials, secrets, or private data.
+- [ ] If I don't work for Arango: I have signed Arango's [Contributor License Agreement](https://arango.ai/contributor-license) and emailed it to cla@arangodb.com, or my employer has signed the [corporate one](https://arango.ai/corporate-cla).

@@ -32,10 +32,10 @@ At its core, r2g derives a deterministic **baseline ontology** from the schema:
 
 - Each **table** becomes a **document collection**; the primary key becomes the document `_key`.
 - Each **foreign key** becomes an **edge collection**; every row produces an edge from source vertex to target vertex.
-- **Join tables** (two FKs, no payload) collapse into **edges** rather than vertices — the many-to-many becomes a real relationship.
+- **Join tables** (two FKs, no payload) are detected and flagged; they load as a document collection with one edge per foreign key.
 - **Types are coerced** from source representations into proper JSON: integers, floats, booleans, nested `jsonb`, arrays, UUIDs, timestamps, network and geometric types — 50+ mappings in total.
 
-It handles the fiddly cases that break naïve scripts: **composite/multi-column** foreign keys (turned into composite `_key`/`_from`/`_to` with a configurable separator), **multi-schema** sources, PostgreSQL **declarative partitions** (children collapse into their parent by default), and **PK-less tables** (warned, with auto-generated keys).
+It handles the fiddly cases that break naïve scripts: **composite/multi-column** foreign keys (turned into composite `_key`/`_from`/`_to` with a configurable separator), **multi-schema** sources, PostgreSQL **declarative partitions** (children collapse into their parent by default), and **PK-less tables** (warned, and keyed by the whole row so their edges still load).
 
 Crucially, this baseline ontology is *derived*, not hand-written — one function turns an introspected schema into a default mapping. That determinism becomes the safety net for everything fancier later.
 
@@ -64,7 +64,7 @@ Different jobs want different pipelines, so r2g gives you three:
 
 1. **Batch ETL / script generation.** Generate executable `arangoimport` scripts (JSONL or CSV-direct with `--translate`/`--datatype`) that load documents first, then edges, in topological order so referenced vertices always exist before edges reference them.
 2. **Direct streaming.** Stream straight from the source to ArangoDB over the HTTP bulk API with server-side cursors, configurable batch sizes, REPEATABLE-READ snapshot isolation, and parallel `--workers` — no intermediate files. There's a `--dry-run` that validates connectivity, transforms everything, and reports counts and sample documents without writing.
-3. **CDC / Kafka sync.** Near-real-time PostgreSQL→ArangoDB sync via **logical replication** (`test_decoding` or `wal2json`), plus a **Kafka** consumer that understands Debezium. Row changes become graph mutations (document upserts/deletes + edge recalculation) with configurable conflict policies (`source_wins`, `last_write_wins`, `log_and_skip`, `fail`).
+3. **CDC / Kafka sync.** Near-real-time sync from PostgreSQL **logical replication** (`test_decoding` or `wal2json`), **Snowflake streams** and the **Delta Lake** change feed, plus a **Kafka** consumer that understands Debezium. Row changes become graph mutations (document upserts/deletes + edge recalculation) with configurable conflict policies (`source_wins`, `last_write_wins`, `log_and_skip`, `fail`).
 
 Along the way you get the operational niceties you'd otherwise write yourself: retry-with-backoff on transient failures, progress bars with throughput, per-document error reporting, table include/exclude filters, `--skip-existing` resumption, and incremental `--since` streaming.
 
@@ -75,7 +75,7 @@ Along the way you get the operational niceties you'd otherwise write yourself: r
 Migrations aren't a one-shot event. r2g treats schema drift as a first-class concern:
 
 - **`diff-schema`** compares two snapshots (added/removed tables, type changes, nullability, PK/FK changes).
-- **`migrate-config`** updates your mapping YAML when the source changes — adding collections/edges for new tables and FKs, removing edges for dropped FKs, flagging orphans — *while preserving your customizations*.
+- **`migrate-config`** updates your mapping YAML when the source changes — adding collections/edges for new tables and FKs, removing edges for dropped FKs, flagging orphans — *while keeping your renames, field mappings and include/exclude lists* (it adds back tables you removed, and drops YAML comments).
 - **Selective reload** and **in-place migration** apply just the delta to an already-loaded graph (rename collections, reload moved edges, rebuild the named graph) instead of a full reload.
 
 ---
@@ -86,7 +86,7 @@ A migration is also a great way to accidentally copy PII into a new, less-govern
 
 - **Catalog integration** pulls column-level **classifications**, owners, and tiers from an external catalog (OpenMetadata today) at snapshot time.
 - A **sensitivity lattice** rolls those classifications up across the mapping (a "mosaic": an entity is as sensitive as its most sensitive contributor).
-- At load time, a **sensitivity gate** excludes above-threshold, unmasked fields by default (explicit opt-in to include), and **transform-at-load masking** (hash, tokenize, redact, nullify) lets you carry a column safely.
+- When you load from the Studio, a **sensitivity gate** excludes above-threshold, unmasked fields by default (explicit opt-in to include; change capture applies it with `--govern`, and `r2g stream` does not apply it), and **transform-at-load masking** (hash, tokenize, redact, nullify) lets you carry a column safely.
 - r2g can **emit enforcement artifacts** — a classification manifest, suggested ArangoDB RBAC grants, and an OPA/Rego policy stub — so the database and policy layers can actually enforce what the pipeline advised.
 
 The Studio surfaces all of this: a *Sensitivity* lens tints classified fields, an entitlement report lists what's exposed, and masking is a right-click away.
@@ -156,14 +156,14 @@ Three ideas run through the whole toolkit:
 pipx install 'r2g-arango[postgres,ui]'
 
 # Point it at a database, introspect, and open the studio
-r2g source add shop postgresql "$PG_CONN"
+r2g source add --name shop --type postgresql --conn "$PG_CONN"
 r2g source snapshot shop
 r2g ui
 ```
 
 From there: Auto-Map, refine on the canvas (or ask the AI for a proposal), validate, and stream into ArangoDB. Want it continuous? Wire up CDC. Worried about PII? Bind a catalog and turn on the sensitivity gate. Want to *federate* instead of migrate? The same mapping exports to CSI v1 and R2RML (`r2g export-csi` / `r2g export-r2rml`), and — with `r2g-arango[clickhouse]` — ClickHouse joins as a first-class federated source.
 
-- **Source & docs:** the GitHub repo (`ArthurKeen/r2g-arango`)
+- **Source & docs:** the GitHub repo (`arango-solutions-org/r2g-arango`)
 - **License:** Apache 2.0
 - **Full roadmap:** `docs/PRD.md` in the repo
 

@@ -35,9 +35,19 @@ from typing import Any, Iterator, Optional, Sequence
 
 import polars as pl
 
-from r2g.input.dump_reader import DumpReader, text_overrides, wide_integer_columns
+from r2g.connectors.base import check_null_marker, marker_in_data
+from r2g.env_refs import shown
+from r2g.input.dump_reader import (
+    DumpReader,
+    header_renames,
+    polars_problem,
+    text_overrides,
+    wide_integer_columns,
+    without_file_values,
+)
 from r2g.log import get_logger
 from r2g.naming import singularize
+from r2g.security import masked_errors, redact, redact_connection_string, secrets_in
 from r2g.types import Column, Schema, Table
 
 logger = get_logger(__name__)
@@ -50,6 +60,12 @@ CSV_BASE_DIR_ENV = "R2G_CSV_BASE_DIR"
 
 class CsvSourceError(RuntimeError):
     """Raised when a CSV source directory is invalid or outside the jail."""
+
+
+def _shown_path(connection_string: str, path: Path) -> str:
+    """How an error names a source's path. A database's connection string saved as a CSV
+    source by mistake is masked."""
+    return redact_connection_string(shown(connection_string, path), source_type="csv")
 
 
 def resolve_source_directory(connection_string: str) -> Path:
@@ -68,7 +84,7 @@ def resolve_source_directory(connection_string: str) -> Path:
     target_resolved = directory.resolve()
     if target_resolved != base_resolved and base_resolved not in target_resolved.parents:
         raise CsvSourceError(
-            f"CSV source directory '{target_resolved}' is outside the allowed "
+            f"CSV source directory '{_shown_path(connection_string, target_resolved)}' is outside the allowed "
             f"base directory '{base_resolved}' (set by {CSV_BASE_DIR_ENV})."
         )
     return directory
@@ -165,19 +181,23 @@ class CsvConnector:
 
     def _table_files(self) -> dict[str, Path]:
         if not self.directory.is_dir():
-            raise RuntimeError(f"CSV source directory not found: {self.directory}")
+            raise RuntimeError(f"CSV source directory not found: {_shown_path(self.connection_string, self.directory)}")
         files: dict[str, Path] = {}
         for path in sorted(self.directory.iterdir()):
             if path.is_file() and path.suffix.lower() in CSV_EXTENSIONS:
                 files[path.stem] = path
         if not files:
             raise RuntimeError(
-                f"No CSV/TSV files found in {self.directory} "
+                f"No CSV/TSV files found in {_shown_path(self.connection_string, self.directory)} "
                 f"(looked for {', '.join(CSV_EXTENSIONS)})"
             )
         return files
 
     def get_schema(self) -> Schema:
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
+            return self._read_schema()
+
+    def _read_schema(self) -> Schema:
         schema = Schema()
         for table_name, path in self._table_files().items():
             schema.tables[table_name] = self._process_file(table_name, path)
@@ -227,10 +247,18 @@ class CsvConnector:
                 # a header the column count itself is inferred from every
                 # row, so that file keeps the scan the load makes.
                 lazy = pl.scan_csv(str(path), schema=file_schema, **read_options)
+            # Every read above keeps Polars's names, which keep a header's
+            # doubled quotes; the table takes the real names (#216).
+            renames = header_renames(path, self.delimiter, self.has_header)
+            if renames:
+                lazy = lazy.rename(renames)
+                file_schema = pl.Schema({renames.get(n, n): t for n, t in file_schema.items()})
             pk = self._detect_primary_key(table_name, lazy, file_schema)
         except Exception as e:  # noqa: BLE001
-            logger.error("csv_introspect_failed", path=str(path), error=str(e))
-            raise RuntimeError(f"Failed to read CSV file for '{table_name}': {e}")
+            problem = polars_problem(e) if isinstance(e, pl.exceptions.PolarsError) else str(e)
+            error = redact(problem, secrets_in(self.connection_string, source_type="csv"))
+            logger.error("csv_introspect_failed", file=path.name, error=error)
+            raise RuntimeError(f"Failed to read CSV file for '{table_name}': {error}") from None
 
         pk_set = set(pk)
 
@@ -329,8 +357,9 @@ def rows_since(frame: pl.DataFrame, column: str, value: str) -> pl.DataFrame:
     """
     if column not in frame.columns:
         raise RuntimeError(
-            f"--since-column '{column}' is not a column of this CSV table "
-            f"(columns: {', '.join(frame.columns)})"
+            # Not the names it does have: without its header, they are the first row.
+            f"--since-column '{column}' is not a column of this CSV table, which has "
+            f"{frame.width} column(s); check the name, the delimiter and the header line"
         )
     dtype = frame.schema[column]
     col = pl.col(column)
@@ -406,7 +435,10 @@ class CsvSession:
     def _resolve(self, table: str) -> Path:
         path = resolve_csv_table_path(self.directory, table)
         if path is None:
-            raise RuntimeError(f"No CSV file for table '{table}' in {self.directory}")
+            raise RuntimeError(
+                f"No CSV file for table '{table}' in "
+                f"{_shown_path(self.connection_string, self.directory)}"
+            )
         return path
 
     def _reader(self, table: str) -> DumpReader:
@@ -415,6 +447,7 @@ class CsvSession:
             delimiter=self.delimiter,
             has_header=self.has_header,
             null_values=self.null_values,
+            secrets=secrets_in(self.connection_string, source_type="csv"),
         )
 
     def count_rows(
@@ -424,9 +457,10 @@ class CsvSession:
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
     ) -> int:
-        if since_column and since_value is not None:
-            return int(self._frame_since(table, since_column, since_value).height)
-        return self._reader(table).row_count()
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
+            if since_column and since_value is not None:
+                return int(self._frame_since(table, since_column, since_value).height)
+            return self._reader(table).row_count()
 
     def stream_rows(
         self,
@@ -435,6 +469,12 @@ class CsvSession:
         batch_size: int = 10_000,
         since_column: Optional[str] = None,
         since_value: Optional[str] = None,
+    ) -> Iterator[dict[str, Any]]:
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
+            yield from self._stream(table, since_column, since_value)
+
+    def _stream(
+        self, table: str, since_column: Optional[str], since_value: Optional[str]
     ) -> Iterator[dict[str, Any]]:
         if since_column and since_value is not None:
             frame = self._frame_since(table, since_column, since_value)
@@ -450,16 +490,24 @@ class CsvSession:
         out_path: Path,
         *,
         header: bool = True,
+        null_value: str | None = None,
     ) -> int:
+        if null_value is not None:
+            check_null_marker(null_value, self.delimiter)
+        with masked_errors(self.connection_string, source_type="csv"), without_file_values():
+            return self._dump(table, out_path, null_value)
+
+    def _dump(self, table: str, out_path: Path, null_value: str | None = None) -> int:
         src = self._resolve(table)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.null_values:
+        if not self.null_values and null_value is None:
             shutil.copyfile(src, out_path)
             return self._reader(table).row_count()
-        # A dump is read back with no null markers, so write each one as an
-        # unquoted empty field: the NULL every other source's dump writes, and
-        # what Polars reads as null. Every column is read as text, so the other
+        # A dump is read back with no null markers, or with the one the caller
+        # names (``null_value``), so write each one as that, or as an unquoted
+        # empty field: the NULL every other source's dump writes, and what
+        # Polars reads as null. Every column is read as text, so the other
         # values (leading zeros, trailing decimal zeros, quoting) are kept. The
         # file is scanned and sunk, never held whole, as the byte copy above
         # never was, so a file larger than memory can still be dumped.
@@ -468,9 +516,23 @@ class CsvSession:
             separator=self.delimiter,
             has_header=self.has_header,
             infer_schema_length=0,
-            null_values=list(self.null_values),
+            null_values=list(self.null_values) or None,
         )
-        lazy.sink_csv(str(out_path), separator=self.delimiter, include_header=self.has_header)
+        if null_value is not None:
+            held = lazy.select(pl.any_horizontal((pl.all() == null_value).any()))
+            if held.collect().item():
+                raise marker_in_data(out_path, null_value)
+        # Written from Polars's names, a header's doubled quote would be
+        # doubled again (#216).
+        renames = header_renames(src, self.delimiter, self.has_header)
+        if renames:
+            lazy = lazy.rename(renames)
+        lazy.sink_csv(
+            str(out_path),
+            separator=self.delimiter,
+            include_header=self.has_header,
+            null_value=null_value,
+        )
         return int(lazy.select(pl.len()).collect().item())
 
     def close(self) -> None:

@@ -1,7 +1,7 @@
 """Unit tests for deterministic prompt grounding (PRD P11.10 → Phase 10)."""
 from __future__ import annotations
 
-from r2g.llm.grounding import _restricted_columns, build_grounding
+from r2g.llm.grounding import _unsampled_columns, build_grounding
 from r2g.types import Classification, Column, Schema, Table
 
 
@@ -82,7 +82,34 @@ class TestBuildGrounding:
         assert ("person", "ssn") not in sampler.seen
 
 
-class TestRestrictedColumns:
+    def test_confidential_columns_excluded_from_sampling(self):
+        cols = [Column(name="id", data_type="integer", is_primary_key=True)] + [
+            Column(name=n, data_type="text",
+                   classification=Classification(tags=[t]) if t else None)
+            for n, t in (("salary", "confidential"), ("team", "internal"), ("city", ""))
+        ]
+        schema = Schema(tables={"p": Table(name="p", columns=cols, primary_key=["id"])})
+        seen: set[str] = set()
+
+        class _Recording:
+            def distinct_ratio(self, table, column):
+                seen.add(column)
+                return 0.05
+
+            def group_single_valued(self, table, det, dep):
+                seen.update((det, dep))
+                return None
+
+            def delimiter_rate(self, table, column, delimiter):
+                seen.add(column)
+                return None
+
+        build_grounding(schema, sampler=_Recording())
+        assert "salary" not in seen
+        assert {"team", "city"} <= seen
+
+
+class TestUnsampledColumns:
     def test_collects_qualified_names(self):
         schema = Schema(
             tables={
@@ -101,6 +128,6 @@ class TestRestrictedColumns:
                 )
             }
         )
-        restricted = _restricted_columns(schema, "restricted")
+        restricted = _unsampled_columns(schema, "restricted")
         assert "c.email" in restricted
         assert "c.name" not in restricted

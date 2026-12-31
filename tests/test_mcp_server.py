@@ -29,7 +29,7 @@ def project_catalog(seeded_catalog, sample_schema, tmp_path):
     config = ConfigManager.generate_default_config(sample_schema)
     mapping_path = str(tmp_path / "mapping.yaml")
     ConfigManager.save_config(config, mapping_path)
-    seeded_catalog.create_project("demo", "test_pg", mapping_path)
+    seeded_catalog.create_project("demo", "test_pg", mapping_path, arango_database="graphdb")
     return seeded_catalog
 
 
@@ -147,14 +147,14 @@ class TestCreateProject:
         ConfigManager.save_config(config, mapping_path)
 
         with _patch_catalog(seeded_catalog):
-            result = create_project("new_proj", "test_pg", mapping_path)
+            result = create_project("new_proj", "test_pg", mapping_path, "graphdb")
         assert result["status"] == "created"
 
     def test_bad_source(self, catalog):
         from r2g.mcp_server import create_project
 
         with _patch_catalog(catalog):
-            result = create_project("p", "nonexistent", "/dev/null")
+            result = create_project("p", "nonexistent", "/dev/null", "graphdb")
         assert "error" in result
 
 
@@ -170,7 +170,7 @@ class TestTargets:
         from r2g.mcp_server import add_target, list_targets
 
         with _patch_catalog(catalog):
-            result = add_target("local", description="test arango")
+            result = add_target("local", "graphdb", description="test arango")
             assert result["status"] == "created"
 
             targets = list_targets()
@@ -468,6 +468,7 @@ class TestCatalogBrowse:
         import r2g.mcp_server as m
 
         monkeypatch.setenv("R2G_CATALOG_TOKEN", "tok-from-env")
+        monkeypatch.setenv("R2G_ENV_REFS", "R2G_CATALOG_TOKEN")
         catalog.add_catalog("corp", "openmetadata", "http://localhost:8585", token=stored)
         with patch("r2g.catalogs.base.create_catalog_provider") as create:
             m._build_catalog_provider(catalog, "corp")

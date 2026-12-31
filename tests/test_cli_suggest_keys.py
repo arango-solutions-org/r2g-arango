@@ -86,6 +86,30 @@ def test_suggest_keys_writes_a_draft_and_applies_nothing(warehouse):
     assert "set-key-overlay wh" in result.output and "Cost:" in result.output
 
 
+def test_suggest_keys_reads_no_classified_column(warehouse, monkeypatch):
+    from r2g import fk_inference
+    from r2g.types import Classification
+
+    catalog = CatalogManager(str(warehouse / "catalog"))
+    catalog.update_source("wh", classifications={
+        "CUSTOMERS": {"EMAIL": Classification(tags=["PII.Sensitive"])},
+        "ORDERS": {"CUSTOMER_ID": Classification(tags=["PII.Sensitive"])}})
+    queries = []
+    run = fk_inference.SnowflakeValueSampler._run
+    monkeypatch.setattr(fk_inference.SnowflakeValueSampler, "_run",
+                        lambda self, sql, *a, **k: queries.append(sql) or run(self, sql, *a, **k))
+    result = runner.invoke(app, ["source", "suggest-keys", "wh"])
+    assert result.exit_code == 0, result.output
+    assert "not read" in result.output
+    assert queries and not [q for q in queries if "EMAIL" in q or ("ORDERS" in q and "CUSTOMER_ID" in q)]
+    draft = json.loads((warehouse / "wh.keys.draft.json").read_text())
+    assert draft["tables"]["ORDERS"]["primaryKey"] == ["ORDER_ID"]  # the rest is still profiled
+
+    queries.clear()
+    result = runner.invoke(app, ["source", "suggest-keys", "wh", "--force", "--allow-sensitive"])
+    assert result.exit_code == 0 and [q for q in queries if "EMAIL" in q]
+
+
 def test_an_existing_draft_is_not_overwritten_without_force(warehouse):
     (warehouse / "wh.keys.draft.json").write_text("{}")
     result = runner.invoke(app, ["source", "suggest-keys", "wh"])
