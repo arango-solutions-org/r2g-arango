@@ -7,11 +7,16 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] — 2027-01-01
+
 ### Upgrading
 
 - **Look through suggested foreign keys again before you accept them all.** `source infer-fks --accept`
   and the Studio's "Accept all" take every suggestion above the confidence limit, and there are now more
   of them (see below). Keys you already accepted, and mappings you already have, don't change.
+- **Upgrading r2g alone keeps the relational-schema-analyzer you have, and its suggestions.** To get the
+  new ones, run `pip install --upgrade r2g-arango relational-schema-analyzer`.
+- **Build and approve load packages again.** A package opens only in the r2g version that built it.
 
 ### Changed
 
@@ -2839,7 +2844,8 @@ Initial phased implementation (not yet published to PyPI):
   pipeline, `r2g source dump` CLI, pure-Python FK inference with
   optional value-overlap sampler.
 
-[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.2...HEAD
+[Unreleased]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.2...v0.30.0
 [0.29.2]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.1...v0.29.2
 [0.29.1]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/arango-solutions-org/r2g-arango/compare/v0.28.1...v0.29.0
