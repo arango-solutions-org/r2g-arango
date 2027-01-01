@@ -7,8 +7,31 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Look through suggested foreign keys again before you accept them all.** `source infer-fks --accept`
+  and the Studio's "Accept all" take every suggestion above the confidence limit, and there are now more
+  of them (see below). Keys you already accepted, and mappings you already have, don't change.
+
 ### Changed
 
+- **r2g finds more foreign keys and keys (PRD P6.6, #209).** It now accepts relational-schema-analyzer up
+  to 0.21 (`>=0.17.0,<0.22.0`, was `<0.19.0`), and a new install gets 0.21. This affects
+  `source infer-fks`, the Studio's "Suggest FKs", `source suggest-keys`, and
+  `ontology suggest --engine rsa` where a table declares no foreign keys:
+  - A column that refers to its own table is suggested when its name says so: `employee.reports_to`.
+  - A column named for its role is suggested: `film.original_language_id` to `language`,
+    `store.manager_staff_id` to `staff`.
+  - Without `--sample`, a descriptive column such as `url` is no longer matched to another table's unique
+    column of the same name. With `--sample` the values decide, as before.
+  - `source suggest-keys` finds more composite keys and uses fewer queries. On Northwind it now proposes
+    `(employee_id, territory_id)` for `employee_territories`, where it proposed `territory_id` alone.
+  - `source infer-fks --sample` on MySQL no longer holds a lock on the tables it read until it finishes,
+    so an `ALTER TABLE` doesn't wait for it.
+
+  On Chinook, Northwind and Pagila with their foreign keys removed, r2g finds 61 of the 63 declared keys,
+  up from 58, and loses none. To keep the old suggestions, install `relational-schema-analyzer<0.19`
+  beside r2g.
 - **The package states its license in the current format.** Its metadata now has
   `License-Expression: Apache-2.0` in place of the `License` field and the license classifier, so a tool
   that reads only those finds nothing there. The license is the same. setuptools stops accepting the

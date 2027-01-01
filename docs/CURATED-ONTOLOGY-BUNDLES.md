@@ -8,14 +8,14 @@ does not give r2g permission to run the package on the operator's behalf.
 together. Import, reconciliation, project creation and rebase (PRD P6.11–P6.13,
 P6.15) are in the Studio. The package (P6.14) is built, approved and run with
 `r2g bundle`; the Studio does not build it yet. Import needs
-relational-schema-analyzer 0.17 or 0.18 with its `owl` extra, which
-`pip install 'r2g-arango[ui,ontology]'` installs; without it, import is refused
-with a message naming the missing package.
+relational-schema-analyzer 0.17, 0.18, 0.19, 0.20 or 0.21 with its `owl` extra,
+which `pip install 'r2g-arango[ui,ontology]'` installs; without it, import is
+refused with a message naming the missing package.
 
 ## What must be ready
 
-- r2g installed with its `ontology` extra (relational-schema-analyzer 0.17 or 0.18
-  with `owl`), for example `pip install 'r2g-arango[snowflake,ui,ontology]'`.
+- r2g installed with its `ontology` extra (relational-schema-analyzer 0.17, 0.18,
+  0.19, 0.20 or 0.21 with `owl`), for example `pip install 'r2g-arango[snowflake,ui,ontology]'`.
 - A Snowflake source: registered with its connection, or without one from a schema
   file (`r2g source add --offline`, then `r2g source snapshot --from-file`). Enable
   **Include views** before taking the
