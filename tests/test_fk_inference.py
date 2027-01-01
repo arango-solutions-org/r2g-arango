@@ -12,8 +12,11 @@ from r2g.fk_inference import (
     closing_samplers,
     create_value_sampler,
     infer_foreign_keys,
+    key_provenance,
     source_value_sampler,
 )
+from r2g.llm.ontology import proposal_to_mapping
+from r2g.rsa_ontology import propose_ontology_from_schema
 from r2g.types import Column, EdgeDefinition, ForeignKey, Schema, Table
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -193,6 +196,58 @@ class TestNameHeuristic:
 
 
 # ── Composite inference ────────────────────────────────────────────
+
+
+class TestSelfAndRoleNamedReferences:
+    """What relational-schema-analyzer 0.19 added to the suggestions (r2g-arango#209)."""
+
+    @pytest.fixture(autouse=True)
+    def _needs_rsa_019(self):
+        pytest.importorskip("relational_schema_analyzer", minversion="0.19.0")
+
+    def _film_schema(self) -> Schema:
+        return _schema(
+            _tbl("language", [("language_id", "integer", False, True)], pk=["language_id"]),
+            _tbl(
+                "film",
+                [
+                    ("film_id", "integer", False, True),
+                    ("language_id", "integer", False, False),
+                    ("original_language_id", "integer", True, False),
+                ],
+                pk=["film_id"],
+            ),
+        )
+
+    def test_a_self_reference_is_proposed_and_accepted_as_a_guess(self):
+        s = _schema(
+            _tbl(
+                "employee",
+                [("employee_id", "integer", False, True), ("reports_to", "integer", True, False)],
+                pk=["employee_id"],
+            )
+        )
+        [found] = infer_foreign_keys(s)
+        assert (found.columns, found.foreign_table, found.foreign_columns, found.method) == (
+            ["reports_to"], "employee", ["employee_id"], "self_reference",
+        )
+        key = found.to_accepted_foreign_key()
+        assert key.enforced is False
+        assert key_provenance(key.constraint_name) == "inferred"
+        assert found.accepted_record()["method"] == "self_reference"
+
+    def test_two_references_to_one_table_get_two_edges(self):
+        """Both were not proposed together before, so both must survive the mapping:
+        an edge collection named for the two tables alone would keep only one."""
+        s = self._film_schema()
+        assert {(c.columns[0], c.method) for c in infer_foreign_keys(s)} == {
+            ("language_id", "name_suffix"), ("original_language_id", "role_name"),
+        }
+        proposal, _ = propose_ontology_from_schema(s)
+        config, _ = proposal_to_mapping(proposal, s)
+        edges = {tuple(e.from_fields): e.edge_collection for e in config.edges}
+        assert set(edges) == {("language_id",), ("original_language_id",)}
+        assert len(set(edges.values())) == 2
 
 
 class TestCompositeInference:
