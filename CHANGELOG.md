@@ -7,6 +7,24 @@ and this project aspires to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Under a control plane, r2g needs a control-plane SDK with the browser module.** Build the image
+  from an up-to-date control-plane checkout; on an older SDK the image does not build, and the Studio
+  does not start. Studio tabs that are open during the upgrade have to be opened from the project again.
+  Without a control plane, nothing changes.
+
+### Changed
+
+- **Under a control plane, the page keeps its context with the control plane's own SDK (PRD P14.5, #63)**
+  in place of r2g's copy of that code. What changes for a user:
+  - One failed renewal no longer ends the session: the page tries again every 15 seconds until the
+    context expires.
+  - If someone else signs in to the control plane from another tab, the session ends in this one. It
+    used to carry on under the other person's name.
+  - The page works in a browser that refuses storage, until it is reloaded.
+  - If the SDK's module does not load, the page says so.
+
 ## [0.30.0] — 2027-01-01
 
 ### Upgrading

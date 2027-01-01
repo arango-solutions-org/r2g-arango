@@ -44,20 +44,31 @@ ACTIONS: dict[str, dict[str, str | None]] = {
 
 
 def sdk_problem() -> str | None:
-    """Why the installed control-plane SDK cannot decide r2g's :data:`ACTIONS`, or ``None``.
+    """Why the installed control-plane SDK cannot serve r2g, or ``None``.
 
-    They need its optional terms (FR-5.8, SDK 0.1.0). An older SDK rejects the policy that
-    declares them and then denies every action, so r2g refuses to start on one (P14.13).
+    r2g's :data:`ACTIONS` need its optional terms (FR-5.8): an older SDK rejects the policy
+    that declares them and then denies every action (P14.13). The page needs its browser
+    module to hold a context at all (P14.5). r2g refuses to start without either.
     """
-    need = "the control plane's Python SDK (control_plane_sdk) 0.1.0 or later"
     try:
         policy = importlib.import_module("control_plane_sdk.policy")
     except ImportError:
-        return f"{need} is not installed"
+        return "the control plane's Python SDK (control_plane_sdk) is not installed"
     # TARGET_KINDS came with optional terms; an older SDK has neither.
     if "optional-ontology-term" not in getattr(policy, "TARGET_KINDS", ()):
-        return f"the installed control-plane SDK has no optional terms: install {need}"
+        return "the installed control-plane SDK has no optional terms: install a newer one"
+    try:
+        importlib.import_module("control_plane_sdk.browser")
+    except ImportError:
+        return "the installed control-plane SDK has no browser module: install a newer one"
     return None
+
+
+def browser_module() -> str:
+    """The SDK's browser module, which the page keeps its context with (P14.5)."""
+    from control_plane_sdk import browser_module as source  # only in this mode
+
+    return str(source())
 
 
 class ContextRejected(Exception):  # noqa: N818 - mirrors the SDK's TokenRejected

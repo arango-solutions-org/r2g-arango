@@ -8,9 +8,11 @@ tenant is refused. Each refusal has a positive control. The control plane is a f
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -451,25 +453,115 @@ def test_the_catalog_directory_follows_r2g_catalog_dir(tmp_path, monkeypatch):
 def test_the_page_uses_no_root_absolute_addresses():
     """Behind a proxy that mounts r2g at /r2g/, a root-absolute /api or /static address
     misses the prefix. Every address must be relative, or built on API (the mount base).
-    The one exception is the control plane's own /api/context, which lives at the root."""
+    The one exception is the link to the control plane's home, which lives at the root."""
     pattern = re.compile(r"""(?:fetch|EventSource)\(\s*['"`]/|(?:src|href)=["']/(?!/)""")
     offenders = []
     for path in sorted(STATIC.glob("*.htm*")) + sorted(STATIC.glob("*.js")):
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            # Exceptions, both the control plane's and at its root on purpose: renewing the
-            # context, and the link home.
-            if pattern.search(line) and "'/api/context'" not in line \
-                    and 'id="cp-gate-home"' not in line:
+            if pattern.search(line) and 'id="cp-gate-home"' not in line:
                 offenders.append(f"{path.name}:{n}: {line.strip()}")
     assert offenders == []
 
 
-def test_the_page_renews_its_context_for_r2g():
-    """A context is issued for one tool: the renewal asks for r2g's again, by its own id."""
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    renewal = html[html.index("fetch('/api/context'"):]
-    renewal = renewal[: renewal.index("});")]
-    assert f"tool: '{control_plane.TOOL_ID}'" in renewal and "project: claims.ctx.project" in renewal
+class TestThePagesContext:
+    """P14.5: the control plane SDK's browser module holds the page's context. The SDK's own
+    tests cover what the module does; these cover how the page uses it."""
+
+    def test_r2g_serves_the_sdks_module_to_a_page_with_no_context_yet(self, governed, monkeypatch):
+        sdk = types.ModuleType("control_plane_sdk")
+        sdk.browser_module = lambda: "export class TabContext {}"  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "control_plane_sdk", sdk)
+        r = governed.get("/control-plane.js")
+        assert (r.status_code, r.text) == (200, "export class TabContext {}")
+        # A browser runs a module only if it is served as JavaScript.
+        assert r.headers["content-type"].startswith("text/javascript")
+        assert r.headers["cache-control"] == "no-cache"
+
+    def test_without_a_control_plane_there_is_no_module(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CONTROL_PLANE_URL", raising=False)
+        client = TestClient(create_app(catalog_dir=str(tmp_path)))
+        assert client.get("/control-plane.js").status_code == 404
+
+    #: TabContext's public surface, as the page uses it (the SDK's sdk/typescript/src/browser.ts).
+    MODULE = """
+        export class TabContext {
+          constructor({ tool, api = "/api", onSessionEnded }) {
+            this.onSessionEnded = onSessionEnded;
+            said.push(["new", tool, api]);
+          }
+          start() { said.push(["start"]); return START; }
+          token() { return START; }
+          sessionEnded() { this.onSessionEnded(); }
+        }"""
+
+    def _page(self, tmp_path: Path, then: str, *, governed: bool = True,
+              token: str | None = "ctx-1", module: str | None = MODULE) -> dict[str, Any]:
+        """Run the page's own start-up and API call under node, mounted where ``tmp_path`` is."""
+        node = shutil.which("node")
+        assert node, "node is required: this test runs the page's JavaScript"
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        page = [re.search(r"^const CP = .*$", html, re.M).group(0)]  # type: ignore[union-attr]
+        for name in ("_apiToken", "_cpGate", "_cpSessionEnded", "_cpStart", "_authHeaders", "apiFetch"):
+            found = re.search(rf"^(async )?function {name}\(.*?^}}$", html, re.M | re.S)
+            assert found, name
+            page.append(found.group(0))
+        (tmp_path / "package.json").write_text('{"type": "module"}')
+        if module is not None:
+            (tmp_path / "control-plane.js").write_text(module.replace("START", json.dumps(token)))
+        script = f"""
+globalThis.said = [];
+console.error = () => {{}};
+const API = {json.dumps(tmp_path.as_uri())};
+const shown = {{}};
+const document = {{ getElementById: (id) => shown[id] ??= {{ textContent: id, hidden: true }} }};
+const localStorage = {{ getItem: () => 'r2g-own-token' }};
+let status = 200;
+const fetch = async (url, opts) => {{
+  const path = url.slice(API.length);
+  if (path === '/api/mode') return Response.json({{ control_plane: {json.dumps(governed)}, home: '/home' }});
+  said.push([path, (opts.headers || {{}}).Authorization]);
+  return Response.json({{}}, {{ status }});
+}};
+{chr(10).join(page)}
+(async () => {{
+  const started = await _cpStart();
+  {then}
+  process.stdout.write(JSON.stringify({{
+    started, said, gate: shown['cp-gate']?.hidden === false,
+    title: shown['cp-gate-title']?.textContent, home: shown['cp-gate-home']?.href,
+  }}));
+}})();
+"""
+        out = subprocess.run([node, "-"], input=script, capture_output=True, text=True,
+                             check=True, timeout=30).stdout
+        return dict(json.loads(out))
+
+    def test_it_starts_as_r2g_and_sends_its_context_on_every_call(self, tmp_path):
+        seen = self._page(tmp_path, "await apiFetch('/api/projects');")
+        assert seen["started"] is True and not seen["gate"]
+        # A context is issued for one tool: the module renews it under this id.
+        assert seen["said"] == [["new", control_plane.TOOL_ID, "/api"], ["start"],
+                                ["/api/projects", "Bearer ctx-1"]]
+
+    def test_with_no_context_it_says_where_to_open_r2g(self, tmp_path):
+        seen = self._page(tmp_path, "", token=None)
+        assert seen["started"] is False and seen["gate"]
+        assert (seen["title"], seen["home"]) == ("Open r2g from a project", "/home")
+
+    def test_a_refused_call_says_the_session_ended(self, tmp_path):
+        seen = self._page(tmp_path, "status = 401; await apiFetch('/api/projects').catch(() => {});")
+        assert seen["gate"] and seen["title"] == "Your session ended"
+
+    @pytest.mark.parametrize("module", [None, "export const somethingElse = 1;"])
+    def test_a_module_that_does_not_load_is_said_not_a_blank_page(self, tmp_path, module):
+        seen = self._page(tmp_path, "", module=module)
+        assert seen["started"] is False and seen["gate"]
+        assert seen["title"] == "r2g could not open"
+
+    def test_outside_a_control_plane_it_loads_nothing(self, tmp_path):
+        seen = self._page(tmp_path, "await apiFetch('/api/projects');", governed=False, module=None)
+        assert seen["started"] is True and not seen["gate"]
+        assert seen["said"] == [["/api/projects", "Bearer r2g-own-token"]]
 
 
 def test_api_fetch_keeps_the_auth_header_when_a_caller_passes_headers():
@@ -491,18 +583,30 @@ def test_r2g_tenant_is_required_in_this_mode(tmp_path, monkeypatch):
     create_app(catalog_dir=str(tmp_path))
 
 
-@pytest.mark.parametrize("policy, refusal", [
-    (None, "is not installed"),                                            # no SDK
-    (types.ModuleType("control_plane_sdk.policy"), "no optional terms"),   # one before 0.1.0
+def _sdk_module(name: str, **names: object) -> types.ModuleType:
+    module = types.ModuleType(f"control_plane_sdk.{name}")
+    vars(module).update(names)
+    return module
+
+
+OPTIONAL_TERMS = frozenset({"ontology-term", "optional-ontology-term"})
+
+
+@pytest.mark.parametrize("policy, browser, refusal", [
+    (None, None, "is not installed"),                                 # no SDK
+    (_sdk_module("policy"), None, "no optional terms"),               # one before 0.1.0
+    (_sdk_module("policy", TARGET_KINDS=OPTIONAL_TERMS), None, "no browser module"),
 ])
-def test_the_studio_does_not_start_on_an_sdk_without_optional_terms(
-    tmp_path, monkeypatch, policy, refusal
+def test_the_studio_does_not_start_on_an_sdk_that_lacks_what_it_needs(
+    tmp_path, monkeypatch, policy, browser, refusal
 ):
-    """An older SDK rejects the policy declaring r2g's actions and then denies every action,
-    so the Studio refuses to start rather than refuse every change (P14.13)."""
+    """An older SDK rejects the policy declaring r2g's actions and then denies every action
+    (P14.13), or has no module for the page to hold a context with (P14.5). The Studio refuses
+    to start rather than refuse every change, or open no page."""
     monkeypatch.setenv("CONTROL_PLANE_URL", "http://cp.test/api")
     monkeypatch.setenv("R2G_TENANT", "local")
     monkeypatch.setitem(sys.modules, "control_plane_sdk.policy", policy)
+    monkeypatch.setitem(sys.modules, "control_plane_sdk.browser", browser)
     with pytest.raises(RuntimeError, match=refusal):
         create_app(catalog_dir=str(tmp_path))
     # Outside a control plane the SDK is not needed.
@@ -510,12 +614,12 @@ def test_the_studio_does_not_start_on_an_sdk_without_optional_terms(
     create_app(catalog_dir=str(tmp_path))
 
 
-def test_the_studio_starts_on_an_sdk_with_optional_terms(tmp_path, monkeypatch):
+def test_the_studio_starts_on_an_sdk_with_both(tmp_path, monkeypatch):
     monkeypatch.setenv("CONTROL_PLANE_URL", "http://cp.test/api")
     monkeypatch.setenv("R2G_TENANT", "local")
-    policy = types.ModuleType("control_plane_sdk.policy")
-    policy.TARGET_KINDS = frozenset({"ontology-term", "optional-ontology-term"})  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "control_plane_sdk.policy", policy)
+    monkeypatch.setitem(sys.modules, "control_plane_sdk.policy",
+                        _sdk_module("policy", TARGET_KINDS=OPTIONAL_TERMS))
+    monkeypatch.setitem(sys.modules, "control_plane_sdk.browser", _sdk_module("browser"))
     assert control_plane.sdk_problem() is None
     create_app(catalog_dir=str(tmp_path))
 
