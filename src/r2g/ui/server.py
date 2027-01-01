@@ -26,7 +26,7 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette._utils import get_route_path  # what the router matches on (Starlette 0.35+)
@@ -185,7 +185,7 @@ _PROJECT_ROUTE = re.compile(r"^/api/projects/([^/]+)")
 _STREAM_ROUTE = re.compile(r"^/api/projects/[^/]+/load/[^/]+/stream$")
 #: Under a control plane these need no context: the page and its assets, and how to
 #: start. Everything else needs one, so a route added later is closed until opened here.
-_OPEN_PATHS = frozenset({"", "/", "/api/health", "/api/mode"})
+_OPEN_PATHS = frozenset({"", "/", "/control-plane.js", "/api/health", "/api/mode"})
 #: What the control plane may read with its own service token (P14.14): a project's mapping
 #: (graph-data, which carries each element's ontology term), and nothing else.
 _SERVICE_READS = re.compile(r"^/api/projects/[^/]+/graph-data$")
@@ -616,6 +616,14 @@ def create_app(
         if index_path.exists():
             return FileResponse(str(index_path), media_type="text/html")
         return HTMLResponse("<h1>Relational-to-Graph Studio</h1><p>Frontend not built yet.</p>")
+
+    if governed:
+        @app.get("/control-plane.js")
+        async def control_plane_js():
+            """The control-plane SDK's browser module, which keeps the page's context (P14.5).
+            Checked again on each load, so an upgraded SDK takes effect at once."""
+            return Response(control_plane.browser_module(), media_type="text/javascript",
+                            headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/health")
     async def health():

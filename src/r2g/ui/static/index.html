@@ -1327,61 +1327,15 @@ let rafPending = false;
 // ── Helpers ──
 
 function _apiToken() {
-  if (CP.on) return _cpToken() || '';
+  if (CP.on) return CP.tab.token() || '';
   try { return localStorage.getItem('r2g.apiToken') || ''; } catch (e) { return ''; }
 }
 
 // ── Under a control plane ──
-// upstream: arango-solutions-org/r2g-arango#63 — remove when the control plane's TypeScript SDK ships its browser module
 // The shell opens r2g at <entry>?ctx=<token>: a short-lived signed context for one user in
-// one project. It is kept for THIS TAB only (sessionStorage), removed from the address bar,
-// sent on every call, and renewed before it expires. Never localStorage or a cookie: every
-// tab shares those, so a second tab on another project would move this one into it.
-const CP = { on: false, home: '/', renewal: null, classes: [], properties: [] };
-const CP_KEY = 'r2g.context';
-
-function _cpToken() {
-  try { return sessionStorage.getItem(CP_KEY); } catch (e) { return null; }
-}
-
-function _cpClaims(token) {
-  try {
-    const part = (token || '').split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    return JSON.parse(atob(part));
-  } catch (e) { return null; }
-}
-
-function _cpAdopt() {
-  const url = new URL(location.href);
-  const arrived = url.searchParams.get('ctx');
-  if (arrived) {
-    try { sessionStorage.setItem(CP_KEY, arrived); } catch (e) {}
-    url.searchParams.delete('ctx');
-    history.replaceState(history.state, '', url.pathname + url.search + url.hash);
-  }
-  return _cpToken();
-}
-
-function _cpScheduleRenewal() {
-  const claims = _cpClaims(_cpToken());
-  if (!claims || !claims.exp || !claims.ctx) return;
-  clearTimeout(CP.renewal);
-  const delay = Math.max(0, (claims.exp - 120) * 1000 - Date.now());
-  CP.renewal = setTimeout(async () => {
-    try {
-      // Root-absolute on purpose: renewal is the control plane's endpoint, not r2g's.
-      const res = await fetch('/api/context', {
-        method: 'POST', credentials: 'same-origin',
-        headers: { 'content-type': 'application/json', 'X-Control-Plane': '1' },
-        // A context is issued for one tool: ask for r2g's again.
-        body: JSON.stringify({ project: claims.ctx.project, tool: 'r2g' }),
-      });
-      if (!res.ok) return;
-      const body = await res.json();
-      if (body.token) { sessionStorage.setItem(CP_KEY, body.token); _cpScheduleRenewal(); }
-    } catch (e) { /* the current token stays until it expires */ }
-  }, delay);
-}
+// one project. The control plane SDK's browser module (TabContext, served by r2g at
+// control-plane.js) keeps it for THIS TAB only, out of the address bar, and renews it.
+const CP = { on: false, home: '/', tab: null, classes: [], properties: [] };
 
 function _cpGate(title, text) {
   document.getElementById('cp-gate-title').textContent = title;
@@ -1404,11 +1358,18 @@ async function _cpStart() {
     CP.home = body.home || '/';
   } catch (e) { CP.on = false; }
   if (!CP.on) return true;
-  if (!_cpAdopt()) {
+  try {
+    const { TabContext } = await import(API + '/control-plane.js');
+    CP.tab = new TabContext({ tool: 'r2g', onSessionEnded: _cpSessionEnded });
+  } catch (e) {
+    console.error(e);
+    _cpGate('r2g could not open', 'Part of this page did not load. Reload it to try again.');
+    return false;
+  }
+  if (!CP.tab.start()) {
     _cpGate('Open r2g from a project', document.getElementById('cp-gate-text').textContent);
     return false;
   }
-  _cpScheduleRenewal();
   return true;
 }
 
@@ -1523,7 +1484,7 @@ async function apiFetch(path, opts = {}) {
   const includeJson = !(opts.body instanceof FormData);
   let res = await fetch(API + path, { ...opts, headers: _authHeaders(opts.headers, includeJson) });
   if (res.status === 401 && CP.on) {
-    _cpSessionEnded();
+    CP.tab.sessionEnded();
     throw new Error('Your session ended');
   }
   // Local-first auth: if the API requires a token, prompt once and retry.
@@ -7740,7 +7701,7 @@ function showProgressViewFloating(loadId) {
   try {
     // An EventSource cannot send a header, so under a control plane the context rides as
     // ?token= (the control plane's proxy keeps it out of its access log).
-    const streamToken = CP.on ? `?token=${encodeURIComponent(_cpToken() || '')}` : '';
+    const streamToken = CP.on ? `?token=${encodeURIComponent(_apiToken())}` : '';
     source = new EventSource(`${API}/api/projects/${encodeURIComponent(currentProject)}/load/${loadId}/stream${streamToken}`);
     source.onmessage = (e) => {
       if (e.data.startsWith(':')) return;

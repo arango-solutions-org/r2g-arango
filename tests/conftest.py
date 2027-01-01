@@ -41,9 +41,9 @@ def _wide_terminal(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _control_plane_sdk_policy(monkeypatch):
-    """Stand in for the control plane's SDK policy module (P14.13), which is not installed
-    here, so a Studio under a control plane starts. A test replaces it to check the refusal.
-    """
+    """Stand in for the two modules of the control plane's SDK that a Studio checks for at
+    start (P14.13, P14.5): the SDK is not installed here. A test replaces one to check the
+    refusal."""
     import importlib.util
     import sys
     import types
@@ -52,6 +52,8 @@ def _control_plane_sdk_policy(monkeypatch):
         policy = types.ModuleType("control_plane_sdk.policy")
         policy.TARGET_KINDS = ("ontology-term", "optional-ontology-term")  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "control_plane_sdk.policy", policy)
+        monkeypatch.setitem(sys.modules, "control_plane_sdk.browser",
+                            types.ModuleType("control_plane_sdk.browser"))
 
 
 @pytest.fixture(autouse=True)
